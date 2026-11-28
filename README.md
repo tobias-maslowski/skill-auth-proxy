@@ -1,6 +1,6 @@
 # `skill-auth-proxy` (`sap`)
 
-A zero-dependency, lightweight local authentication reverse proxy and Node.js Unix-socket CLI client (`sap`) for AI coding agents (Antigravity, Claude Code, Cursor, Gemini CLI), packaged as a distributable **Agent Plugin**.
+A zero-runtime-dependency, lightweight local authentication reverse proxy and Node.js Unix-socket CLI client (`sap`) for AI coding agents (Antigravity, Claude Code, Cursor, Gemini CLI)—distributed as a standalone tool and an **embeddable, unminified single-file ESM runtime (`dist/sap.mjs`)** for consumer Agent Plugins.
 
 It replaces fleets of stateful local `stdio` MCP servers and leaky `op run` shell wrappers with **progressive-disclosure HTTP Skills (`SKILL.md`)** backed by a hardened local **Unix Domain Socket reverse proxy** and **1Password vault-bound credentials**.
 
@@ -70,7 +70,7 @@ It replaces fleets of stateful local `stdio` MCP servers and leaky `op run` shel
 
 ---
 
-## Key Security Controls (`v0.1.2` Core)
+## Key Security Controls (`v0.1.3` Core)
 
 1. **Pluggable Secret Providers & Unconditional Vault-Carried Origin Binding (`ADR-0003`):**
    - Secret backends live in a closed static provider registry (`src/proxy/providers/`, shipping with `1password` built-in). `hosts.json` configures `providers.<id>` and per-binding `secret` blocks (defaulting only when a single provider is configured; failing closed on multi-provider ambiguity).
@@ -108,28 +108,46 @@ chmod 0600 ~/.config/skill-auth-proxy/hosts.json
 
 ---
 
-## Repository & Plugin Layout
+## Embedding in Consumer Plugins
+
+Consumer plugins do not need users to install `skill-auth-proxy` separately. Build the unminified, zero-runtime-dependency single-file bundle and vendor it inside your plugin:
+
+```bash
+npm run build        # Emits dist/sap.mjs + dist/sap.mjs.sha256
+npm run test:bundle  # Runs the full adversarial test suite against dist/sap.mjs
+```
+
+See [docs/EMBEDDING.md](docs/EMBEDDING.md) for the plugin-anchored wrapper, `hosts.json` merge template, and multi-plugin version-skew guarantees.
+
+---
+
+## Repository Layout
 
 ```text
 skill-auth-proxy/
 ├── README.md
 ├── AGENTS.md
-├── plugin.json                     # Agent plugin manifest
-├── hooks.json                      # Optional SessionStart pre-warm hook
+├── scripts/
+│   └── build.mjs                   # Unminified single-file dist/sap.mjs bundler
 ├── docs/
+│   ├── EMBEDDING.md                # Consumer-plugin vendoring & AUTH.md guide
 │   ├── ROADMAP.md                  # Phased delivery plan (v0.1 -> v0.5) & test corpus
 │   └── adr/
 │       ├── 0001-unix-socket-and-host-pinned-auth.md
 │       ├── 0002-host-direct-routing.md
-│       └── 0003-pluggable-secret-providers.md
+│       ├── 0003-pluggable-secret-providers.md
+│       └── 0004-embeddable-single-file-distribution.md
 ├── bin/
-│   └── sap                         # Zero-dependency Node.js UDS CLI client
+│   └── sap                         # Zero-runtime-dependency Node.js UDS CLI client
 ├── src/
-│   ├── proxy/                      # Unix socket server, router, vault resolver, providers/, scrubber
-│   └── cli/                        # Atomic lock launcher, healthcheck, unlock & doctor
-└── skills/                         # Standard progressive HTTP skills bundled with the plugin
+│   ├── proxy/                      # UDS daemon, router, vault resolver, providers/, scrubber
+│   ├── cli/                        # Atomic lock launcher, version-skew guard, doctor
+│   └── shared/                     # Runtime hygiene, UDS client, version/semver checks
+├── examples/
+│   └── standalone-plugin/          # Optional standalone plugin.json + hooks.json reference
+└── skills/
     └── example-github/
-        └── SKILL.md                # Agent instructions (`sap get 'https://api.github.com/...' | jq -e`)
+        └── SKILL.md                # Example pure SKILL.md (`sap get 'https://...' | jq -e`)
 ```
 
 See [docs/ROADMAP.md](docs/ROADMAP.md) for the phased implementation plan and verification suite.

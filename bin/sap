@@ -1,13 +1,22 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import {
   defaultPaths,
   probeHealth,
   udsRequest,
 } from '../src/shared/runtime.mjs';
+import {
+  checkDaemonCompatibility,
+  SAP_PROTOCOL_VERSION,
+  SAP_VERSION,
+} from '../src/shared/version.mjs';
+import { runProxyDaemon } from '../src/proxy/daemon.mjs';
+import { runDoctorChecks } from '../src/cli/doctor.mjs';
+import { ensureProxy } from '../src/cli/ensure-proxy.mjs';
 
 const HTTP_VERBS = new Set(['get', 'head', 'post', 'put', 'patch', 'delete']);
-const CONTROL_COMMANDS = new Set(['doctor', 'status', 'stop', 'restart', 'unlock']);
+const CONTROL_COMMANDS = new Set(['doctor', 'status', 'stop', 'restart', 'unlock', 'version']);
 const PRINTABLE_ASCII_RE = /^[\x21-\x7E]+$/;
 const BINDING_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
@@ -75,17 +84,36 @@ async function stopDaemon(socketPath) {
 }
 
 async function runDoctor(socketPath, configPath) {
-  const { runDoctorChecks } = await import('../src/cli/doctor.mjs');
   const result = await runDoctorChecks({ socketPath, configPath });
   return writeAndExit(process.stdout, JSON.stringify(result, null, 2) + '\n', result.ok ? 0 : 1);
 }
 
 async function ensureRunning(socketPath, defaults) {
-  const { ensureProxy } = await import('../src/cli/ensure-proxy.mjs');
-  return ensureProxy({ socketPath, configPath: defaults.configPath, auditLogPath: defaults.auditLogPath });
+  return ensureProxy({
+    socketPath,
+    configPath: defaults.configPath,
+    auditLogPath: defaults.auditLogPath,
+    serverEntry: fs.realpathSync(fileURLToPath(import.meta.url)),
+    useServeSubcommand: true,
+  });
 }
 
 async function sendWithAutoStart(opts, defaults) {
+  const health = await probeHealth(opts.socketPath);
+  if (!health?.ok) {
+    await ensureRunning(opts.socketPath, defaults);
+  } else {
+    const compat = checkDaemonCompatibility(health);
+    if (compat.action === 'protocol_mismatch') {
+      throw Object.assign(new Error(compat.reason), {
+        code: 'protocol_mismatch',
+        remediation: compat.remediation,
+      });
+    }
+    if (compat.action === 'upgrade') {
+      await ensureRunning(opts.socketPath, defaults);
+    }
+  }
   try {
     return await udsRequest(opts);
   } catch (err) {
@@ -127,9 +155,15 @@ async function main() {
   if (!rawCmd || rawCmd === '-h' || rawCmd === '--help') {
     process.stderr.write(
       'Usage: sap [--socket <path>] [-b <binding>] <get|head|post|put|patch|delete> <https://host/path> [-H "Key: Val"] [-d <body|@->] [--json <json>]\n' +
-        '       sap [--socket <path>] <unlock [binding...]|doctor|status|stop|restart>\n',
+        '       sap [--socket <path>] <unlock [binding...]|doctor|status|stop|restart|version>\n',
     );
     process.exit(rawCmd ? 0 : 2);
+  }
+  if (rawCmd === '--version' || rawCmd === '-V') {
+    if (binding !== null || i + 1 < argv.length) {
+      return exitErr({ error: 'invalid_argument', reason: `${rawCmd} does not accept additional arguments` }, 2);
+    }
+    return writeAndExit(process.stdout, JSON.stringify({ version: SAP_VERSION, protocolVersion: SAP_PROTOCOL_VERSION }) + '\n', 0);
   }
   i++;
 
@@ -156,6 +190,9 @@ async function main() {
     if (cmd !== 'unlock' && restArgs.length > 0) {
       return exitErr({ error: 'invalid_argument', reason: `Unexpected argument: ${restArgs[0]}` }, 2);
     }
+    if (cmd === 'version') {
+      return writeAndExit(process.stdout, JSON.stringify({ version: SAP_VERSION, protocolVersion: SAP_PROTOCOL_VERSION }) + '\n', 0);
+    }
     if (cmd === 'doctor') return runDoctor(socketPath, defaults.configPath);
     if (cmd === 'status') {
       const health = await probeHealth(socketPath);
@@ -171,7 +208,7 @@ async function main() {
       const res = await stopDaemon(socketPath);
       if (!res.stopped) return exitErr({ error: 'stop_timeout', reason: `Daemon PID ${res.pid} did not exit within 3s` }, 1);
       const health = await ensureRunning(socketPath, defaults);
-      return writeAndExit(process.stdout, JSON.stringify({ ok: true, restarted: true, pid: health.pid }) + '\n', 0);
+      return writeAndExit(process.stdout, JSON.stringify({ ok: true, restarted: true, pid: health.pid, version: health.version }) + '\n', 0);
     }
     // unlock
     const body = Buffer.from(JSON.stringify({ bindings: restArgs }), 'utf8');
@@ -268,4 +305,13 @@ async function main() {
   return exitErr({ error: 'upstream_http_error', status: res.status, reason: res.body.toString('utf8').slice(0, 4096) }, 1);
 }
 
-main().catch((err) => exitErr({ error: 'client_error', reason: err.message, remediation: 'Run: sap doctor' }, 2));
+if (process.argv[2] === '__serve') {
+  await runProxyDaemon(process.argv.slice(3));
+} else {
+  main().catch((err) => {
+    if (err?.code === 'protocol_mismatch') {
+      return exitErr({ error: 'protocol_mismatch', reason: err.message, remediation: err.remediation || 'Run: sap restart' }, 1);
+    }
+    return exitErr({ error: 'client_error', reason: err.message, remediation: 'Run: sap doctor' }, 2);
+  });
+}

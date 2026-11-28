@@ -31,7 +31,7 @@ export function defaultPaths() {
   };
 }
 
-function isTrustedModeAndOwner(st, { myUid, myGid, strictRoot }) {
+export function isTrustedModeAndOwner(st, { myUid, myGid, strictRoot }) {
   if (strictRoot) return st.uid === 0 && (st.mode & 0o022) === 0;
   if (st.uid !== 0 && st.uid !== myUid) return false;
   if ((st.mode & 0o002) !== 0) return false; // Never allow world-writable
@@ -41,6 +41,25 @@ function isTrustedModeAndOwner(st, { myUid, myGid, strictRoot }) {
     if (st.gid !== 0 && st.gid !== 80) return false;
   }
   return true;
+}
+
+export function verifyTrustedScriptPath(scriptPath, { strictRoot = false } = {}) {
+  if (typeof scriptPath !== 'string' || !scriptPath) {
+    throw new Error('Server entrypoint path must be a non-empty string');
+  }
+  const info = os.userInfo();
+  const opts = { myUid: info.uid, myGid: info.gid, strictRoot };
+  const real = fs.realpathSync(scriptPath);
+  const fileStat = fs.lstatSync(real);
+  if (!fileStat.isFile() || !isTrustedModeAndOwner(fileStat, opts)) {
+    throw new Error(`Untrusted server entrypoint file: ${real}`);
+  }
+  const parentDir = path.dirname(real);
+  const dirStat = fs.lstatSync(fs.realpathSync(parentDir));
+  if (!dirStat.isDirectory() || !isTrustedModeAndOwner(dirStat, opts)) {
+    throw new Error(`Untrusted server entrypoint directory: ${parentDir}`);
+  }
+  return real;
 }
 
 export function resolveSystemBinary(name, { dirs = SYSTEM_BIN_DIRS, strictRoot = false } = {}) {
@@ -171,7 +190,7 @@ export function udsRequest({ socketPath, method = 'GET', reqPath, headers = {}, 
       reqHeaders[lower] = v;
     }
     if (body && body.length > 0) reqHeaders['content-length'] = String(body.length);
-    const req = http.request({ socketPath, method, path: reqPath, headers: reqHeaders, timeout: timeoutMs }, (res) => {
+    const req = http.request({ socketPath, agent: false, method, path: reqPath, headers: reqHeaders, timeout: timeoutMs }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
       res.on('end', () => resolve({ status: res.statusCode || 500, headers: res.headers, body: Buffer.concat(chunks) }));

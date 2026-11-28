@@ -6,6 +6,7 @@ import {
   validateSocketPath,
   verifyPrivateFile,
 } from '../shared/runtime.mjs';
+import { checkDaemonCompatibility, SAP_PROTOCOL_VERSION, SAP_VERSION } from '../shared/version.mjs';
 import { loadRouterConfig } from '../proxy/router.mjs';
 import { PROVIDERS, getProvider } from '../proxy/providers/index.mjs';
 
@@ -53,6 +54,30 @@ export async function runDoctorChecks({ socketPath, configPath, providers = PROV
   }
 
   const health = await probeHealth(socketPath);
-  checks.push({ name: 'daemon', ok: Boolean(health?.ok), detail: health || 'stopped' });
-  return { ok, checks };
+  if (!health?.ok) {
+    checks.push({ name: 'daemon', ok: false, detail: 'stopped' });
+  } else {
+    const compat = checkDaemonCompatibility(health);
+    if (compat.action === 'protocol_mismatch') {
+      ok = false;
+      checks.push({
+        name: 'daemon',
+        ok: false,
+        error: compat.reason,
+        remediation: compat.remediation,
+        detail: health,
+      });
+    } else if (compat.action === 'upgrade') {
+      checks.push({
+        name: 'daemon',
+        ok: true,
+        warning: `Running daemon (${compat.daemonVersion}) is older than CLI (${SAP_VERSION}); next request or sap restart will upgrade it`,
+        detail: health,
+      });
+    } else {
+      checks.push({ name: 'daemon', ok: true, detail: health });
+    }
+  }
+
+  return { ok, version: SAP_VERSION, protocolVersion: SAP_PROTOCOL_VERSION, checks };
 }

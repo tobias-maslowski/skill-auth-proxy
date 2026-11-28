@@ -67,7 +67,24 @@ To keep the security core small, auditable, and empirically verified (< 900 LOC 
 
 ---
 
-## Phase 2: `v0.2` — Out-of-Band Write Confirmation & Vault Diagnostics (`ADR-0004`)
+## Phase 1.3: `v0.1.3` — Embeddable Single-File Distribution & Multi-Plugin Coexistence (`ADR-0004`)
+**Goal:** Reposition `sap` as a standalone CLI/daemon runtime and buildable unminified single-file ESM artifact (`dist/sap.mjs`) that consumer plugins can vendor cleanly without PATH collisions, daemon thrashing, or silent policy downgrades.
+
+### Deliverables
+- [x] **Unminified Single-File ESM Bundle (`scripts/build.mjs`, `dist/sap.mjs`):**
+  - Pinned build-time `esbuild` devDependency emitting a zero-runtime-dependency, human-auditable `dist/sap.mjs` (byte-0 `#!/usr/bin/env node\n`, timestamp-free deterministic header, `dist/sap.mjs.sha256`, zero residual dynamic `import()` or `createRequire` shims).
+  - Move `plugin.json` and `hooks.json` to `examples/standalone-plugin/` and add `docs/EMBEDDING.md` with plugin-anchored wrapper, `hosts.json` merge guide, and per-binding `secret.account` template.
+- [x] **Side-Effect-Free Daemon Module & `__serve` Self-Spawn (`src/proxy/daemon.mjs`, `bin/sap`, `src/cli/ensure-proxy.mjs`):**
+  - Extract `runProxyDaemon` into side-effect-free `src/proxy/daemon.mjs` (keeping `if (isMain)` only in thin `src/proxy/server.mjs`); dispatch `bin/sap` `__serve` strictly at `process.argv[2] === '__serve'` before CLI parsing; validate both `selfRealPath` and its parent directory via `verifyTrustedScriptPath()`.
+- [x] **Strict Unknown-Key Rejection & Shared-Daemon Version Skew (`src/proxy/router.mjs`, `src/shared/version.mjs`, `src/cli/doctor.mjs`):**
+  - Add `assertNoUnknownKeys` to `validateHostsConfig()` and `validatePolicy()`; expose `version`, `protocolVersion`, and `busy` in `GET /__health`; add `sap --version` / `sap version`.
+  - Probe `/__health` before dispatch in `sendWithAutoStart()` with fail-closed `protocol_mismatch` and one-way upward auto-restart inside `proxy.lock` (waiting on `busy`, `EPERM`-safe for `v0.5`).
+- [x] **Bundle & Distribution Adversarial Tests (`test/`):**
+  - Parameterize `SAP_BIN` (`npm run test:bundle` runs full suite against `dist/sap.mjs`), plus tests for `__serve` env/arg hardening, symlink + untrusted-dir rejection, version-skew/protocol-mismatch handling, router unknown-key guards, and bundle integrity.
+
+---
+
+## Phase 2: `v0.2` — Out-of-Band Write Confirmation & Vault Diagnostics (`ADR-0005`)
 **Goal:** Add human-in-the-loop native macOS write confirmation dialogs and deep vault-linting diagnostics.
 
 ### Deliverables
@@ -79,7 +96,7 @@ To keep the security core small, auditable, and empirically verified (< 900 LOC 
 
 ---
 
-## Phase 3: `v0.3` — GraphQL Policy & Trusted Documents (`ADR-0005`)
+## Phase 3: `v0.3` — GraphQL Policy & Trusted Documents (`ADR-0006`)
 **Goal:** Safe read/write separation for GraphQL APIs (e.g., Linear, GitHub GraphQL) where all operations use `POST`.
 
 ### Deliverables
@@ -92,7 +109,7 @@ To keep the security core small, auditable, and empirically verified (< 900 LOC 
 
 ---
 
-## Phase 4: `v0.4` — Human-Initiated OAuth 2.1 + PKCE & Device Grant (`ADR-0006`)
+## Phase 4: `v0.4` — Human-Initiated OAuth 2.1 + PKCE & Device Grant (`ADR-0007`)
 **Goal:** Support OAuth-only services without ever popping open unexpected browser windows from background agent requests.
 
 ### Deliverables
@@ -105,7 +122,7 @@ To keep the security core small, auditable, and empirically verified (< 900 LOC 
 
 ---
 
-## Phase 5: `v0.5` — Hardened Profile Installer & Declarative Cookie Sessions (`ADR-0007`)
+## Phase 5: `v0.5` — Hardened Profile Installer & Declarative Cookie Sessions (`ADR-0008`)
 **Goal:** Root-owned deployment profile + OS sandbox templates for T2 prompt-injection resistance, plus declarative cookie-jar sessions for legacy internal endpoints.
 
 ### Deliverables

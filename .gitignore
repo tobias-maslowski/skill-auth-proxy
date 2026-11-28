@@ -17,6 +17,7 @@ report.*.json
 core
 core.*
 coverage/
+dist/
 .env
 .env.*
 node_modules/

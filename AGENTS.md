@@ -3,19 +3,19 @@
 > **READ FIRST:** This file is a routing index (<70 lines) designed to prevent context overload. Only load the scoped docs and ADRs relevant to your current task.
 
 ## 1. Project Mission
-`skill-auth-proxy` (`sap`) is a zero-dependency Node.js authentication reverse proxy and Unix-socket CLI client packaged as an Agent Plugin. It lets standard progressive HTTP skills (`sap get 'https://api.example.com/...' | jq -e`) call authenticated APIs without exposing credentials to the agent's shell environment or LLM transcripts—with zero proprietary skill boilerplate.
+`skill-auth-proxy` (`sap`) is a zero-runtime-dependency Node.js authentication reverse proxy and Unix-socket CLI client built as a standalone tool and embeddable single-file runtime (`dist/sap.mjs`) for consumer Agent Plugins. It lets standard progressive HTTP skills (`sap get 'https://api.example.com/...' | jq -e`) call authenticated APIs without exposing credentials to the agent's shell environment or LLM transcripts—with zero proprietary skill boilerplate.
 
 ## 2. Progressive Context Routing Table
 
 | Path | Responsibility | Governing Docs & ADRs |
 | :--- | :--- | :--- |
-| `docs/ROADMAP.md` | Phased implementation plan (`v0.1`–`v0.5`), scope boundaries, and adversarial test requirements | `docs/ROADMAP.md` |
-| `src/proxy/` | Unix Domain Socket HTTP server, host-direct origin/binding router, pluggable secret providers & vault-origin verifier, RFC 3986 segment builder, byte scrubber | `docs/adr/0001-unix-socket-and-host-pinned-auth.md`, `docs/adr/0002-host-direct-routing.md`, `docs/adr/0003-pluggable-secret-providers.md` |
-| `bin/sap` & `src/cli/` | `node:http` UDS client (`0` stdout bytes on `>=300`), grammar-first URL splitter, atomic lock launcher, `sap unlock` / `doctor` / `restart` | `docs/adr/0001-unix-socket-and-host-pinned-auth.md`, `docs/adr/0002-host-direct-routing.md`, `docs/adr/0003-pluggable-secret-providers.md` |
-| `skills/*/` | Standard `SKILL.md` runbooks invoking `sap` with standard `https://` URLs (zero proprietary sidecar files) | `docs/adr/0002-host-direct-routing.md` |
+| `docs/ROADMAP.md` | Phased implementation plan (`v0.1`–`v0.5`), scope boundaries, and adversarial test requirements | `docs/ROADMAP.md`, `docs/EMBEDDING.md` |
+| `src/proxy/` | Unix Domain Socket HTTP server (`daemon.mjs` / `server.mjs`), host-direct origin/binding router, pluggable secret providers & vault-origin verifier, RFC 3986 segment builder, byte scrubber | `docs/adr/0001-unix-socket-and-host-pinned-auth.md`, `docs/adr/0002-host-direct-routing.md`, `docs/adr/0003-pluggable-secret-providers.md`, `docs/adr/0004-embeddable-single-file-distribution.md` |
+| `bin/sap`, `src/cli/`, `scripts/build.mjs` | `node:http` UDS client (`0` stdout bytes on `>=300`), `__serve` self-spawn, version-skew guard, atomic lock launcher, unminified `dist/sap.mjs` bundler | `docs/adr/0001-unix-socket-and-host-pinned-auth.md`, `docs/adr/0002-host-direct-routing.md`, `docs/adr/0003-pluggable-secret-providers.md`, `docs/adr/0004-embeddable-single-file-distribution.md` |
+| `skills/*/` | Standard `SKILL.md` runbooks invoking `sap` with standard `https://` URLs (zero proprietary sidecar files) | `docs/adr/0002-host-direct-routing.md`, `docs/EMBEDDING.md` |
 
 ## 3. Non-Negotiable Security & Architectural Rules
-1. **Node Built-Ins Only:** Use **only** built-in `node:*` modules and global `fetch`. Forbidden: npm runtime dependencies, `node:vm`, `module.register`, custom loaders, or `--experimental-*` flags.
+1. **Node Built-Ins Only at Runtime:** Runtime code (`bin/sap`, `src/`, `dist/sap.mjs`) uses **only** built-in `node:*` modules and global `fetch`. Forbidden at runtime: npm runtime dependencies, `node:vm`, `module.register`, custom loaders, or `--experimental-*` flags. (Pinned build-time `esbuild` devDependency is allowed solely to emit the unminified `dist/sap.mjs` bundle.)
 2. **Unix Domain Socket & Atomic Node Lock:** Never bind an unauthenticated TCP port for proxy traffic. Verify `~/.skill-auth-proxy/` has `(st.mode & 0o777) === 0o700` and `realpath === dir`, enforce `Buffer.byteLength(sockPath) <= 103`, set `process.umask(0o177)` before `server.listen()`, and synchronize startup with atomic `fs.mkdirSync(lockDir, { mode: 0o700 })` (never `flock`, which is absent on macOS).
 3. **Strict Allowlist Env & Binary Launch:** Resolve `node` and provider binaries (e.g., `op`) from hardcoded system paths verified for non-group/world-writable ownership (`uid === 0 || uid === os.userInfo().uid`; strict `uid === 0` in Hardened Profile; never caller `$PATH`), `HOME`/`USER` from `os.userInfo()`, and OS-verified `TMPDIR`. Pass `--socket`/`--config` via CLI args (not env). Spawn with `env -i` and `--disable-sigusr1`, passing **only** `{ HOME, USER, LOGNAME, TMPDIR, LANG, XDG_RUNTIME_DIR }`. Abort startup if any other key exists in `process.env`.
 4. **Pluggable Providers, Unconditional Vault-Carried Origin Binding, & Host-Direct Routing:**

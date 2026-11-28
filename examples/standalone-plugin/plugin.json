@@ -1,0 +1,10 @@
+{
+  "name": "skill-auth-proxy",
+  "version": "0.1.3",
+  "description": "Optional standalone Agent Plugin wrapper for skill-auth-proxy (sap). For embedding sap inside consumer plugins, see docs/EMBEDDING.md.",
+  "skills": ["../../skills"],
+  "hooks": "./hooks.json",
+  "bin": {
+    "sap": "../../bin/sap"
+  }
+}

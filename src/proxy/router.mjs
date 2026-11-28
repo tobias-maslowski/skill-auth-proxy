@@ -69,13 +69,35 @@ function assertPolicyPath(p, label) {
   }
 }
 
+const ALLOWED_TOP_LEVEL_KEYS = new Set(['providers', 'bindings']);
+const ALLOWED_BINDING_KEYS = new Set([
+  'origin', 'secret', 'secretTtlSeconds', 'maxRequestBodyBytes', 'maxResponseBodyBytes', 'auth', 'policy',
+]);
+const ALLOWED_POLICY_KEYS = new Set(['allow', 'deny', 'allowHeaders', 'allowQueryParams']);
+const ALLOWED_RULE_KEYS = new Set(['methods', 'paths']);
+const ALLOWED_AUTH_KEYS = {
+  bearer: new Set(['type', 'field']),
+  basic: new Set(['type', 'usernameField', 'passwordField']),
+  header: new Set(['type', 'headerName', 'field', 'prefix']),
+};
+
+function assertNoUnknownKeys(obj, allowed, label) {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) {
+      throw new Error(`Unknown key "${key}" in ${label}`);
+    }
+  }
+}
+
 function validatePolicy(policy, label) {
   if (!policy || typeof policy !== 'object' || Array.isArray(policy)) throw new Error(`${label} must be an object`);
+  assertNoUnknownKeys(policy, ALLOWED_POLICY_KEYS, label);
   if (!Array.isArray(policy.allow)) throw new Error(`${label}.allow must be an array`);
   for (const rule of policy.allow) {
-    if (!rule || typeof rule !== 'object' || !Array.isArray(rule.methods) || !Array.isArray(rule.paths)) {
+    if (!rule || typeof rule !== 'object' || Array.isArray(rule) || !Array.isArray(rule.methods) || !Array.isArray(rule.paths)) {
       throw new Error(`${label}.allow entries require methods[] and paths[]`);
     }
+    assertNoUnknownKeys(rule, ALLOWED_RULE_KEYS, `${label}.allow[]`);
     for (const m of rule.methods) if (!ALLOWED_METHODS.has(m)) throw new Error(`${label} disallowed method: ${m}`);
     assertStringArray(rule.paths, `${label}.allow[].paths`);
     for (const p of rule.paths) assertPolicyPath(p, `${label}.allow[].paths`);
@@ -87,7 +109,8 @@ function validatePolicy(policy, label) {
         assertPolicyPath(d, `${label}.deny`);
         continue;
       }
-      if (!d || typeof d !== 'object' || !Array.isArray(d.paths)) throw new Error(`${label}.deny entry invalid`);
+      if (!d || typeof d !== 'object' || Array.isArray(d) || !Array.isArray(d.paths)) throw new Error(`${label}.deny entry invalid`);
+      assertNoUnknownKeys(d, ALLOWED_RULE_KEYS, `${label}.deny[]`);
       if (d.methods !== undefined && (!Array.isArray(d.methods) || d.methods.some((m) => !ALLOWED_METHODS.has(m)))) {
         throw new Error(`${label}.deny[].methods invalid`);
       }
@@ -115,6 +138,7 @@ export function validateHostsConfig(rawConfig, { providers: registry = PROVIDERS
   if (rawConfig.op !== undefined) {
     throw new Error('hosts.json top-level "op" was replaced by "providers.1password" in v0.1.2');
   }
+  assertNoUnknownKeys(rawConfig, ALLOWED_TOP_LEVEL_KEYS, 'hosts.json');
 
   if (rawConfig.providers === undefined) {
     const hasLegacyBindingSecret =
@@ -174,6 +198,7 @@ export function validateHostsConfig(rawConfig, { providers: registry = PROVIDERS
     if (b.provider !== undefined) {
       throw new Error(`bindings.${id}.provider must be configured under bindings.${id}.secret.provider`);
     }
+    assertNoUnknownKeys(b, ALLOWED_BINDING_KEYS, `bindings.${id}`);
 
     const origin = assertCanonicalHttpsOrigin(b.origin, `bindings.${id}.origin`);
 
@@ -181,19 +206,22 @@ export function validateHostsConfig(rawConfig, { providers: registry = PROVIDERS
     if (!auth || typeof auth !== 'object' || Array.isArray(auth)) throw new Error(`bindings.${id}.auth required`);
     let normalizedAuth;
     if (auth.type === 'bearer') {
+      assertNoUnknownKeys(auth, ALLOWED_AUTH_KEYS.bearer, `bindings.${id}.auth`);
       if (typeof auth.field !== 'string' || !auth.field || CONTROL_RE.test(auth.field)) {
         throw new Error(`bindings.${id}.auth.field must be a valid non-empty string`);
       }
       normalizedAuth = { type: 'bearer', field: auth.field };
     } else if (auth.type === 'basic') {
+      assertNoUnknownKeys(auth, ALLOWED_AUTH_KEYS.basic, `bindings.${id}.auth`);
       if (
         typeof auth.usernameField !== 'string' || !auth.usernameField || CONTROL_RE.test(auth.usernameField) ||
         typeof auth.passwordField !== 'string' || !auth.passwordField || CONTROL_RE.test(auth.passwordField)
       ) throw new Error(`bindings.${id}.auth basic fields must be valid non-empty strings`);
       normalizedAuth = { type: 'basic', usernameField: auth.usernameField, passwordField: auth.passwordField };
     } else if (auth.type === 'header') {
+      assertNoUnknownKeys(auth, ALLOWED_AUTH_KEYS.header, `bindings.${id}.auth`);
       const hLower = typeof auth.headerName === 'string' ? auth.headerName.toLowerCase() : '';
-      const prefix = auth.prefix ?? '';
+      const prefix = auth.prefix !== undefined ? auth.prefix : '';
       if (
         !hLower || !HEADER_NAME_RE.test(hLower) || DISALLOWED_AUTH_HEADERS.has(hLower) ||
         hLower.startsWith('proxy-') || hLower.startsWith('x-forwarded-') || hLower.startsWith('x-sap-') ||

@@ -1,16 +1,21 @@
 {
   "name": "skill-auth-proxy",
-  "version": "0.1.2",
-  "description": "Zero-dependency Node.js Unix-socket authentication reverse proxy and CLI client for progressive HTTP agent skills",
+  "version": "0.1.3",
+  "description": "Zero-dependency Node.js Unix-socket authentication reverse proxy and embeddable CLI client",
   "type": "module",
   "bin": {
     "sap": "./bin/sap"
   },
   "scripts": {
-    "test": "node --test test/*.test.mjs"
+    "build": "node scripts/build.mjs",
+    "test": "node --test test/*.test.mjs",
+    "test:bundle": "npm run build && SAP_BIN=dist/sap.mjs node --test test/*.test.mjs"
   },
   "engines": {
     "node": ">=22.0.0"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
 }

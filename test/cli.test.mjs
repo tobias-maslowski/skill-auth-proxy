@@ -13,7 +13,7 @@ import { PROVIDERS } from '../src/proxy/providers/index.mjs';
 import { udsRequest } from '../src/shared/runtime.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const SAP_BIN = path.join(ROOT, 'bin/sap');
+const SAP_BIN = process.env.SAP_BIN ? path.resolve(ROOT, process.env.SAP_BIN) : path.join(ROOT, 'bin/sap');
 
 function hasJq() {
   const r = spawnSync('jq', ['--version'], { encoding: 'utf8' });
