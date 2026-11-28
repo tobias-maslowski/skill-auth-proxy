@@ -3,27 +3,27 @@
 > **READ FIRST:** This file is a routing index (<70 lines) designed to prevent context overload. Only load the scoped docs and ADRs relevant to your current task.
 
 ## 1. Project Mission
-`skill-auth-proxy` (`sap`) is a zero-dependency Node.js authentication reverse proxy and POSIX CLI client packaged as an Agent Plugin. It lets progressive HTTP skills (`sap get /prefix/... | jq -e`) call authenticated APIs without exposing credentials to the agent's shell environment or LLM transcripts.
+`skill-auth-proxy` (`sap`) is a zero-dependency Node.js authentication reverse proxy and Unix-socket CLI client packaged as an Agent Plugin. It lets progressive HTTP skills (`sap get /prefix/... | jq -e`) call authenticated APIs without exposing credentials to the agent's shell environment or LLM transcripts.
 
 ## 2. Progressive Context Routing Table
 
 | Path | Responsibility | Governing Docs & ADRs |
 | :--- | :--- | :--- |
 | `docs/ROADMAP.md` | Phased implementation plan (`v0.1`–`v0.5`), scope boundaries, and adversarial test requirements | `docs/ROADMAP.md` |
-| `src/proxy/` | Unix Domain Socket HTTP server, vault-bound origin check, segment URL builder, secret scrubber | `docs/adr/0001-unix-socket-and-host-pinned-auth.md` |
-| `bin/sap` & `src/cli/` | `sap` client wrapper (`--fail-with-body`, on-demand start), `sap doctor`, scrubbed daemon launcher | `docs/adr/0001-unix-socket-and-host-pinned-auth.md` |
+| `src/proxy/` | Unix Domain Socket HTTP server, vault-origin verifier, RFC 3986 segment builder, byte scrubber | `docs/adr/0001-unix-socket-and-host-pinned-auth.md` |
+| `bin/sap` & `src/cli/` | `node:http` UDS client (`0` stdout bytes on `>=400`), atomic lock launcher, `sap unlock` / `doctor` | `docs/adr/0001-unix-socket-and-host-pinned-auth.md` |
 | `skills/*/` | Progressive `SKILL.md` runbooks and declarative `route.json` permission-narrowing manifests | `docs/adr/0001-unix-socket-and-host-pinned-auth.md` |
 
 ## 3. Non-Negotiable Security & Architectural Rules
 1. **Node Built-Ins Only:** Use **only** built-in `node:*` modules and global `fetch`. Forbidden: npm runtime dependencies, `node:vm`, `module.register`, custom loaders, or `--experimental-*` flags.
-2. **Unix Domain Socket Inside `0700` Directory:** Never bind an unauthenticated TCP port for proxy traffic. Verify `~/.skill-auth-proxy/` is `0700` (not a symlink), set `process.umask(0o177)` before `server.listen(sockPath)`, and guard daemon startup with `flock`.
-3. **Scrubbed Daemon Launch:** Always spawn the proxy with `env -i`, absolute `/path/to/node`, `--disable-sigusr1` (blocks same-UID debugger attachment), and absolute `/path/to/op`. Refuse to start if `NODE_OPTIONS`, `*_PROXY`, `NODE_TLS_*`, `NODE_EXTRA_CA_CERTS`, or `OP_SERVICE_ACCOUNT_TOKEN` are present.
-4. **Vault-Carried Origin Binding & Trusted Ceilings:**
-   - Verify the target upstream origin against the 1Password item's own URL/`allowed_origin` field (`requireVaultOrigin: true`) and trusted binding ceilings (`hosts.json`).
-   - Untrusted `route.json` files may only **narrow** (intersect) a binding's allowed methods/paths, never widen them or define new origins/secrets.
-5. **Construct-Don't-Filter URLs & Allowlist Headers:**
-   - Never pass agent input to `new URL(userInput, base)`. Split raw paths on `/`, decode each segment once, reject empty/`.`/`..` or segments containing `/ \ ; %` or control chars, match against segment allowlists, and re-encode each segment.
-   - Forward only an explicit header allowlist. Always overwrite `Authorization`/`Cookie`, hard-block `TRACE`/`TRACK`/`CONNECT`, and set `redirect: "manual"`.
-6. **Literal Secret Scrubbing & Structured Errors:**
-   - Replace exact matches of any injected secret (raw, base64, URL-encoded) in response headers/bodies with `[REDACTED]`.
-   - Always return structured JSON errors with `X-Skill-Proxy-Error` codes (`policy_denied_method`, `auth_required`, etc.) and invoke via `sap` (`curl --fail-with-body` + `pipefail`).
+2. **Unix Domain Socket & Atomic Node Lock:** Never bind an unauthenticated TCP port for proxy traffic. Verify `~/.skill-auth-proxy/` has `(st.mode & 0o777) === 0o700` and `realpath === dir`, enforce `Buffer.byteLength(sockPath) <= 103`, set `process.umask(0o177)` before `server.listen()`, and synchronize startup with atomic `fs.mkdirSync(lockDir, { mode: 0o700 })` (never `flock`, which is absent on macOS).
+3. **Strict Allowlist Env & Binary Launch:** Resolve `node` and `op` from hardcoded root-owned paths (never caller `$PATH`) and `HOME`/`USER` from `os.userInfo()` (never caller `$HOME`). Spawn with `env -i` and `--disable-sigusr1`, passing **only** `{ HOME, USER, LOGNAME, TMPDIR, LANG, XDG_RUNTIME_DIR }`. Abort startup if any other key exists in `process.env`.
+4. **Unconditional Vault-Carried Origin Binding & Conjunctive Ceilings:**
+   - Fetch secrets via `op item get --format json --reveal` (with account/item singleflight locking) and unconditionally assert the item's `sap_allowed_origin` custom field (or `urls[].href`) matches the binding's canonical `origin`.
+   - Evaluate `hosts.json` ceilings and `route.json` narrowing conjunctively at runtime (`evalCeiling(req) && evalRoute(req)`).
+5. **Construct-Don't-Filter URLs, Closed Methods, & Forbidden Headers:**
+   - Enforce closed methods `{ GET, HEAD, POST, PUT, PATCH, DELETE }`, reject bodies on `GET`/`HEAD`, decode path segments once, reject `.`, `..`, `/ \ ; %`, and `0x00`–`0x1F`/`0x7F`–`0x9F`, and re-encode with an RFC 3986 `pchar` encoder preserving `:` and `@`.
+   - Rebuild queries via `URLSearchParams` (blocking auth/override keys), enforce an immutable forbidden-header set, and use `redirect: "manual"`.
+6. **Multi-Encoding Byte Scrubbing & Zero-Stdout Error Contract:**
+   - Scrub secrets (`>= 8` bytes) across raw, `base64`, `base64url`, `encodeURIComponent`, JSON-escaped, and composite Basic `base64(user:pass)` forms; strip `Content-Encoding`/`Set-Cookie*` and recompute `Content-Length`.
+   - On HTTP `>= 400`, `sap` must write **0 bytes to `stdout`**, output structured `X-Skill-Proxy-Error` JSON to `stderr`, and exit non-zero.

@@ -1,44 +1,47 @@
 # `skill-auth-proxy` (`sap`) Roadmap
 
-To keep the security core small, auditable, and empirically verified, implementation is split into focused phases. Each phase past `v0.1` gets its own dedicated ADR before code is written.
+To keep the security core small, auditable, and empirically verified (< 900 LOC for `v0.1`), implementation is split into focused phases. Each phase past `v0.1` gets its own dedicated ADR before code is written.
 
 ---
 
-## Phase 1: `v0.1` — Hardened Core Proxy & `sap` CLI (Governing ADR: `ADR-0001`)
-**Goal:** A ~350-line, zero-dependency Unix Domain Socket reverse proxy + POSIX `sap` CLI wrapper supporting static 1Password credentials (`bearer`, `basic`, `header`) with constructive URL validation and response secret scrubbing.
+## Phase 1: `v0.1` — Hardened Core Proxy, Vault-Origin Binding, & `sap` UDS Client (`ADR-0001`)
+**Goal:** A zero-dependency Node.js Unix Domain Socket reverse proxy + `node:http` `sap` CLI client supporting 1Password credentials (`bearer`, `basic`, `header`) with unconditional vault-origin verification, singleflight locking, RFC 3986 constructive URL validation, and multi-encoding byte scrubbing.
 
 ### Deliverables
-- [ ] **Daemon Launch & Socket Hygiene (`src/proxy/server.mjs`, `src/cli/ensure-proxy.sh`):**
-  - `0700` directory verification (`lstat`, no symlinks), `process.umask(0o177)` before `listen`, `flock` single-instance lock.
-  - Scrubbed startup (`env -i`, absolute `node` & `op` paths, `--disable-sigusr1`, rejection of `NODE_OPTIONS`, `*_PROXY`, `NODE_TLS_*`, `OP_SERVICE_ACCOUNT_TOKEN`).
-  - `/__health` endpoint returning daemon version, PID, and socket inode; idle auto-shutdown timer (15 min) and secret `Buffer` TTL eviction + `.fill(0)` (10 min).
-- [ ] **Construct-Don't-Filter Router & Policy Engine (`src/proxy/router.mjs`):**
-  - Trusted `hosts.json` bindings with method + segment-glob path ceilings (`allow` & `deny` rules).
-  - Untrusted `route.json` discovery from configured `routeSources` with strict intersection (narrowing-only) semantics.
-  - Single-decode segment validator (rejecting `.`, `..`, `/ \ ; %`, control chars, non-origin-form URLs) and strict header/query allowlisting.
-- [ ] **Upstream Forwarder & Literal Secret Scrubber (`src/proxy/forward.mjs`):**
-  - `fetch()` with `redirect: "manual"`, upstream timeouts, response size limits, and exact-match redaction (`[REDACTED]`) of raw, base64, and URL-encoded secret values in response headers and bodies.
-  - Structured JSONL audit logger (`~/.skill-auth-proxy/audit.jsonl`, `0600`) recording timestamp, binding, method, normalized path, status, and policy decision.
-- [ ] **`sap` CLI Wrapper & Example Skill (`bin/sap`, `skills/example-github/`):**
-  - `sap <method> <path>` wrapper with on-demand daemon start, `curl --fail-with-body`, structured error output (`X-Skill-Proxy-Error`), `sap unlock`, and `sap doctor`.
+- [ ] **Atomic Lock Launcher & Socket Hygiene (`src/proxy/server.mjs`, `src/cli/ensure-proxy.mjs`):**
+  - `0700` directory verification (`lstat` with `(st.mode & 0o777) === 0o700`, `realpathSync(dir) === dir`), `Buffer.byteLength(sockPath) <= 103`, `process.umask(0o177)` before `listen`, and inode-verified unlink on shutdown.
+  - Portable Node atomic startup locking via `fs.mkdirSync(lockDir, { mode: 0o700 })` with stale-PID recovery and pre-unlink `/__health` probe.
+  - OS-verified allowlist launch (`HOME`/`USER` from `os.userInfo()`, hardcoded root-owned `node` & `op` paths, `env -i` passing only `{ HOME, USER, LOGNAME, TMPDIR, LANG, XDG_RUNTIME_DIR }`, `--disable-sigusr1`, and hard abort in `server.mjs` if any extra env var is present).
+  - `GET /__health` and `POST /__unlock` internal endpoints; idle auto-shutdown timer (15 min, gated on zero in-flight requests/auth locks) and secret TTL eviction (10 min).
+- [ ] **1Password Vault-Origin Resolver & Singleflight (`src/proxy/vault.mjs`):**
+  - `op item get <itemId> --vault <vault> --account <account> --format json --reveal` with CLI option-injection guards (no leading `-`).
+  - Unconditional verification that the item's `sap_allowed_origin` custom field (or fallback `urls[].href` entry) canonicalizes to `binding.origin`.
+  - Two-level singleflight mutex (`account` + `account:vault:itemId`) with 45s timeout decoupled from client socket disconnect, 30s negative-cache backoff, and at-most-once `401` eviction per 60s window.
+- [ ] **Construct-Don't-Filter Router & Conjunctive Policy Engine (`src/proxy/router.mjs`):**
+  - Trusted `~/.config/skill-auth-proxy/hosts.json` bindings (`origin`, `basePath`, `auth`, `ceiling`) and untrusted `route.json` discovery with runtime conjunctive evaluation (`evalCeiling(req) && evalRoute(req)`).
+  - Closed HTTP method allowlist (`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`), `GET`/`HEAD` body rejection, single-decode segment validator (rejecting `.`, `..`, `/ \ ; %`, ASCII/C1 controls, `U+2028`/`U+2029`), and RFC 3986 `pchar` segment encoder preserving `:` and `@`.
+  - `URLSearchParams` query rebuilding (case-insensitive auth/override denylist + optional `allowQueryParams`) and immutable forbidden header stripping.
+- [ ] **Decompression-Safe Forwarder & Multi-Encoding Byte Scrubber (`src/proxy/forward.mjs`):**
+  - `fetch()` with `redirect: "manual"`, stream-enforced decompressed `maxResponseBodyBytes`, stripping of `Content-Encoding`, `Transfer-Encoding`, `Set-Cookie`, and `Set-Cookie2`, and recomputed `Content-Length`.
+  - Byte-level redaction (`[REDACTED]`) of secrets (`>= 8` bytes) across raw, `base64`, unpadded `base64url`, `encodeURIComponent`, JSON-escaped (`\/`, `\"`, `\\`, `\u0026`), and composite Basic `base64(user:pass)` wire forms.
+  - Structured JSONL audit logger (`~/.skill-auth-proxy/audit.jsonl`, `O_APPEND | O_NOFOLLOW`, `0600`) logging `pathname` + `queryKeys` only.
+- [ ] **`bin/sap` Node.js UDS Client & Example Skill (`bin/sap`, `skills/example-github/`):**
+  - Zero-dependency `node:http` (`{ socketPath }`) client supporting `sap <method> <path>`, `sap unlock`, `sap doctor`, and `sap status`.
+  - Zero-stdout error contract: on HTTP `>= 400`, emits 0 bytes to `stdout`, writes structured `X-Skill-Proxy-Error` JSON to `stderr`, and exits non-zero (causing `| jq -e` to exit `4`).
 - [ ] **`v0.1` Adversarial Test Suite (`test/`):**
-  - Table-driven corpus covering `.%09.`, `%2e%2E`, `\..\`, `..;/`, `/api-admin` prefix collisions, absolute-form `req.url`, header smuggling (`X-Original-URL`, `X-HTTP-Method-Override`), secret reflection scrubbing, `kill -USR1` immunity, socket `0600` mode, and concurrent `ensure-proxy` startup races.
+  - Table-driven corpus covering `.%09.`, `%2e%2E`, `\..\`, `..;/`, `/api-admin` prefix collisions, trailing-slash deny rules, `:customVerb` and `@` segment preservation, absolute-form `req.url`, `GET`-with-body rejection, header/query smuggling (`%5fmethod`, `X-Original-URL`), Basic auth 3-byte quantum-shifted base64 scrubbing, gzip-decompressed `Content-Length` integrity, `kill -USR1` immunity, socket `0600` mode, `sap | jq -e` non-zero failure on 4xx/5xx, and concurrent startup locking.
 
 ---
 
-## Phase 2: `v0.2` — 1Password Vault-Carried Origin Binding & Singleflight UX (`ADR-0002`)
-**Goal:** Eliminate `hosts.json` rebinding risk in the Standard Profile by reading the allowed upstream origin directly from each 1Password item, and make biometric unlock predictable.
+## Phase 2: `v0.2` — Out-of-Band Write Confirmation & Vault Diagnostics (`ADR-0002`)
+**Goal:** Add human-in-the-loop native macOS write confirmation dialogs and deep vault-linting diagnostics.
 
 ### Deliverables
-- [ ] **Vault-Carried Origin Verification:**
-  - Fetch secret value and item URL/website metadata together via `op item get --format json`.
-  - Canonicalize the vault item's URL origin and enforce `vaultOrigin === targetOrigin` before credential injection.
-- [ ] **Account- & Item-Keyed Singleflight + Backoff:**
-  - Singleflight lock keyed by 1Password account (for authorization) and `op://` reference (for item reads), with child-process timeout cleanup and 30s negative-cache backoff on rejection/cancel.
-  - At-most-once `401` cache eviction per window (failing closed with `credential_rejected` to prevent attacker-triggered TouchID prompt storms).
-- [ ] **Pre-Unlock & Native Prompt Context:**
-  - `sap unlock --bindings <id,...>` for pre-warming credentials before unattended agent runs.
-  - Optional macOS notification banner naming the binding and target origin right before invoking `op` or confirming a write operation (`confirm: "dialog"` via `osascript`).
+- [ ] **Native Write Confirmation (`confirm: "dialog" | "notify"`):**
+  - Out-of-band macOS confirmation dialog (`osascript`) displaying binding, HTTP method, and canonical path before forwarding state-changing requests, with short-lived per-template approval caching.
+  - Pre-prompt notification banner before cold 1Password biometric requests so users can correlate TouchID prompts with binding intent.
+- [ ] **Enhanced `sap doctor` & `sap unlock --all`:**
+  - Verifies 1Password items have valid `sap_allowed_origin` / `urls[]` entries matching `hosts.json`, checks directory/file permissions and ancestor symlinks, and optionally probes upstream readiness.
 
 ---
 
@@ -64,7 +67,7 @@ To keep the security core small, auditable, and empirically verified, implementa
   - Ephemeral/fixed loopback listener bound strictly to literal `127.0.0.1` (never `localhost`), 256-bit single-use `state`, `S256` PKCE, RFC 9207 `iss` validation, and 120s hard close timeout.
   - RFC 8628 Device Authorization Grant fallback for headless/SSH environments.
 - [ ] **Vault-Backed Refresh Token Persistence & Singleflight Rotation:**
-  - Persist rotated refresh tokens back to 1Password (or signed macOS Keychain helper, decided in `ADR-0004`) with per-binding singleflight refresh locking.
+  - Persist rotated refresh tokens back to 1Password with per-binding singleflight refresh locking.
 
 ---
 
