@@ -11,19 +11,19 @@
 | :--- | :--- | :--- |
 | `docs/ROADMAP.md` | Phased implementation plan (`v0.1`–`v0.5`), scope boundaries, and adversarial test requirements | `docs/ROADMAP.md` |
 | `src/proxy/` | Unix Domain Socket HTTP server, vault-origin verifier, RFC 3986 segment builder, byte scrubber | `docs/adr/0001-unix-socket-and-host-pinned-auth.md` |
-| `bin/sap` & `src/cli/` | `node:http` UDS client (`0` stdout bytes on `>=400`), atomic lock launcher, `sap unlock` / `doctor` | `docs/adr/0001-unix-socket-and-host-pinned-auth.md` |
+| `bin/sap` & `src/cli/` | `node:http` UDS client (`0` stdout bytes on `>=300`), atomic lock launcher, `sap unlock` / `doctor` / `restart` | `docs/adr/0001-unix-socket-and-host-pinned-auth.md` |
 | `skills/*/` | Progressive `SKILL.md` runbooks and declarative `route.json` permission-narrowing manifests | `docs/adr/0001-unix-socket-and-host-pinned-auth.md` |
 
 ## 3. Non-Negotiable Security & Architectural Rules
 1. **Node Built-Ins Only:** Use **only** built-in `node:*` modules and global `fetch`. Forbidden: npm runtime dependencies, `node:vm`, `module.register`, custom loaders, or `--experimental-*` flags.
 2. **Unix Domain Socket & Atomic Node Lock:** Never bind an unauthenticated TCP port for proxy traffic. Verify `~/.skill-auth-proxy/` has `(st.mode & 0o777) === 0o700` and `realpath === dir`, enforce `Buffer.byteLength(sockPath) <= 103`, set `process.umask(0o177)` before `server.listen()`, and synchronize startup with atomic `fs.mkdirSync(lockDir, { mode: 0o700 })` (never `flock`, which is absent on macOS).
-3. **Strict Allowlist Env & Binary Launch:** Resolve `node` and `op` from hardcoded root-owned paths (never caller `$PATH`) and `HOME`/`USER` from `os.userInfo()` (never caller `$HOME`). Spawn with `env -i` and `--disable-sigusr1`, passing **only** `{ HOME, USER, LOGNAME, TMPDIR, LANG, XDG_RUNTIME_DIR }`. Abort startup if any other key exists in `process.env`.
+3. **Strict Allowlist Env & Binary Launch:** Resolve `node` and `op` from hardcoded system paths verified for non-group/world-writable ownership (`uid === 0 || uid === os.userInfo().uid`; strict `uid === 0` in Hardened Profile; never caller `$PATH`), `HOME`/`USER` from `os.userInfo()`, and OS-verified `TMPDIR`. Pass `--socket`/`--config` via CLI args (not env). Spawn with `env -i` and `--disable-sigusr1`, passing **only** `{ HOME, USER, LOGNAME, TMPDIR, LANG, XDG_RUNTIME_DIR }`. Abort startup if any other key exists in `process.env`.
 4. **Unconditional Vault-Carried Origin Binding & Conjunctive Ceilings:**
-   - Fetch secrets via `op item get --format json --reveal` (with account/item singleflight locking) and unconditionally assert the item's `sap_allowed_origin` custom field (or `urls[].href`) matches the binding's canonical `origin`.
-   - Evaluate `hosts.json` ceilings and `route.json` narrowing conjunctively at runtime (`evalCeiling(req) && evalRoute(req)`).
+   - Fetch secrets via `op item get --format json --reveal` (with account/item singleflight locking) and unconditionally assert the item's `sap_allowed_origin` custom field (failing closed if present and empty/malformed; falling back to `urls[].href` only when absent) canonicalizes (`https:` only) to the binding's `origin`.
+   - Evaluate `hosts.json` ceilings and `route.json` narrowing conjunctively at runtime (`evalCeiling(req) && evalRoute(req)`), quarantining colliding prefixes.
 5. **Construct-Don't-Filter URLs, Closed Methods, & Forbidden Headers:**
-   - Enforce closed methods `{ GET, HEAD, POST, PUT, PATCH, DELETE }`, reject bodies on `GET`/`HEAD`, decode path segments once, reject `.`, `..`, `/ \ ; %`, and `0x00`–`0x1F`/`0x7F`–`0x9F`, and re-encode with an RFC 3986 `pchar` encoder preserving `:` and `@`.
+   - Enforce closed methods `{ GET, HEAD, POST, PUT, PATCH, DELETE }`, reject bodies on `GET`/`HEAD`, decode path segments once, reject `.`, `..`, `/ \ ; %`, and `0x00`–`0x1F`/`0x7F`–`0x9F`, and re-encode with an RFC 3986 `pchar` encoder (minus `;`) preserving `:` and `@`.
    - Rebuild queries via `URLSearchParams` (blocking auth/override keys), enforce an immutable forbidden-header set, and use `redirect: "manual"`.
 6. **Multi-Encoding Byte Scrubbing & Zero-Stdout Error Contract:**
    - Scrub secrets (`>= 8` bytes) across raw, `base64`, `base64url`, `encodeURIComponent`, JSON-escaped, and composite Basic `base64(user:pass)` forms; strip `Content-Encoding`/`Set-Cookie*` and recompute `Content-Length`.
-   - On HTTP `>= 400`, `sap` must write **0 bytes to `stdout`**, output structured `X-Skill-Proxy-Error` JSON to `stderr`, and exit non-zero.
+   - On HTTP `>= 300`, `sap` must write **0 bytes to `stdout`**, output structured JSON to `stderr` (`upstream_redirect` with scrubbed `Location` on `3xx`; `X-Skill-Proxy-Error` on `>= 400`), and exit non-zero.

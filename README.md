@@ -23,8 +23,8 @@ It replaces fleets of stateful local `stdio` MCP servers and leaky `op run` shel
 │  1. Reads progressive skill: skills/<name>/SKILL.md            │
 │  2. Invokes the `sap` UDS CLI client + jq -e:                  │
 │     sap get /github/user/repos | jq -e '.[].full_name'         │
-│     (On HTTP >= 400: 0 bytes on stdout -> jq exits 4;          │
-│      structured JSON error + remediation printed to stderr)    │
+│     (On HTTP >= 300: 0 bytes on stdout -> jq exits 4;          │
+│      structured JSON error/redirect printed to stderr)         │
 └───────────────────────────────┬────────────────────────────────┘
                                 │ (0600 Unix Socket inside 0700 dir)
                                 │ (Atomic mkdir lock; scrubbed allowlist env; --disable-sigusr1)
@@ -74,19 +74,19 @@ It replaces fleets of stateful local `stdio` MCP servers and leaky `op run` shel
 
 1. **Unconditional Vault-Carried Origin Binding:**
    - The proxy fetches credentials via `op item get <itemId> --vault <vaultId> --account <accountId> --format json --reveal`.
-   - It inspects the item's `sap_allowed_origin` custom field (falling back to any matching entry in `urls[].href`) and requires an exact canonical origin match (`https://api.github.com`) before injecting credentials. There is no config boolean to disable this check.
+   - It inspects the item's `sap_allowed_origin` custom field (failing closed if present and empty/malformed; falling back to `urls[].href` only when absent) and requires an exact canonical `https:` origin match (`https://api.github.com`) before injecting credentials. There is no config boolean to disable this check.
 2. **Trusted Ceilings & Runtime Conjunctive Narrowing:**
    - `~/.config/skill-auth-proxy/hosts.json` (`0600` in `0700` dir) defines each binding's single canonical `origin`, optional `basePath`, auth scheme (`bearer`, `basic`, `header`), and policy **ceiling** (`allow` & `deny` method + path rules).
-   - Skill `route.json` files are evaluated conjunctively at runtime (`evalCeiling(req) && evalRoute(req)`), so routes can only narrow access.
+   - Skill `route.json` files are evaluated conjunctively at runtime (`evalCeiling(req) && evalRoute(req)`), so routes can only narrow access; colliding prefixes are quarantined and surfaced in `sap doctor`.
 3. **Construct-Don't-Filter RFC 3986 Segment Builder & Closed Allowlists:**
-   - Enforces origin-form targets, strips single leading `/`, rejects `//`, decodes each path segment once, rejects `.`, `..`, `/ \ ; %`, and ASCII/C1 control chars (`0x00`–`0x1F`, `0x7F`–`0x9F`), and re-encodes segments with an RFC 3986 `pchar` encoder preserving `:` and `@`.
+   - Enforces origin-form targets, strips single leading `/`, rejects `//`, decodes each path segment once, rejects `.`, `..`, `/ \ ; %`, and ASCII/C1 control chars (`0x00`–`0x1F`, `0x7F`–`0x9F`), and re-encodes segments with an RFC 3986 `pchar` encoder (minus `;`) preserving `:` and `@`.
    - Enforces a closed HTTP method set (`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`), rejects bodies on `GET`/`HEAD`, rebuilds query strings via `URLSearchParams` (blocking auth/override keys), and strips an immutable forbidden-header set (`Authorization`, `Cookie`, `Host`, `X-HTTP-Method-Override`, `X-Original-URL`, `X-Rewrite-URL`, `Forwarded`, `Proxy-*`).
 4. **Comprehensive Byte-Level Secret Scrubbing & Decompression Safety:**
    - Uses `redirect: "manual"` and streams decompressed response chunks up to `maxResponseBodyBytes` (preventing gzip bombs), strips `Content-Encoding`, `Transfer-Encoding`, `Set-Cookie`, and `Set-Cookie2`, and recomputes `Content-Length`.
    - Scrubs raw, standard `base64`, unpadded `base64url`, `encodeURIComponent`, JSON-escaped (`\/`, `\"`, `\\`, `\u0026`), and—for `basic` auth—the **composite `base64(user + ":" + pass)` wire credential** (preventing 3-byte base64 quantum shift bypasses).
 5. **OS-Verified Allowlist Launch & `node:http` `sap` Client:**
-   - Launched with an exact environment allowlist (`HOME`, `USER`, `LOGNAME`, `TMPDIR`, `LANG`, plus validated Linux `XDG_RUNTIME_DIR`) derived from `os.userInfo()` (never caller `$HOME` or `$PATH`), absolute root-owned binary paths, `--disable-sigusr1`, and atomic `fs.mkdirSync` locking.
-   - `bin/sap` uses built-in `node:http` (`{ socketPath }`) rather than `curl`: on HTTP `>= 400`, it emits **0 bytes to `stdout`** and prints structured JSON errors to `stderr`, causing `sap get ... | jq -e ...` to fail deterministically (`jq` exit `4`) even without outer-shell `pipefail`.
+   - Launched with an exact environment allowlist (`HOME`, `USER`, `LOGNAME`, `TMPDIR`, `LANG`, plus validated Linux `XDG_RUNTIME_DIR`) derived from `os.userInfo()` and OS-verified `TMPDIR` (never caller `$HOME`, `$TMPDIR`, or `$PATH`), runtime paths passed via `--socket`/`--config` CLI args, hardcoded system binary paths verified for non-group/world-writable ownership (`uid === 0 || uid === user`; strict `uid === 0` in `v0.5` Hardened), `--disable-sigusr1`, and atomic `fs.mkdirSync` locking.
+   - `bin/sap` uses built-in `node:http` (`{ socketPath }`) rather than `curl`: on HTTP `>= 300`, it emits **0 bytes to `stdout`** and prints structured JSON to `stderr` (`upstream_redirect` with scrubbed `Location` on `3xx`; error + remediation on `>= 400`), causing `sap get ... | jq -e ...` to fail deterministically (`jq` exit `4`) even without outer-shell `pipefail`.
 
 ---
 
