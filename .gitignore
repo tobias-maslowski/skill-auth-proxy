@@ -4,12 +4,12 @@
 .idea/
 .vscode/
 
-# Runtime & Local State
+# Runtime Sockets, Locks & Logs (never store plaintext tokens in repo)
 *.sock
 *.pid
+*.lock
 *.log
+*.jsonl
 .env
 .env.*
-tokens.json
-state.json
 node_modules/
