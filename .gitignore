@@ -1,0 +1,15 @@
+# OS & Editor
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Runtime & Local State
+*.sock
+*.pid
+*.log
+.env
+.env.*
+tokens.json
+state.json
+node_modules/
