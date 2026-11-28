@@ -152,7 +152,7 @@ export function appendAuditLog(auditPath, entry) {
     const record = {
       timestamp: new Date().toISOString(),
       bindingId: entry.bindingId ?? null,
-      routePrefix: entry.routePrefix ?? null,
+      origin: entry.origin ?? null,
       method: entry.method ?? null,
       pathname: entry.pathname ?? null,
       queryKeys: entry.queryKeys ?? [],

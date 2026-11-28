@@ -1,6 +1,4 @@
 import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import { verifyPrivateFile } from '../shared/runtime.mjs';
 
 export const ALLOWED_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']);
@@ -21,6 +19,8 @@ export const BLOCKED_QUERY_KEYS = new Set([
 
 const CONTROL_RE = /[\x00-\x1F\x7F-\x9F\u2028\u2029]/;
 const BAD_SEGMENT_RE = /[\/\\;%\x00-\x1F\x7F-\x9F\u2028\u2029]/;
+const BAD_POLICY_PATH_RE = /[?#\\;%\x00-\x1F\x7F-\x9F\u2028\u2029]/;
+const BINDING_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const PCHAR_NO_SEMI = new Set(
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$&'()*+,=:@".split('').map((c) => c.charCodeAt(0)),
@@ -28,7 +28,12 @@ const PCHAR_NO_SEMI = new Set(
 
 export const isForbiddenHeader = (name) => {
   const lower = name.toLowerCase();
-  return FORBIDDEN_HEADERS.has(lower) || lower.startsWith('proxy-') || lower.startsWith('x-forwarded-');
+  return (
+    FORBIDDEN_HEADERS.has(lower) ||
+    lower.startsWith('proxy-') ||
+    lower.startsWith('x-forwarded-') ||
+    lower.startsWith('x-sap-')
+  );
 };
 
 export function encodePcharSegment(segment) {
@@ -63,8 +68,14 @@ function assertStringArray(val, label) {
   }
 }
 
+function assertPolicyPath(p, label) {
+  if (typeof p !== 'string' || !p.startsWith('/') || p.includes('//') || p.includes('..') || BAD_POLICY_PATH_RE.test(p)) {
+    throw new Error(`${label} contains invalid path pattern "${p}": must start with '/' and omit ?, #, //, .., \\, %, ;, and control chars`);
+  }
+}
+
 function validatePolicy(policy, label) {
-  if (!policy || typeof policy !== 'object') throw new Error(`${label} must be an object`);
+  if (!policy || typeof policy !== 'object' || Array.isArray(policy)) throw new Error(`${label} must be an object`);
   if (!Array.isArray(policy.allow)) throw new Error(`${label}.allow must be an array`);
   for (const rule of policy.allow) {
     if (!rule || typeof rule !== 'object' || !Array.isArray(rule.methods) || !Array.isArray(rule.paths)) {
@@ -72,12 +83,13 @@ function validatePolicy(policy, label) {
     }
     for (const m of rule.methods) if (!ALLOWED_METHODS.has(m)) throw new Error(`${label} disallowed method: ${m}`);
     assertStringArray(rule.paths, `${label}.allow[].paths`);
+    for (const p of rule.paths) assertPolicyPath(p, `${label}.allow[].paths`);
   }
   if (policy.deny !== undefined) {
     if (!Array.isArray(policy.deny)) throw new Error(`${label}.deny must be an array`);
     for (const d of policy.deny) {
       if (typeof d === 'string') {
-        if (!d) throw new Error(`${label}.deny entry must be non-empty`);
+        assertPolicyPath(d, `${label}.deny`);
         continue;
       }
       if (!d || typeof d !== 'object' || !Array.isArray(d.paths)) throw new Error(`${label}.deny entry invalid`);
@@ -85,6 +97,7 @@ function validatePolicy(policy, label) {
         throw new Error(`${label}.deny[].methods invalid`);
       }
       assertStringArray(d.paths, `${label}.deny[].paths`);
+      for (const p of d.paths) assertPolicyPath(p, `${label}.deny[].paths`);
     }
   }
   if (policy.allowHeaders !== undefined) {
@@ -98,28 +111,35 @@ function validatePolicy(policy, label) {
 }
 
 export function validateHostsConfig(rawConfig) {
-  if (!rawConfig || typeof rawConfig !== 'object') throw new Error('hosts.json must be a JSON object');
+  if (!rawConfig || typeof rawConfig !== 'object' || Array.isArray(rawConfig)) {
+    throw new Error('hosts.json must be a JSON object');
+  }
+  if (rawConfig.routeSources !== undefined) {
+    throw new Error('hosts.json routeSources was removed in v0.1.1; remove routeSources and configure access in bindings.<id>.policy');
+  }
   const defaultAccount = rawConfig.op?.account;
   if (defaultAccount !== undefined) assertSafeOpArg(defaultAccount, 'op.account');
-  if (rawConfig.routeSources !== undefined && !Array.isArray(rawConfig.routeSources)) {
-    throw new Error('hosts.json routeSources must be an array');
-  }
-  const routeSources = rawConfig.routeSources ?? [];
   if (!rawConfig.bindings || typeof rawConfig.bindings !== 'object' || Array.isArray(rawConfig.bindings)) {
     throw new Error('hosts.json requires bindings object');
   }
 
-  const bindings = {};
+  const bindings = Object.create(null);
   for (const [id, b] of Object.entries(rawConfig.bindings)) {
-    if (!b || typeof b !== 'object') throw new Error(`bindings.${id} must be an object`);
-    const origin = assertCanonicalHttpsOrigin(b.origin, `bindings.${id}.origin`);
-    const basePath = b.basePath ?? '/';
-    if (
-      typeof basePath !== 'string' || !basePath.startsWith('/') || basePath.includes('//') ||
-      basePath.includes('..') || basePath.includes('\\') || basePath.includes('?') ||
-      basePath.includes('#') || CONTROL_RE.test(basePath)
-    ) throw new Error(`bindings.${id}.basePath is invalid: ${basePath}`);
+    if (!BINDING_ID_RE.test(id)) {
+      throw new Error(`Invalid binding id "${id}": must match /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/`);
+    }
+    if (!b || typeof b !== 'object' || Array.isArray(b)) throw new Error(`bindings.${id} must be an object`);
+    if (b.basePath !== undefined) {
+      throw new Error(`bindings.${id}.basePath was removed in v0.1.1; move the subpath prefix into bindings.${id}.policy paths`);
+    }
+    if (b.ceiling !== undefined) {
+      throw new Error(`bindings.${id}.ceiling was renamed to bindings.${id}.policy in v0.1.1`);
+    }
+    if (b.default !== undefined) {
+      throw new Error(`bindings.${id}.default is not supported; pass -b <bindingId> when multiple bindings share an origin`);
+    }
 
+    const origin = assertCanonicalHttpsOrigin(b.origin, `bindings.${id}.origin`);
     const account = b.account ?? defaultAccount;
     assertSafeOpArg(account, `bindings.${id}.account`);
     assertSafeOpArg(b.vault, `bindings.${id}.vault`);
@@ -129,18 +149,26 @@ export function validateHostsConfig(rawConfig) {
     if (!auth || typeof auth !== 'object') throw new Error(`bindings.${id}.auth required`);
     let normalizedAuth;
     if (auth.type === 'bearer') {
-      if (typeof auth.field !== 'string' || !auth.field) throw new Error(`bindings.${id}.auth.field required`);
+      if (typeof auth.field !== 'string' || !auth.field || CONTROL_RE.test(auth.field)) {
+        throw new Error(`bindings.${id}.auth.field must be a valid non-empty string`);
+      }
       normalizedAuth = { type: 'bearer', field: auth.field };
     } else if (auth.type === 'basic') {
-      if (!auth.usernameField || !auth.passwordField) throw new Error(`bindings.${id}.auth basic fields required`);
+      if (
+        typeof auth.usernameField !== 'string' || !auth.usernameField || CONTROL_RE.test(auth.usernameField) ||
+        typeof auth.passwordField !== 'string' || !auth.passwordField || CONTROL_RE.test(auth.passwordField)
+      ) throw new Error(`bindings.${id}.auth basic fields must be valid non-empty strings`);
       normalizedAuth = { type: 'basic', usernameField: auth.usernameField, passwordField: auth.passwordField };
     } else if (auth.type === 'header') {
       const hLower = typeof auth.headerName === 'string' ? auth.headerName.toLowerCase() : '';
+      const prefix = auth.prefix ?? '';
       if (
         !hLower || !HEADER_NAME_RE.test(hLower) || DISALLOWED_AUTH_HEADERS.has(hLower) ||
-        hLower.startsWith('proxy-') || hLower.startsWith('x-forwarded-') || !auth.field
+        hLower.startsWith('proxy-') || hLower.startsWith('x-forwarded-') || hLower.startsWith('x-sap-') ||
+        typeof auth.field !== 'string' || !auth.field || CONTROL_RE.test(auth.field) ||
+        typeof prefix !== 'string' || CONTROL_RE.test(prefix)
       ) throw new Error(`bindings.${id}.auth header config invalid`);
-      normalizedAuth = { type: 'header', headerName: hLower, field: auth.field, prefix: auth.prefix ?? '' };
+      normalizedAuth = { type: 'header', headerName: hLower, field: auth.field, prefix };
     } else {
       throw new Error(`bindings.${id}.auth.type unsupported: ${auth.type}`);
     }
@@ -152,93 +180,20 @@ export function validateHostsConfig(rawConfig) {
     };
 
     bindings[id] = {
-      id, origin, basePath, account, vault: b.vault, itemId: b.itemId,
+      id, origin, account, vault: b.vault, itemId: b.itemId,
       secretTtlSeconds: posInt(b.secretTtlSeconds, 600, 'secretTtlSeconds'),
       maxRequestBodyBytes: posInt(b.maxRequestBodyBytes, 2 * 1024 * 1024, 'maxRequestBodyBytes'),
       maxResponseBodyBytes: posInt(b.maxResponseBodyBytes, 10 * 1024 * 1024, 'maxResponseBodyBytes'),
       auth: normalizedAuth,
-      ceiling: validatePolicy(b.ceiling, `bindings.${id}.ceiling`),
+      policy: validatePolicy(b.policy, `bindings.${id}.policy`),
     };
   }
-  return { op: { account: defaultAccount }, routeSources, bindings };
-}
-
-const expandHome = (p) => (p === '~' ? os.userInfo().homedir : p.startsWith('~/') ? path.join(os.userInfo().homedir, p.slice(2)) : p);
-
-export function discoverRoutes(routeSources, bindings) {
-  const candidates = [];
-  const errors = [];
-  const seenFiles = new Set();
-
-  for (const src of routeSources) {
-    const dir = path.resolve(expandHome(src));
-    if (!fs.existsSync(dir)) continue;
-    const files = [];
-    const direct = path.join(dir, 'route.json');
-    if (fs.existsSync(direct)) files.push(direct);
-
-    let entries = [];
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
-    for (const ent of entries) {
-      const sub = path.join(dir, ent.name);
-      let isDir = ent.isDirectory();
-      if (!isDir && ent.isSymbolicLink()) {
-        try { isDir = fs.statSync(sub).isDirectory(); } catch {}
-      }
-      if (isDir) {
-        const nested = path.join(sub, 'route.json');
-        if (fs.existsSync(nested)) files.push(nested);
-      }
-    }
-    for (const file of files) {
-      let real;
-      try { real = fs.realpathSync(file); } catch { continue; }
-      if (seenFiles.has(real)) continue;
-      seenFiles.add(real);
-      try {
-        const parsed = JSON.parse(fs.readFileSync(real, 'utf8'));
-        const prefix = parsed.prefix;
-        if (
-          typeof prefix !== 'string' || prefix.length < 3 || !prefix.startsWith('/') || !prefix.endsWith('/') ||
-          prefix.startsWith('/__') || prefix.includes('//') || prefix.includes('..') || prefix.includes('?') || CONTROL_RE.test(prefix)
-        ) throw new Error(`Invalid route prefix: ${prefix}`);
-        if (!Object.hasOwn(bindings, parsed.binding)) throw new Error(`Unknown binding "${parsed.binding}"`);
-        candidates.push({ prefix, binding: parsed.binding, narrow: validatePolicy(parsed.narrow, `${file}:narrow`), source: file });
-      } catch (err) {
-        errors.push({ source: file, error: err.message });
-      }
-    }
-  }
-  return compileRoutes(candidates, errors);
-}
-
-export function compileRoutes(candidates, errors = []) {
-  const collided = new Set();
-  const quarantined = new Map();
-  for (let i = 0; i < candidates.length; i++) {
-    for (let j = i + 1; j < candidates.length; j++) {
-      const [a, b] = [candidates[i].prefix, candidates[j].prefix];
-      if (a === b || a.startsWith(b) || b.startsWith(a)) { collided.add(i); collided.add(j); }
-    }
-  }
-  const routes = [];
-  for (let i = 0; i < candidates.length; i++) {
-    const c = candidates[i];
-    if (collided.has(i)) {
-      const q = quarantined.get(c.prefix) ?? { prefix: c.prefix, sources: [], reason: 'prefix_collision' };
-      q.sources.push(c.source ?? '<inline>');
-      quarantined.set(c.prefix, q);
-    } else {
-      routes.push(c);
-    }
-  }
-  return { routes, quarantined: Array.from(quarantined.values()), errors };
+  return { op: { account: defaultAccount }, bindings };
 }
 
 export function loadRouterConfig(configPath, { verifyPermissions = true } = {}) {
   if (verifyPermissions) verifyPrivateFile(configPath);
-  const config = validateHostsConfig(JSON.parse(fs.readFileSync(configPath, 'utf8')));
-  return { ...config, ...discoverRoutes(config.routeSources, config.bindings) };
+  return validateHostsConfig(JSON.parse(fs.readFileSync(configPath, 'utf8')));
 }
 
 const splitPattern = (p) => {
@@ -272,81 +227,155 @@ export function matchesPolicy(policy, method, segments) {
   );
 }
 
-const errRes = (status, error, reason, remediation) => ({ ok: false, status, error, reason, remediation });
+const errRes = (status, error, reason, remediation, extra = {}) => ({ ok: false, status, error, reason, remediation, ...extra });
+
+function getSingleHeader(headers, targetLower) {
+  let found;
+  let count = 0;
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === targetLower && v !== undefined) {
+      found = v;
+      count++;
+    }
+  }
+  if (count === 0) return { present: false, value: undefined };
+  if (count > 1 || Array.isArray(found)) return { present: true, duplicate: true, value: found };
+  return { present: true, duplicate: false, value: found };
+}
 
 export function routeRequest({ method, url, headers = {}, hasBody = false }, state) {
   if (!ALLOWED_METHODS.has(method)) return errRes(405, 'method_not_allowed', `Method ${method} is not allowed`, 'Use GET, HEAD, POST, PUT, PATCH, or DELETE.');
   if ((method === 'GET' || method === 'HEAD') && hasBody) return errRes(400, 'invalid_request', `${method} requests must not carry a body`, 'Remove the request body or use POST/PUT/PATCH.');
-  if (typeof url !== 'string' || !url.startsWith('/') || url.startsWith('//')) return errRes(400, 'invalid_target', 'Request target must be origin-form starting with a single /', 'Pass a relative path like /github/user.');
+  if (typeof url !== 'string' || !url.startsWith('/') || url.startsWith('//') || url.includes('#')) {
+    return errRes(400, 'invalid_target', 'Request target must be origin-form starting with a single / without # fragments', 'Use sap <method> https://<host>/<path>.');
+  }
 
+  const originHdr = getSingleHeader(headers, 'x-sap-origin');
+  if (!originHdr.present) {
+    return errRes(400, 'missing_origin', 'Missing required X-SAP-Origin header', 'Use sap <method> https://<host>/<path>.');
+  }
+  if (originHdr.duplicate || typeof originHdr.value !== 'string') {
+    return errRes(400, 'invalid_origin', 'X-SAP-Origin must be a single canonical https:// origin string', 'Use sap <method> https://<host>/<path>.');
+  }
+  let targetOrigin;
+  try {
+    targetOrigin = assertCanonicalHttpsOrigin(originHdr.value, 'X-SAP-Origin');
+  } catch (err) {
+    return errRes(400, 'invalid_origin', err.message, 'Pass a canonical https:// origin.');
+  }
+
+  let binding;
+  const bindingHdr = getSingleHeader(headers, 'x-sap-binding');
+  if (bindingHdr.present) {
+    if (bindingHdr.duplicate || typeof bindingHdr.value !== 'string' || !BINDING_ID_RE.test(bindingHdr.value)) {
+      return errRes(400, 'invalid_binding', 'X-SAP-Binding must be a valid non-empty binding ID', 'Pass a valid binding ID with -b <bindingId>.', { origin: targetOrigin });
+    }
+    const bindingId = bindingHdr.value;
+    if (!Object.hasOwn(state.bindings, bindingId)) {
+      return errRes(404, 'unknown_binding', `Binding "${bindingId}" not found`, 'Check configured bindings with: sap doctor', { origin: targetOrigin });
+    }
+    binding = state.bindings[bindingId];
+    if (binding.origin !== targetOrigin) {
+      return errRes(
+        400,
+        'origin_mismatch',
+        `Binding "${bindingId}" is pinned to ${binding.origin}, not ${targetOrigin}`,
+        'Use the matching origin or select the right binding with -b.',
+        { origin: targetOrigin, bindingId },
+      );
+    }
+  } else {
+    const matches = Object.values(state.bindings).filter((b) => b.origin === targetOrigin);
+    if (matches.length === 0) {
+      return errRes(
+        404,
+        'host_not_configured',
+        `No binding configured for origin ${targetOrigin}`,
+        'Add a binding for this origin in hosts.json or run: sap doctor',
+        { origin: targetOrigin },
+      );
+    }
+    if (matches.length > 1) {
+      const candidates = matches.map((b) => b.id).sort();
+      return errRes(
+        409,
+        'ambiguous_binding',
+        `Multiple bindings match ${targetOrigin}: ${candidates.join(', ')}`,
+        `Re-run with -b <bindingId> (candidates: ${candidates.join(', ')})`,
+        { origin: targetOrigin, candidates },
+      );
+    }
+    binding = matches[0];
+  }
+
+  const meta = { origin: binding.origin, bindingId: binding.id };
   const qIdx = url.indexOf('?');
   const rawPath = qIdx === -1 ? url : url.slice(0, qIdx);
   const rawQuery = qIdx === -1 ? '' : url.slice(qIdx + 1);
 
-  for (const q of state.quarantined) {
-    if (rawPath.startsWith(q.prefix)) return errRes(403, 'route_quarantined', `Prefix ${q.prefix} is quarantined due to route collision`, 'Run: sap doctor');
+  const rest = rawPath.slice(1);
+  if (rest.includes('//') || rawPath.endsWith('//')) {
+    return errRes(400, 'invalid_path', 'Empty or duplicate path segments are forbidden', 'Remove duplicate slashes.', meta);
   }
-  const route = state.routes.find((r) => rawPath.startsWith(r.prefix));
-  if (!route) return errRes(404, 'route_not_found', `No route matches ${rawPath}`, 'Check route.json prefixes or run: sap doctor');
-  const binding = state.bindings[route.binding];
-
-  const rest = rawPath.slice(route.prefix.length);
-  if (rest.includes('//') || rawPath.endsWith('//')) return errRes(400, 'invalid_path', 'Empty or duplicate path segments are forbidden', 'Remove duplicate slashes.');
   const hasTrailingSlash = rest.length > 0 && rest.endsWith('/');
   const trimmedRest = hasTrailingSlash ? rest.slice(0, -1) : rest;
 
   const segments = [];
   for (const rawSeg of trimmedRest === '' ? [] : trimmedRest.split('/')) {
-    if (!rawSeg) return errRes(400, 'invalid_path', 'Empty path segment rejected', 'Normalize the request path.');
+    if (!rawSeg) return errRes(400, 'invalid_path', 'Empty path segment rejected', 'Normalize the request path.', meta);
     let decoded;
-    try { decoded = decodeURIComponent(rawSeg); } catch { return errRes(400, 'invalid_path', 'Malformed percent-encoding in path segment', 'Ensure valid UTF-8.'); }
+    try { decoded = decodeURIComponent(rawSeg); } catch {
+      return errRes(400, 'invalid_path', 'Malformed percent-encoding in path segment', 'Ensure valid UTF-8.', meta);
+    }
     if (!decoded || decoded === '.' || decoded === '..' || BAD_SEGMENT_RE.test(decoded)) {
-      return errRes(400, 'invalid_path', 'Forbidden path segment or control character', 'Remove traversal, separator, or control characters.');
+      return errRes(400, 'invalid_path', 'Forbidden path segment or control character', 'Remove traversal, separator, or control characters.', meta);
     }
     segments.push(decoded);
   }
 
-  if (!matchesPolicy(binding.ceiling, method, segments) || !matchesPolicy(route.narrow, method, segments)) {
-    return errRes(403, 'policy_denied', `${method} /${segments.join('/')} denied by binding ceiling or route policy`, 'Verify allowed methods/paths in hosts.json and route.json.');
+  if (!matchesPolicy(binding.policy, method, segments)) {
+    return errRes(
+      403,
+      'policy_denied',
+      `${method} /${segments.join('/')} denied by binding "${binding.id}" policy`,
+      'Verify allowed methods and paths in hosts.json.',
+      meta,
+    );
   }
 
   const rebuiltParams = new URLSearchParams();
   const queryKeys = [];
-  const ceilingQ = binding.ceiling.allowQueryParams ? new Set(binding.ceiling.allowQueryParams) : null;
-  const routeQ = route.narrow.allowQueryParams ? new Set(route.narrow.allowQueryParams) : null;
+  const policyQ = binding.policy.allowQueryParams ? new Set(binding.policy.allowQueryParams) : null;
   if (rawQuery !== '') {
-    if (CONTROL_RE.test(rawQuery)) return errRes(400, 'invalid_query', 'Control character in query string', 'Remove control characters.');
+    if (CONTROL_RE.test(rawQuery)) return errRes(400, 'invalid_query', 'Control character in query string', 'Remove control characters.', meta);
     for (const [k, v] of new URLSearchParams(rawQuery).entries()) {
-      if (CONTROL_RE.test(k) || CONTROL_RE.test(v)) return errRes(400, 'invalid_query', 'Control character in query parameter', 'Remove control characters.');
-      if (BLOCKED_QUERY_KEYS.has(k.toLowerCase())) return errRes(400, 'forbidden_query_param', `Query parameter "${k}" is forbidden`, 'Remove auth/override query parameters.');
-      if (ceilingQ && !ceilingQ.has(k)) return errRes(403, 'query_param_denied', `Query parameter "${k}" not allowed by binding ceiling`, 'Update ceiling.allowQueryParams if needed.');
-      if (routeQ && !routeQ.has(k)) return errRes(403, 'query_param_denied', `Query parameter "${k}" not allowed by route`, 'Update route.json narrow.allowQueryParams if needed.');
+      if (CONTROL_RE.test(k) || CONTROL_RE.test(v)) return errRes(400, 'invalid_query', 'Control character in query parameter', 'Remove control characters.', meta);
+      if (BLOCKED_QUERY_KEYS.has(k.toLowerCase())) return errRes(400, 'forbidden_query_param', `Query parameter "${k}" is forbidden`, 'Remove auth/override query parameters.', meta);
+      if (policyQ && !policyQ.has(k)) return errRes(403, 'query_param_denied', `Query parameter "${k}" not allowed by binding policy`, 'Update policy.allowQueryParams if needed.', meta);
       queryKeys.push(k);
       rebuiltParams.append(k, v);
     }
   }
 
-  const ceilingH = new Set((binding.ceiling.allowHeaders ?? []).map((h) => h.toLowerCase()));
-  const routeH = route.narrow.allowHeaders ? new Set(route.narrow.allowHeaders.map((h) => h.toLowerCase())) : null;
-  const forwardHeaders = {};
+  const policyH = new Set((binding.policy.allowHeaders ?? []).map((h) => h.toLowerCase()));
+  const forwardHeaders = Object.create(null);
   for (const [rawName, rawVal] of Object.entries(headers)) {
     if (rawVal === undefined) continue;
     const name = rawName.toLowerCase();
     if (isForbiddenHeader(name)) continue;
-    if (!BASELINE_SAFE_HEADERS.has(name) && !(ceilingH.has(name) && (!routeH || routeH.has(name)))) continue;
+    if (!BASELINE_SAFE_HEADERS.has(name) && !policyH.has(name)) continue;
     const valStr = Array.isArray(rawVal) ? rawVal.join(', ') : String(rawVal);
-    if (CONTROL_RE.test(valStr)) return errRes(400, 'invalid_header', `Control character in header ${name}`, 'Remove control characters.');
+    if (CONTROL_RE.test(valStr)) return errRes(400, 'invalid_header', `Control character in header ${name}`, 'Remove control characters.', meta);
     forwardHeaders[name] = valStr;
   }
 
   const encodedPath = segments.map(encodePcharSegment).join('/');
-  const base = binding.basePath.endsWith('/') ? binding.basePath : binding.basePath + '/';
-  let fullPath = encodedPath ? `${base}${encodedPath}` : binding.basePath;
+  let fullPath = '/' + encodedPath;
   if (hasTrailingSlash && !fullPath.endsWith('/')) fullPath += '/';
   const qs = rebuiltParams.toString();
 
   return {
-    ok: true, route, binding, method, segments,
+    ok: true, binding, origin: binding.origin, method, segments,
     pathname: '/' + segments.join('/'),
     queryKeys, forwardHeaders,
     upstreamUrl: `${binding.origin}${fullPath}${qs ? '?' + qs : ''}`,

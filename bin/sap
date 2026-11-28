@@ -11,6 +11,10 @@ import {
 } from '../src/shared/runtime.mjs';
 
 const HTTP_VERBS = new Set(['get', 'head', 'post', 'put', 'patch', 'delete']);
+const CONTROL_COMMANDS = new Set(['doctor', 'status', 'stop', 'restart', 'unlock']);
+const PRINTABLE_ASCII_RE = /^[\x21-\x7E]+$/;
+const BINDING_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
 process.stdout.on('error', (err) => { if (err.code === 'EPIPE') process.exit(0); });
 const writeAndExit = (stream, data, code) =>
   new Promise((resolve) => {
@@ -18,6 +22,40 @@ const writeAndExit = (stream, data, code) =>
     stream.write(data, () => resolve());
   }).then(() => process.exit(code));
 const exitErr = (obj, code) => writeAndExit(process.stderr, JSON.stringify(obj) + '\n', code);
+
+function parseTargetUrl(rawTarget) {
+  if (typeof rawTarget !== 'string' || !rawTarget) {
+    throw new Error('Request URL is required (e.g. https://api.github.com/user)');
+  }
+  if (!PRINTABLE_ASCII_RE.test(rawTarget)) {
+    throw new Error('Request URL must contain only printable non-space ASCII characters');
+  }
+  if (rawTarget.includes('#')) {
+    throw new Error('Request URL must not contain a # fragment');
+  }
+  const m = rawTarget.match(/^https:\/\/([^/?#\\]+)([/?].*)?$/i);
+  if (!m) {
+    throw new Error('Request URL must be an absolute https:// URL without backslashes in authority');
+  }
+  const rawAuthority = m[1];
+  const rest = m[2] ?? '';
+  if (rawAuthority.includes('@')) {
+    throw new Error('Request URL must not contain userinfo (@)');
+  }
+  let u;
+  try { u = new URL('https://' + rawAuthority); } catch {
+    throw new Error(`Invalid URL authority: ${rawAuthority}`);
+  }
+  if (
+    u.protocol !== 'https:' || u.username || u.password || u.pathname !== '/' ||
+    u.search || u.hash || !u.hostname || u.hostname.endsWith('.') ||
+    rawAuthority.toLowerCase().replace(/:443$/, '') !== u.host
+  ) {
+    throw new Error(`Non-canonical or invalid URL authority: ${rawAuthority}`);
+  }
+  const reqPath = rest === '' ? '/' : rest.startsWith('?') ? '/' + rest : rest;
+  return { origin: u.origin, reqPath };
+}
 
 async function readStdin() {
   const chunks = [];
@@ -58,21 +96,16 @@ async function runDoctor(socketPath, configPath) {
   });
   check('hosts_permissions', () => verifyPrivateFile(configPath));
 
-  let state = null;
   check('config_schema', () => {
-    state = loadRouterConfig(configPath, { verifyPermissions: false });
-    if (state.quarantined.length > 0) throw new Error(`Quarantined prefixes: ${state.quarantined.map((q) => q.prefix).join(', ')}`);
-    if (state.errors.length > 0) throw new Error(`Route errors: ${state.errors.map((e) => `${e.source}: ${e.error}`).join('; ')}`);
+    const state = loadRouterConfig(configPath, { verifyPermissions: false });
     return {
-      bindings: Object.keys(state.bindings),
-      routeSources: state.routeSources,
-      routes: state.routes.map((r) => ({ prefix: r.prefix, binding: r.binding })),
+      bindings: Object.values(state.bindings).map((b) => ({ id: b.id, origin: b.origin })),
     };
   });
 
   const health = await probeHealth(socketPath);
   checks.push({ name: 'daemon', ok: Boolean(health?.ok), detail: health || 'stopped' });
-  return writeAndExit(process.stdout, JSON.stringify({ ok, checks, quarantined: state?.quarantined ?? [] }, null, 2) + '\n', ok ? 0 : 1);
+  return writeAndExit(process.stdout, JSON.stringify({ ok, checks }, null, 2) + '\n', ok ? 0 : 1);
 }
 
 async function ensureRunning(socketPath, defaults) {
@@ -93,46 +126,83 @@ async function sendWithAutoStart(opts, defaults) {
 async function main() {
   const defaults = defaultPaths();
   let socketPath = process.env.SKILL_AUTH_PROXY_SOCK || defaults.socketPath;
+  let binding = null;
 
   const argv = process.argv.slice(2);
-  const args = [];
-  for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === '--socket' && argv[i + 1] !== undefined) socketPath = argv[++i];
-    else args.push(argv[i]);
+  let i = 0;
+
+  // Phase 1: parse leading options before subcommand (--socket, -b/--binding)
+  while (i < argv.length) {
+    const a = argv[i];
+    if (a === '--socket') {
+      if (i + 1 >= argv.length || !argv[i + 1]) return exitErr({ error: 'invalid_argument', reason: '--socket requires a non-empty path' }, 2);
+      socketPath = argv[i + 1];
+      i += 2;
+    } else if (a === '-b' || a === '--binding') {
+      if (i + 1 >= argv.length) return exitErr({ error: 'invalid_binding', reason: `${a} requires a binding ID` }, 2);
+      if (binding !== null) return exitErr({ error: 'invalid_binding', reason: 'Duplicate -b/--binding flag' }, 2);
+      const val = argv[i + 1];
+      if (!BINDING_ID_RE.test(val)) return exitErr({ error: 'invalid_binding', reason: `Invalid binding ID: ${val}` }, 2);
+      binding = val;
+      i += 2;
+    } else {
+      break;
+    }
   }
 
-  const cmd = (args[0] || '').toLowerCase();
-  if (!cmd || cmd === '-h' || cmd === '--help') {
+  const rawCmd = argv[i] || '';
+  const cmd = rawCmd.toLowerCase();
+  if (!rawCmd || rawCmd === '-h' || rawCmd === '--help') {
     process.stderr.write(
-      'Usage: sap <get|head|post|put|patch|delete> <path> [-H "Key: Val"] [-d <body|@->] [--json <json>]\n' +
-        '       sap <unlock [binding...]|doctor|status|stop|restart>\n',
+      'Usage: sap [--socket <path>] [-b <binding>] <get|head|post|put|patch|delete> <https://host/path> [-H "Key: Val"] [-d <body|@->] [--json <json>]\n' +
+        '       sap [--socket <path>] <unlock [binding...]|doctor|status|stop|restart>\n',
     );
-    process.exit(cmd ? 0 : 2);
+    process.exit(rawCmd ? 0 : 2);
   }
+  i++;
 
-  if (cmd === 'doctor') return runDoctor(socketPath, defaults.configPath);
-
-  if (cmd === 'status') {
-    const health = await probeHealth(socketPath);
-    if (health?.ok) return writeAndExit(process.stdout, JSON.stringify(health, null, 2) + '\n', 0);
-    return exitErr({ error: 'proxy_stopped', reason: 'Proxy daemon is not running', socketPath }, 1);
-  }
-
-  if (cmd === 'stop') {
-    const res = await stopDaemon(socketPath);
-    if (!res.stopped) return exitErr({ error: 'stop_timeout', reason: `Daemon PID ${res.pid} did not exit within 3s` }, 1);
-    return writeAndExit(process.stdout, JSON.stringify({ ok: true, stopped: res.existed }) + '\n', 0);
-  }
-
-  if (cmd === 'restart') {
-    const res = await stopDaemon(socketPath);
-    if (!res.stopped) return exitErr({ error: 'stop_timeout', reason: `Daemon PID ${res.pid} did not exit within 3s` }, 1);
-    const health = await ensureRunning(socketPath, defaults);
-    return writeAndExit(process.stdout, JSON.stringify({ ok: true, restarted: true, pid: health.pid }) + '\n', 0);
-  }
-
-  if (cmd === 'unlock') {
-    const body = Buffer.from(JSON.stringify({ bindings: args.slice(1) }), 'utf8');
+  if (CONTROL_COMMANDS.has(cmd)) {
+    if (binding !== null) {
+      return exitErr({ error: 'invalid_argument', reason: `-b/--binding is not valid for "${cmd}"` }, 2);
+    }
+    const restArgs = [];
+    while (i < argv.length) {
+      const a = argv[i];
+      if (a === '--socket') {
+        if (i + 1 >= argv.length || !argv[i + 1]) return exitErr({ error: 'invalid_argument', reason: '--socket requires a non-empty path' }, 2);
+        socketPath = argv[i + 1];
+        i += 2;
+      } else if (a === '-b' || a === '--binding') {
+        return exitErr({ error: 'invalid_argument', reason: `-b/--binding is not valid for "${cmd}"` }, 2);
+      } else if (a.startsWith('-')) {
+        return exitErr({ error: 'invalid_argument', reason: `Unexpected argument: ${a}` }, 2);
+      } else {
+        restArgs.push(a);
+        i++;
+      }
+    }
+    if (cmd !== 'unlock' && restArgs.length > 0) {
+      return exitErr({ error: 'invalid_argument', reason: `Unexpected argument: ${restArgs[0]}` }, 2);
+    }
+    if (cmd === 'doctor') return runDoctor(socketPath, defaults.configPath);
+    if (cmd === 'status') {
+      const health = await probeHealth(socketPath);
+      if (health?.ok) return writeAndExit(process.stdout, JSON.stringify(health, null, 2) + '\n', 0);
+      return exitErr({ error: 'proxy_stopped', reason: 'Proxy daemon is not running', socketPath }, 1);
+    }
+    if (cmd === 'stop') {
+      const res = await stopDaemon(socketPath);
+      if (!res.stopped) return exitErr({ error: 'stop_timeout', reason: `Daemon PID ${res.pid} did not exit within 3s` }, 1);
+      return writeAndExit(process.stdout, JSON.stringify({ ok: true, stopped: res.existed }) + '\n', 0);
+    }
+    if (cmd === 'restart') {
+      const res = await stopDaemon(socketPath);
+      if (!res.stopped) return exitErr({ error: 'stop_timeout', reason: `Daemon PID ${res.pid} did not exit within 3s` }, 1);
+      const health = await ensureRunning(socketPath, defaults);
+      return writeAndExit(process.stdout, JSON.stringify({ ok: true, restarted: true, pid: health.pid }) + '\n', 0);
+    }
+    // unlock
+    const body = Buffer.from(JSON.stringify({ bindings: restArgs }), 'utf8');
     const res = await sendWithAutoStart(
       { socketPath, method: 'POST', reqPath: '/__unlock', headers: { 'content-type': 'application/json' }, body },
       defaults,
@@ -142,36 +212,80 @@ async function main() {
     return writeAndExit(process.stderr, text, 1);
   }
 
-  if (!HTTP_VERBS.has(cmd)) return exitErr({ error: 'unknown_command', reason: `Unknown command: ${args[0]}` }, 2);
-  const reqPath = args[1];
-  if (!reqPath) return exitErr({ error: 'missing_path', reason: 'Request path is required (e.g. /github/user)' }, 2);
+  if (!HTTP_VERBS.has(cmd)) return exitErr({ error: 'unknown_command', reason: `Unknown command: ${rawCmd}` }, 2);
 
-  const headers = {};
+  // Phase 2: parse HTTP verb flags and single positional URL in any order
+  const headers = Object.create(null);
   let body = null;
-  for (let i = 2; i < args.length; i++) {
-    const a = args[i];
-    if ((a === '-H' || a === '--header') && args[i + 1] !== undefined) {
-      const h = args[++i];
+  let hasBodyFlag = false;
+  let rawUrl = null;
+
+  while (i < argv.length) {
+    const a = argv[i];
+    if (a === '--socket') {
+      if (i + 1 >= argv.length || !argv[i + 1]) return exitErr({ error: 'invalid_argument', reason: '--socket requires a non-empty path' }, 2);
+      socketPath = argv[i + 1];
+      i += 2;
+    } else if (a === '-b' || a === '--binding') {
+      if (i + 1 >= argv.length) return exitErr({ error: 'invalid_binding', reason: `${a} requires a binding ID` }, 2);
+      if (binding !== null) return exitErr({ error: 'invalid_binding', reason: 'Duplicate -b/--binding flag' }, 2);
+      const val = argv[i + 1];
+      if (!BINDING_ID_RE.test(val)) return exitErr({ error: 'invalid_binding', reason: `Invalid binding ID: ${val}` }, 2);
+      binding = val;
+      i += 2;
+    } else if (a === '-H' || a === '--header') {
+      if (i + 1 >= argv.length) return exitErr({ error: 'invalid_header', reason: `${a} requires a header value` }, 2);
+      const h = argv[i + 1];
       const idx = h.indexOf(':');
       if (idx <= 0) return exitErr({ error: 'invalid_header', reason: `Malformed header: ${h}` }, 2);
-      headers[h.slice(0, idx).trim().toLowerCase()] = h.slice(idx + 1).trim();
-    } else if ((a === '-d' || a === '--data') && args[i + 1] !== undefined) {
-      const d = args[++i];
+      const name = h.slice(0, idx).trim().toLowerCase();
+      if (!name || name.startsWith('x-sap-')) {
+        return exitErr({ error: 'invalid_header', reason: `Header "${name}" is reserved` }, 2);
+      }
+      headers[name] = h.slice(idx + 1).trim();
+      i += 2;
+    } else if (a === '-d' || a === '--data') {
+      if (i + 1 >= argv.length) return exitErr({ error: 'invalid_argument', reason: `${a} requires a data value` }, 2);
+      hasBodyFlag = true;
+      const d = argv[i + 1];
       if (d === '@-') body = await readStdin();
       else if (d.startsWith('@')) {
         try { body = fs.readFileSync(d.slice(1)); } catch (e) {
           return exitErr({ error: 'data_file_error', reason: `Cannot read data file ${d.slice(1)}: ${e.code || e.message}` }, 2);
         }
       } else body = Buffer.from(d, 'utf8');
-    } else if (a === '--json' && args[i + 1] !== undefined) {
+      i += 2;
+    } else if (a === '--json') {
+      if (i + 1 >= argv.length) return exitErr({ error: 'invalid_argument', reason: '--json requires a JSON string' }, 2);
+      hasBodyFlag = true;
       headers['content-type'] = headers['content-type'] || 'application/json';
-      body = Buffer.from(args[++i], 'utf8');
+      body = Buffer.from(argv[i + 1], 'utf8');
+      i += 2;
+    } else if (a.startsWith('-')) {
+      return exitErr({ error: 'invalid_argument', reason: `Unexpected argument: ${a}` }, 2);
+    } else if (rawUrl === null) {
+      rawUrl = a;
+      i++;
     } else {
       return exitErr({ error: 'invalid_argument', reason: `Unexpected argument: ${a}` }, 2);
     }
   }
 
-  const res = await sendWithAutoStart({ socketPath, method: cmd.toUpperCase(), reqPath, headers, body }, defaults);
+  if ((cmd === 'get' || cmd === 'head') && hasBodyFlag) {
+    return exitErr({ error: 'invalid_request', reason: `${cmd.toUpperCase()} requests must not carry a body` }, 2);
+  }
+
+  let target;
+  try {
+    target = parseTargetUrl(rawUrl);
+  } catch (err) {
+    return exitErr({ error: 'invalid_url', reason: err.message }, 2);
+  }
+
+  headers['x-sap-origin'] = target.origin;
+  if (binding !== null) headers['x-sap-binding'] = binding;
+
+  const res = await sendWithAutoStart({ socketPath, method: cmd.toUpperCase(), reqPath: target.reqPath, headers, body }, defaults);
   if (res.status >= 200 && res.status < 300) {
     return writeAndExit(process.stdout, res.body, 0);
   }

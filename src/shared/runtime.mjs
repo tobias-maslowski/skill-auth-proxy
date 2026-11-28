@@ -164,7 +164,7 @@ export function validateSocketPath(sockPath, { createParent = false } = {}) {
 
 export function udsRequest({ socketPath, method = 'GET', reqPath, headers = {}, body = null, timeoutMs = 80_000 }) {
   return new Promise((resolve, reject) => {
-    const reqHeaders = {};
+    const reqHeaders = Object.create(null);
     for (const [k, v] of Object.entries(headers)) {
       const lower = k.toLowerCase();
       if (lower === 'content-length' || lower === 'transfer-encoding') continue;

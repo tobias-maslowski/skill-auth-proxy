@@ -8,13 +8,12 @@ import zlib from 'node:zlib';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { ensureProxy } from '../src/cli/ensure-proxy.mjs';
-import { compileRoutes, validateHostsConfig } from '../src/proxy/router.mjs';
+import { validateHostsConfig } from '../src/proxy/router.mjs';
 import { createVaultResolver } from '../src/proxy/vault.mjs';
 import { createProxyServer } from '../src/proxy/server.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SAP_BIN = path.join(ROOT, 'bin/sap');
-const EXAMPLE_SKILL = path.join(ROOT, 'skills/example-github');
 
 function hasJq() {
   return spawnSync('jq', ['--version'], { encoding: 'utf8' }).status === 0;
@@ -34,23 +33,17 @@ function runAsync(cmd, args) {
   });
 }
 
-test('E2E subprocess: real daemon + symlinked example-github skill + policy enforcement + audit log + sap stop', async () => {
+test('E2E subprocess: real daemon + hosts.example.json + policy enforcement + audit log + sap stop', async () => {
   const base = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'sap-e2e-'));
   const runDir = path.join(base, 'run');
   const cfgDir = path.join(base, 'cfg');
-  const skillsDir = path.join(cfgDir, 'skills');
   fs.mkdirSync(runDir, { mode: 0o700 });
   fs.chmodSync(runDir, 0o700);
   fs.mkdirSync(cfgDir, { mode: 0o700 });
   fs.chmodSync(cfgDir, 0o700);
-  fs.mkdirSync(skillsDir, { mode: 0o700 });
-  fs.chmodSync(skillsDir, 0o700);
-  fs.symlinkSync(EXAMPLE_SKILL, path.join(skillsDir, 'example-github'));
 
   const configPath = path.join(cfgDir, 'hosts.json');
-  const hostsJson = JSON.parse(fs.readFileSync(path.join(ROOT, 'hosts.example.json'), 'utf8'));
-  hostsJson.routeSources = [skillsDir];
-  fs.writeFileSync(configPath, JSON.stringify(hostsJson, null, 2), { mode: 0o600 });
+  fs.copyFileSync(path.join(ROOT, 'hosts.example.json'), configPath);
   fs.chmodSync(configPath, 0o600);
 
   const socketPath = path.join(runDir, 'proxy.sock');
@@ -60,18 +53,18 @@ test('E2E subprocess: real daemon + symlinked example-github skill + policy enfo
     // 1. Spawn real clean-env daemon via ensureProxy
     const health = await ensureProxy({ socketPath, configPath, auditLogPath });
     assert.equal(health.ok, true);
-    assert.deepEqual(health.routes, [{ prefix: '/github/', binding: 'github-personal' }]);
+    assert.deepEqual(health.bindings, [{ id: 'github-personal', origin: 'https://api.github.com' }]);
 
     // 2. sap status over real UDS
     const st = await runAsync(process.execPath, [SAP_BIN, '--socket', socketPath, 'status']);
     assert.equal(st.status, 0);
     assert.equal(JSON.parse(st.stdout).pid, health.pid);
 
-    // 3. Ceiling deny (/gists/1) and route.json narrow deny (/repos/a/b/pulls/1/merge) -> 0 stdout, jq exits 4
+    // 3. Policy denies (/gists/1, /repos/org/repo/pulls/1/merge) & query smuggling -> 0 stdout, jq exits 4
     const deniedCalls = [
-      ['/github/gists/1', 'policy_denied'],
-      ['/github/repos/org/repo/pulls/1/merge', 'policy_denied'],
-      ['/github/user/repos?%5fmethod=DELETE', 'forbidden_query_param'],
+      ['https://api.github.com/gists/1', 'policy_denied'],
+      ['https://api.github.com/repos/org/repo/pulls/1/merge', 'policy_denied'],
+      ['https://api.github.com/user/repos?%5fmethod=DELETE', 'forbidden_query_param'],
     ];
     for (const [ep, expectedErr] of deniedCalls) {
       const r = await runAsync(process.execPath, [SAP_BIN, '--socket', socketPath, 'get', ep]);
@@ -88,12 +81,14 @@ test('E2E subprocess: real daemon + symlinked example-github skill + policy enfo
       }
     }
 
-    // 4. Verify 0600 audit.jsonl recorded all denied requests cleanly
+    // 4. Verify 0600 audit.jsonl recorded all denied requests with origin + bindingId
     const auditStat = fs.lstatSync(auditLogPath);
     assert.equal(auditStat.mode & 0o777, 0o600);
     const lines = fs.readFileSync(auditLogPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
     assert.ok(lines.length >= 3);
     assert.equal(lines[0].decision, 'deny');
+    assert.equal(lines[0].origin, 'https://api.github.com');
+    assert.equal(lines[0].bindingId, 'github-personal');
 
     // 5. sap stop cleanly shuts down daemon and unlinks proxy.sock
     const stop = await runAsync(process.execPath, [SAP_BIN, '--socket', socketPath, 'stop']);
@@ -130,6 +125,7 @@ test('E2E full pipeline: bin/sap -> proxy -> real HTTP gzip upstream across basi
         url: req.url,
         receivedAuth: req.headers.authorization || req.headers['x-api-key'] || '',
         customHeader: req.headers['x-custom'] || '',
+        leakedSapHeader: req.headers['x-sap-origin'] || '',
         body: body ? JSON.parse(body) : null,
       });
       const gz = zlib.gzipSync(Buffer.from(payload, 'utf8'));
@@ -145,30 +141,25 @@ test('E2E full pipeline: bin/sap -> proxy -> real HTTP gzip upstream across basi
   await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
   const { port } = upstream.address();
 
-  const hosts = validateHostsConfig({
+  const state = validateHostsConfig({
     op: { account: 'my.1password.com' },
-    routeSources: [],
     bindings: {
       svcBasic: {
         origin: 'https://basic.example.test',
         vault: 'Private',
         itemId: 'BasicItem',
         auth: { type: 'basic', usernameField: 'username', passwordField: 'password' },
-        ceiling: { allow: [{ methods: ['POST'], paths: ['/items/*'] }], allowHeaders: ['X-Custom'] },
+        policy: { allow: [{ methods: ['POST'], paths: ['/items/*'] }], allowHeaders: ['X-Custom'] },
       },
       svcHeader: {
         origin: 'https://header.example.test',
         vault: 'Private',
         itemId: 'HeaderItem',
         auth: { type: 'header', headerName: 'X-API-Key', field: 'credential', prefix: 'Key ' },
-        ceiling: { allow: [{ methods: ['GET'], paths: ['/ping'] }] },
+        policy: { allow: [{ methods: ['GET'], paths: ['/ping'] }] },
       },
     },
   });
-  const compiled = compileRoutes([
-    { prefix: '/basic/', binding: 'svcBasic', source: 'b/route.json', narrow: { allow: [{ methods: ['POST'], paths: ['/items/*'] }] } },
-    { prefix: '/hdr/', binding: 'svcHeader', source: 'h/route.json', narrow: { allow: [{ methods: ['GET'], paths: ['/ping'] }] } },
-  ]);
 
   const vault = createVaultResolver({
     opExecutor: async (args) => {
@@ -192,7 +183,7 @@ test('E2E full pipeline: bin/sap -> proxy -> real HTTP gzip upstream across basi
 
   // Route validated https:// URLs to our real local HTTP upstream for end-to-end network/gzip verification
   const proxy = createProxyServer({
-    state: { ...hosts, ...compiled },
+    state,
     vault,
     auditLogPath,
     fetchImpl: (url, init) => {
@@ -205,7 +196,7 @@ test('E2E full pipeline: bin/sap -> proxy -> real HTTP gzip upstream across basi
   try {
     // 1. POST --json with -H X-Custom using Basic auth -> gzipped upstream echoes composite base64 -> scrubbed!
     const postRes = await runAsync(process.execPath, [
-      SAP_BIN, '--socket', socketPath, 'post', '/basic/items/doc1:archive',
+      SAP_BIN, '--socket', socketPath, 'post', 'https://basic.example.test/items/doc1:archive',
       '-H', 'X-Custom: hello',
       '-H', 'Authorization: Bearer attacker-spoof',
       '--json', '{"title":"test"}',
@@ -215,24 +206,27 @@ test('E2E full pipeline: bin/sap -> proxy -> real HTTP gzip upstream across basi
     assert.equal(postJson.method, 'POST');
     assert.equal(postJson.url, '/items/doc1:archive');
     assert.equal(postJson.customHeader, 'hello');
+    assert.equal(postJson.leakedSapHeader, '');
     assert.deepEqual(postJson.body, { title: 'test' });
     assert.equal(postJson.receivedAuth, 'Basic [REDACTED]');
     assert.ok(!postRes.stdout.includes(expectedBasic));
     assert.ok(!postRes.stdout.includes(basicPass));
 
     // 2. GET using custom header auth -> scrubbed!
-    const hdrRes = await runAsync(process.execPath, [SAP_BIN, '--socket', socketPath, 'get', '/hdr/ping']);
+    const hdrRes = await runAsync(process.execPath, [SAP_BIN, '--socket', socketPath, 'get', 'https://header.example.test/ping']);
     assert.equal(hdrRes.status, 0, hdrRes.stderr);
     const hdrJson = JSON.parse(hdrRes.stdout);
     assert.equal(hdrJson.receivedAuth, 'Key [REDACTED]');
     assert.ok(!hdrRes.stdout.includes(apiKey));
 
-    // 3. Audit log recorded both allowed calls
+    // 3. Audit log recorded both allowed calls with origin
     const entries = fs.readFileSync(auditLogPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
     assert.equal(entries.length, 2);
     assert.equal(entries[0].decision, 'allow');
+    assert.equal(entries[0].origin, 'https://basic.example.test');
     assert.equal(entries[0].pathname, '/items/doc1:archive');
     assert.equal(entries[1].bindingId, 'svcHeader');
+    assert.equal(entries[1].origin, 'https://header.example.test');
   } finally {
     await proxy.close();
     await new Promise((r) => upstream.close(r));

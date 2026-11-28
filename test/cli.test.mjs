@@ -5,9 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { compileRoutes, validateHostsConfig } from '../src/proxy/router.mjs';
+import { validateHostsConfig } from '../src/proxy/router.mjs';
 import { createVaultResolver } from '../src/proxy/vault.mjs';
 import { createProxyServer } from '../src/proxy/server.mjs';
+import { udsRequest } from '../src/shared/runtime.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SAP_BIN = path.join(ROOT, 'bin/sap');
@@ -35,49 +36,119 @@ function runAsync(cmd, args) {
   });
 }
 
-test('bin/sap zero-stdout error contract on 3xx/4xx/5xx and jq -e pipeline failure', async () => {
+test('bin/sap host-direct routing, zero-stdout error contract, jq -e pipeline, and adversarial URL/flag guards', async () => {
   const base = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'sap-cli-'));
   const runDir = path.join(base, 'run');
   fs.mkdirSync(runDir, { mode: 0o700 });
   fs.chmodSync(runDir, 0o700);
   const socketPath = path.join(runDir, 'proxy.sock');
 
-  const hosts = validateHostsConfig({
+  const state = validateHostsConfig({
     op: { account: 'my.1password.com' },
-    routeSources: [],
     bindings: {
       gh: {
         origin: 'https://api.github.com',
         vault: 'Private',
         itemId: 'GitHub-PAT',
         auth: { type: 'bearer', field: 'token' },
-        ceiling: { allow: [{ methods: ['GET'], paths: ['/**'] }] },
+        policy: { allow: [{ methods: ['GET', 'POST'], paths: ['/**'] }] },
+      },
+      'work-a': {
+        origin: 'https://multi.example.test',
+        vault: 'Work',
+        itemId: 'MultiA',
+        auth: { type: 'bearer', field: 'token' },
+        policy: { allow: [{ methods: ['GET', 'POST'], paths: ['/**'] }] },
+      },
+      'work-b': {
+        origin: 'https://multi.example.test',
+        vault: 'Work',
+        itemId: 'MultiB',
+        auth: { type: 'bearer', field: 'token' },
+        policy: { allow: [{ methods: ['GET', 'POST'], paths: ['/**'] }] },
+      },
+      altport: {
+        origin: 'https://alt.example.test:8443',
+        vault: 'Private',
+        itemId: 'AltItem',
+        auth: { type: 'bearer', field: 'token' },
+        policy: { allow: [{ methods: ['GET'], paths: ['/**'] }] },
+      },
+      ipv6: {
+        origin: 'https://[::1]',
+        vault: 'Private',
+        itemId: 'Ipv6Item',
+        auth: { type: 'bearer', field: 'token' },
+        policy: { allow: [{ methods: ['GET'], paths: ['/**'] }] },
       },
     },
   });
-  const compiled = compileRoutes([
-    {
-      prefix: '/github/',
-      binding: 'gh',
-      source: 'gh/route.json',
-      narrow: { allow: [{ methods: ['GET'], paths: ['/**'] }] },
-    },
-  ]);
 
   const secret = 'ghp_cliSecretToken98765';
   const vault = createVaultResolver({
-    opExecutor: async () => ({
-      fields: [
-        { label: 'sap_allowed_origin', value: 'https://api.github.com' },
-        { label: 'token', value: secret },
-      ],
-    }),
+    opExecutor: async (args) => {
+      if (args.includes('MultiA') || args.includes('MultiB')) {
+        return {
+          fields: [
+            { label: 'sap_allowed_origin', value: 'https://multi.example.test' },
+            { label: 'token', value: args.includes('MultiA') ? 'tok_multi_a_secret_1111' : 'tok_multi_b_secret_2222' },
+          ],
+        };
+      }
+      if (args.includes('AltItem')) {
+        return {
+          fields: [
+            { label: 'sap_allowed_origin', value: 'https://alt.example.test:8443' },
+            { label: 'token', value: 'tok_alt_port_secret_3333' },
+          ],
+        };
+      }
+      if (args.includes('Ipv6Item')) {
+        return {
+          fields: [
+            { label: 'sap_allowed_origin', value: 'https://[::1]' },
+            { label: 'token', value: 'tok_ipv6_secret_4444' },
+          ],
+        };
+      }
+      return {
+        fields: [
+          { label: 'sap_allowed_origin', value: 'https://api.github.com' },
+          { label: 'token', value: secret },
+        ],
+      };
+    },
   });
 
   const proxy = createProxyServer({
-    state: { ...hosts, ...compiled },
+    state,
     vault,
-    fetchImpl: async (url) => {
+    fetchImpl: async (url, init) => {
+      if (url === 'https://api.github.com/__health') {
+        return new Response(JSON.stringify({ upstreamHealth: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url === 'https://api.github.com/__unlock') {
+        return new Response(JSON.stringify({ upstreamUnlock: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url === 'https://alt.example.test:8443/ping' || url === 'https://[::1]/ping') {
+        return new Response(JSON.stringify({ url }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.startsWith('https://multi.example.test/echo')) {
+        const bodyText = init.body ? Buffer.from(init.body).toString('utf8') : '';
+        return new Response(JSON.stringify({ url, bodyText }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
       if (url.endsWith('/ok')) {
         return new Response(JSON.stringify({ login: 'octocat', leak: secret }), {
           status: 200,
@@ -107,16 +178,53 @@ test('bin/sap zero-stdout error contract on 3xx/4xx/5xx and jq -e pipeline failu
   await proxy.listen(socketPath);
 
   try {
-    // 2xx: stdout has scrubbed JSON, exit 0
-    const okRes = await runAsync(process.execPath, [SAP_BIN, '--socket', socketPath, 'get', '/github/ok']);
-    assert.equal(okRes.status, 0);
+    // 2xx: stdout has scrubbed JSON, exit 0 (also verifies uppercase host & explicit :443)
+    const okRes = await runAsync(process.execPath, [SAP_BIN, '--socket', socketPath, 'get', 'https://API.GITHUB.COM:443/ok']);
+    assert.equal(okRes.status, 0, okRes.stderr);
     assert.equal(okRes.stderr, '');
     const parsed = JSON.parse(okRes.stdout);
     assert.equal(parsed.login, 'octocat');
     assert.equal(parsed.leak, '[REDACTED]');
 
+    // Upstream /__health and /__unlock must NOT be hijacked by daemon's internal endpoints
+    const upHealth = await runAsync(process.execPath, [SAP_BIN, '--socket', socketPath, 'get', 'https://api.github.com/__health']);
+    assert.equal(upHealth.status, 0, upHealth.stderr);
+    assert.deepEqual(JSON.parse(upHealth.stdout), { upstreamHealth: true });
+
+    const upUnlock = await runAsync(process.execPath, [SAP_BIN, '--socket', socketPath, 'post', 'https://api.github.com/__unlock']);
+    assert.equal(upUnlock.status, 0, upUnlock.stderr);
+    assert.deepEqual(JSON.parse(upUnlock.stdout), { upstreamUnlock: true });
+
+    // Non-443 explicit port and IPv6 literal origins work cleanly
+    const altRes = await runAsync(process.execPath, [SAP_BIN, '--socket', socketPath, 'get', 'https://alt.example.test:8443/ping']);
+    assert.equal(altRes.status, 0, altRes.stderr);
+    assert.equal(JSON.parse(altRes.stdout).url, 'https://alt.example.test:8443/ping');
+
+    const ipv6Res = await runAsync(process.execPath, [SAP_BIN, '--socket', socketPath, 'get', 'https://[::1]/ping']);
+    assert.equal(ipv6Res.status, 0, ipv6Res.stderr);
+    assert.equal(JSON.parse(ipv6Res.stdout).url, 'https://[::1]/ping');
+
+    // Multi-account ambiguity -> 409 ambiguous_binding with candidates, 0 stdout
+    const ambig = await runAsync(process.execPath, [SAP_BIN, '--socket', socketPath, 'get', 'https://multi.example.test/echo']);
+    assert.notEqual(ambig.status, 0);
+    assert.equal(ambig.stdout, '');
+    const ambigErr = JSON.parse(ambig.stderr);
+    assert.equal(ambigErr.error, 'ambiguous_binding');
+    assert.deepEqual(ambigErr.candidates, ['work-a', 'work-b']);
+
+    // -b accepted before verb, after verb, and after URL; -d '-b' is treated as data, not a flag
+    for (const argv of [
+      [SAP_BIN, '--socket', socketPath, '-b', 'work-a', 'post', 'https://multi.example.test/echo', '-d', '-b'],
+      [SAP_BIN, '--socket', socketPath, 'post', '-b', 'work-b', 'https://multi.example.test/echo', '-d', '-b'],
+      [SAP_BIN, '--socket', socketPath, 'post', 'https://multi.example.test/echo', '-b', 'work-a', '-d', '-b'],
+    ]) {
+      const r = await runAsync(process.execPath, argv);
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(JSON.parse(r.stdout).bodyText, '-b');
+    }
+
     // 3xx: 0 bytes stdout, upstream_redirect with scrubbed location on stderr, exit 3
-    const redirRes = await runAsync(process.execPath, [SAP_BIN, '--socket', socketPath, 'get', '/github/redir']);
+    const redirRes = await runAsync(process.execPath, [SAP_BIN, '--socket', socketPath, 'get', 'https://api.github.com/redir']);
     assert.equal(redirRes.status, 3);
     assert.equal(redirRes.stdout, '');
     const redirErr = JSON.parse(redirRes.stderr);
@@ -124,8 +232,8 @@ test('bin/sap zero-stdout error contract on 3xx/4xx/5xx and jq -e pipeline failu
     assert.equal(redirErr.status, 302);
     assert.equal(redirErr.location, 'https://other.example/x?t=[REDACTED]');
 
-    // 4xx & 5xx: 0 bytes stdout, structured stderr, non-zero exit
-    for (const ep of ['/github/notfound', '/github/boom', '/unknown/path']) {
+    // 4xx & 5xx & unconfigured origin: 0 bytes stdout, structured stderr, non-zero exit
+    for (const ep of ['https://api.github.com/notfound', 'https://api.github.com/boom', 'https://unconfigured.example/path']) {
       const r = await runAsync(process.execPath, [SAP_BIN, '--socket', socketPath, 'get', ep]);
       assert.notEqual(r.status, 0);
       assert.equal(r.stdout, '', `Expected 0 stdout bytes for ${ep}`);
@@ -133,16 +241,114 @@ test('bin/sap zero-stdout error contract on 3xx/4xx/5xx and jq -e pipeline failu
       assert.ok(errObj.error);
     }
 
+    // Adversarial client URL & header rejections (must exit 2 with 0 stdout)
+    const badUrls = [
+      '/github/ok',
+      'http://api.github.com/ok',
+      'https://@api.github.com/ok',
+      'https://:@api.github.com/ok',
+      'https://user:pass@api.github.com/ok',
+      'https://api.github.com/ok#',
+      'https://api.github.com/ok#frag',
+      'https://api.gi\tthub.com/ok',
+      'https://api.github.com\\evil.com/ok',
+      'https://api.github.com/ok space',
+      'https://api.github.com/ö',
+      'https://api.github.com./ok',
+      'https://api.github.com:0443/ok',
+      'https://api.github.com:/ok',
+      'https://0x7f000001/ok',
+    ];
+    for (const u of badUrls) {
+      const r = await runAsync(process.execPath, [SAP_BIN, '--socket', socketPath, 'get', u]);
+      assert.equal(r.status, 2, `Expected exit 2 for bad URL ${JSON.stringify(u)}, got ${r.status}`);
+      assert.equal(r.stdout, '');
+      assert.equal(JSON.parse(r.stderr).error, 'invalid_url');
+    }
+
+    // CLI flag edge cases: -H before verb (must NOT match -h help!), empty/duplicate -b, -b after status, --socket "", GET with -d ""
+    for (const badArgv of [
+      [SAP_BIN, '-H', 'Accept: application/json', 'get', 'https://api.github.com/ok'],
+      [SAP_BIN, '--socket', socketPath, '-b', '', 'get', 'https://api.github.com/ok'],
+      [SAP_BIN, '--socket', socketPath, '-b', 'work-a', 'get', '-b', 'work-b', 'https://multi.example.test/echo'],
+      [SAP_BIN, '--socket', socketPath, 'status', '-b', 'gh'],
+      [SAP_BIN, '--socket', '', 'status'],
+      [SAP_BIN, '--socket', socketPath, 'get', 'https://api.github.com/ok', '-d', ''],
+    ]) {
+      const r = await runAsync(process.execPath, badArgv);
+      assert.equal(r.status, 2, `Expected exit 2 for ${badArgv.join(' ')}, got ${r.status}`);
+      assert.equal(r.stdout, '');
+    }
+
+    // -H '-b: foo' must NOT be misparsed as -b flag
+    const hdrDashB = await runAsync(process.execPath, [SAP_BIN, '--socket', socketPath, 'get', 'https://api.github.com/ok', '-H', '-b: foo']);
+    assert.equal(hdrDashB.status, 0, hdrDashB.stderr);
+
+    // Direct-UDS edge cases: X-SAP-Extra on /__health, #frag on UDS, duplicate X-SAP-Origin, malformed /__unlock JSON & __proto__
+    const extraSapHealth = await udsRequest({ socketPath, method: 'GET', reqPath: '/__health', headers: { 'x-sap-extra': '1' } });
+    assert.equal(extraSapHealth.status, 400);
+    assert.equal(JSON.parse(extraSapHealth.body.toString('utf8')).error, 'missing_origin');
+
+    const udsFrag = await udsRequest({ socketPath, method: 'GET', reqPath: '/ok#frag', headers: { 'x-sap-origin': 'https://api.github.com' } });
+    assert.equal(udsFrag.status, 400);
+    assert.equal(JSON.parse(udsFrag.body.toString('utf8')).error, 'invalid_target');
+
+    const dupOrigin = await udsRequest({
+      socketPath,
+      method: 'GET',
+      reqPath: '/ok',
+      headers: { 'x-sap-origin': ['https://api.github.com', 'https://evil.test'] },
+    });
+    assert.equal(dupOrigin.status, 400);
+    assert.equal(JSON.parse(dupOrigin.body.toString('utf8')).error, 'invalid_origin');
+
+    for (const badUnlockBody of ['null', '{"bindings":"gh"}', '[1,2]']) {
+      const r = await udsRequest({
+        socketPath,
+        method: 'POST',
+        reqPath: '/__unlock',
+        headers: { 'content-type': 'application/json' },
+        body: Buffer.from(badUnlockBody, 'utf8'),
+      });
+      assert.equal(r.status, 400, `Expected 400 for unlock body ${badUnlockBody}`);
+    }
+    const protoUnlock = await udsRequest({
+      socketPath,
+      method: 'POST',
+      reqPath: '/__unlock',
+      headers: { 'content-type': 'application/json' },
+      body: Buffer.from('{"bindings":["__proto__"]}', 'utf8'),
+    });
+    assert.equal(protoUnlock.status, 502);
+    const protoUnlockObj = JSON.parse(protoUnlock.body.toString('utf8'));
+    assert.equal(protoUnlockObj.ok, false);
+    assert.equal(protoUnlockObj.results.__proto__.error, 'unknown_binding');
+
+    // Traversal in raw URL must survive client parsing verbatim and be rejected by server.mjs (400 invalid_path)
+    const trav = await runAsync(process.execPath, [SAP_BIN, '--socket', socketPath, 'get', 'https://api.github.com/a/../ok']);
+    assert.equal(trav.status, 1);
+    assert.equal(trav.stdout, '');
+    assert.equal(JSON.parse(trav.stderr).error, 'invalid_path');
+
+    // User -H 'X-SAP-*' header spoofing must be rejected client-side
+    const spoofH = await runAsync(process.execPath, [SAP_BIN, '--socket', socketPath, 'get', 'https://api.github.com/ok', '-H', 'X-SAP-Origin: https://evil.com']);
+    assert.equal(spoofH.status, 2);
+    assert.equal(JSON.parse(spoofH.stderr).error, 'invalid_header');
+
+    // -b on non-HTTP command rejected
+    const badB = await runAsync(process.execPath, [SAP_BIN, '--socket', socketPath, '-b', 'gh', 'status']);
+    assert.equal(badB.status, 2);
+
     // Pipeline test with jq -e (without pipefail!) -> >128 KiB 2xx must not truncate, 3xx/4xx/5xx must exit 4
     if (hasJq()) {
       const bigPipe = await runAsync(
         '/bin/sh',
-        ['-c', `"${process.execPath}" "${SAP_BIN}" --socket "${socketPath}" get "/github/big" | jq -e 'length'`],
+        ['-c', `"${process.execPath}" "${SAP_BIN}" --socket "${socketPath}" get "https://api.github.com/big" | jq -e 'length'`],
       );
       assert.equal(bigPipe.status, 0, `Expected 0 on >128 KiB piped jq, got ${bigPipe.status}: ${bigPipe.stderr}`);
       assert.equal(bigPipe.stdout.trim(), '1500');
 
-      for (const ep of ['/github/redir', '/github/notfound', '/github/boom']) {
+      for (const ep of ['https://api.github.com/redir', 'https://api.github.com/notfound', 'https://api.github.com/boom']) {
         const pipe = await runAsync(
           '/bin/sh',
           ['-c', `"${process.execPath}" "${SAP_BIN}" --socket "${socketPath}" get "${ep}" | jq -e '.'`],
@@ -166,7 +372,7 @@ test('bin/sap zero-stdout error contract on 3xx/4xx/5xx and jq -e pipeline failu
     assert.equal(cfgBypass.status, 2);
 
     // Empty header value produces invalid_header (not unexpected argument)
-    const emptyH = await runAsync(process.execPath, [SAP_BIN, '--socket', socketPath, 'get', '/github/ok', '-H', '']);
+    const emptyH = await runAsync(process.execPath, [SAP_BIN, '--socket', socketPath, 'get', 'https://api.github.com/ok', '-H', '']);
     assert.equal(emptyH.status, 2);
     assert.equal(JSON.parse(emptyH.stderr).error, 'invalid_header');
   } finally {

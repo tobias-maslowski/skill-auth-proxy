@@ -30,14 +30,13 @@ function setupFixture() {
     configPath,
     JSON.stringify({
       op: { account: 'my.1password.com' },
-      routeSources: [],
       bindings: {
         gh: {
           origin: 'https://api.github.com',
           vault: 'Private',
           itemId: 'GitHub-PAT',
           auth: { type: 'bearer', field: 'token' },
-          ceiling: { allow: [{ methods: ['GET'], paths: ['/user'] }] },
+          policy: { allow: [{ methods: ['GET'], paths: ['/user'] }] },
         },
       },
     }),

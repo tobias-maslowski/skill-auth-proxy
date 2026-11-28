@@ -16,8 +16,8 @@ function sendJson(res, status, payload, extraHeaders = {}) {
   res.end(body);
 }
 
-const sendProxyError = (res, status, error, reason, remediation = '') =>
-  sendJson(res, status, { error, reason, status, remediation }, { 'x-skill-proxy-error': '1' });
+const sendProxyError = (res, status, error, reason, remediation = '', extra = {}) =>
+  sendJson(res, status, { error, reason, status, remediation, ...extra }, { 'x-skill-proxy-error': '1' });
 
 export function createProxyServer({
   state,
@@ -49,33 +49,43 @@ export function createProxyServer({
   const server = http.createServer(async (req, res) => {
     inFlightRequests++;
     resetIdleTimer();
+    let auditMeta = { bindingId: null, origin: null };
     try {
       const method = req.method || 'GET';
       const url = req.url || '';
 
-      if (method === 'GET' && url === '/__health') {
+      const isInternalControl = !Object.keys(req.headers).some((k) => k.toLowerCase().startsWith('x-sap-'));
+
+      if (isInternalControl && method === 'GET' && url === '/__health') {
         return sendJson(res, 200, {
           ok: true,
           pid: process.pid,
           uptimeMs: Date.now() - startedAt,
-          routes: state.routes.map((r) => ({ prefix: r.prefix, binding: r.binding })),
-          quarantined: state.quarantined,
-          bindings: Object.keys(state.bindings),
+          bindings: Object.values(state.bindings).map((b) => ({ id: b.id, origin: b.origin })),
         });
       }
 
-      if (method === 'POST' && url === '/__unlock') {
+      if (isInternalControl && method === 'POST' && url === '/__unlock') {
         const raw = await readRequestBody(req, 64 * 1024);
         let requested = Object.keys(state.bindings);
         if (raw.length > 0) {
+          let parsed;
           try {
-            const parsed = JSON.parse(raw.toString('utf8'));
-            if (Array.isArray(parsed.bindings) && parsed.bindings.length > 0) requested = parsed.bindings;
+            parsed = JSON.parse(raw.toString('utf8'));
           } catch {
             return sendProxyError(res, 400, 'invalid_json', 'Body must be valid JSON', 'Pass {"bindings": ["id"]}');
           }
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            return sendProxyError(res, 400, 'invalid_json', 'Body must be a JSON object', 'Pass {"bindings": ["id"]}');
+          }
+          if (parsed.bindings !== undefined) {
+            if (!Array.isArray(parsed.bindings) || parsed.bindings.some((x) => typeof x !== 'string')) {
+              return sendProxyError(res, 400, 'invalid_json', '"bindings" must be an array of binding ID strings', 'Pass {"bindings": ["id"]}');
+            }
+            if (parsed.bindings.length > 0) requested = parsed.bindings;
+          }
         }
-        const results = {};
+        const results = Object.create(null);
         let allOk = true;
         for (const id of requested) {
           if (!Object.hasOwn(state.bindings, id)) {
@@ -99,15 +109,25 @@ export function createProxyServer({
       let reqBody = (method === 'GET' || method === 'HEAD') && !declaredBody ? await readRequestBody(req, 1024) : Buffer.alloc(0);
       const routed = routeRequest({ method, url, headers: req.headers, hasBody: declaredBody || reqBody.length > 0 }, state);
       if (!routed.ok) {
-        audit({ method, pathname: url.split('?')[0], status: routed.status, decision: 'deny', errorCode: routed.error });
-        return sendProxyError(res, routed.status, routed.error, routed.reason, routed.remediation);
+        audit({
+          bindingId: routed.bindingId ?? null,
+          origin: routed.origin ?? null,
+          method,
+          pathname: url.split('?')[0],
+          status: routed.status,
+          decision: 'deny',
+          errorCode: routed.error,
+        });
+        const extra = routed.candidates ? { candidates: routed.candidates } : {};
+        return sendProxyError(res, routed.status, routed.error, routed.reason, routed.remediation, extra);
       }
 
+      auditMeta = { bindingId: routed.binding.id, origin: routed.origin };
       if (method !== 'GET' && method !== 'HEAD') reqBody = await readRequestBody(req, routed.binding.maxRequestBodyBytes);
 
       const baseAudit = {
         bindingId: routed.binding.id,
-        routePrefix: routed.route.prefix,
+        origin: routed.origin,
         method,
         pathname: routed.pathname,
         queryKeys: routed.queryKeys,
@@ -140,7 +160,7 @@ export function createProxyServer({
     } catch (err) {
       const status = err.status || 500;
       const code = err.code || 'internal_error';
-      audit({ method: req.method || 'GET', pathname: (req.url || '').split('?')[0], status, decision: 'deny', errorCode: code });
+      audit({ ...auditMeta, method: req.method || 'GET', pathname: (req.url || '').split('?')[0], status, decision: 'deny', errorCode: code });
       if (!res.headersSent) sendProxyError(res, status, code, err.message || 'Internal proxy error', 'Run: sap doctor');
       else res.end();
     } finally {

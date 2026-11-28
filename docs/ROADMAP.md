@@ -33,7 +33,25 @@ To keep the security core small, auditable, and empirically verified (< 900 LOC 
 
 ---
 
-## Phase 2: `v0.2` — Out-of-Band Write Confirmation & Vault Diagnostics (`ADR-0002`)
+## Phase 1.1: `v0.1.1` — Host-Direct Routing & Elimination of `route.json` (`ADR-0002`)
+**Goal:** Eliminate the inverted `sap -> skills` dependency and all proprietary skill protocol boilerplate (`route.json`, `routeSources`, `basePath`, prefix-quarantine machinery) by routing directly via standard `https://` API URLs and optional `-b <binding>` disambiguation.
+
+### Deliverables
+- [x] **Grammar-First Host-Direct CLI (`bin/sap`):**
+  - Accept standard `https://` URLs directly (`sap get 'https://api.github.com/user/repos?per_page=20' | jq -e ...`) with grammar-first splitting (`^[\x21-\x7E]+$`, `#` rejection, raw authority extraction before `new URL('https://' + rawAuthority)`, `:443` and uppercase hostname normalization, verbatim raw path/query passthrough).
+  - Single sequential flag-aware parser supporting `-b`/`--binding` and `--socket` before and after the HTTP verb, rejecting duplicate/empty `-b`, `-b` on non-HTTP subcommands, and user `-H 'X-SAP-*'` headers.
+- [x] **UDS Origin/Binding Router & Fail-Closed Migration (`src/proxy/router.mjs`, `src/proxy/server.mjs`):**
+  - Remove `route.json`, `routeSources`, `discoverRoutes`, `compileRoutes`, `quarantined`, and `basePath`; rename `ceiling` to `policy`; validate binding IDs (`/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/`), `Object.create(null)` binding map, and strict policy path patterns (leading `/`, no `? # // .. \ % ;` or controls).
+  - Fail closed with actionable migration errors if legacy `v0.1` keys (`routeSources`, `basePath`, `ceiling`) are present in `hosts.json`.
+  - Add `x-sap-*` to `isForbiddenHeader()` and `auth.headerName` validation; gate `/__health` and `/__unlock` on absent `x-sap-*` headers; enforce `X-SAP-Origin` + optional `X-SAP-Binding` resolution with strict `409 ambiguous_binding` (no `default: true` fallback).
+- [x] **Observability, Docs, & Pure `SKILL.md` Example:**
+  - Replace `routePrefix` with `origin` in `audit.jsonl` (`src/proxy/forward.mjs`) and update `/__health`, `sap doctor`, `hosts.example.json`, `AGENTS.md`, `README.md`, and `skills/example-github/SKILL.md` (deleting `skills/example-github/route.json`).
+- [x] **`v0.1.1` Adversarial Test Suite (`test/`):**
+  - Cover `:443` and uppercase hosts, `https://@host` / `https://:@host`, trailing `#`, `\t`/`\` authority attacks, non-ASCII `latin1` rejection, `X-SAP-Binding: ""`, `-H 'X-SAP-*'` spoofing, upstream `/__health` with `X-SAP-Origin`, `409 ambiguous_binding`, `-b` placement (before/after verb and `-d '-b'` safety), strict `validatePolicy` path rejection, and `v0.1` config migration errors.
+
+---
+
+## Phase 2: `v0.2` — Out-of-Band Write Confirmation & Vault Diagnostics (`ADR-0003`)
 **Goal:** Add human-in-the-loop native macOS write confirmation dialogs and deep vault-linting diagnostics.
 
 ### Deliverables
@@ -45,7 +63,7 @@ To keep the security core small, auditable, and empirically verified (< 900 LOC 
 
 ---
 
-## Phase 3: `v0.3` — GraphQL Policy & Trusted Documents (`ADR-0003`)
+## Phase 3: `v0.3` — GraphQL Policy & Trusted Documents (`ADR-0004`)
 **Goal:** Safe read/write separation for GraphQL APIs (e.g., Linear, GitHub GraphQL) where all operations use `POST`.
 
 ### Deliverables
@@ -58,7 +76,7 @@ To keep the security core small, auditable, and empirically verified (< 900 LOC 
 
 ---
 
-## Phase 4: `v0.4` — Human-Initiated OAuth 2.1 + PKCE & Device Grant (`ADR-0004`)
+## Phase 4: `v0.4` — Human-Initiated OAuth 2.1 + PKCE & Device Grant (`ADR-0005`)
 **Goal:** Support OAuth-only services without ever popping open unexpected browser windows from background agent requests.
 
 ### Deliverables
@@ -71,7 +89,7 @@ To keep the security core small, auditable, and empirically verified (< 900 LOC 
 
 ---
 
-## Phase 5: `v0.5` — Hardened Profile Installer & Declarative Cookie Sessions (`ADR-0005`)
+## Phase 5: `v0.5` — Hardened Profile Installer & Declarative Cookie Sessions (`ADR-0006`)
 **Goal:** Root-owned deployment profile + OS sandbox templates for T2 prompt-injection resistance, plus declarative cookie-jar sessions for legacy internal endpoints.
 
 ### Deliverables

@@ -129,7 +129,7 @@ test('appendAuditLog writes 0600 JSONL with pathname + queryKeys only and fails 
   try {
     appendAuditLog(logPath, {
       bindingId: 'gh',
-      routePrefix: '/github/',
+      origin: 'https://api.github.com',
       method: 'GET',
       pathname: '/user/repos',
       queryKeys: ['per_page'],
@@ -139,6 +139,7 @@ test('appendAuditLog writes 0600 JSONL with pathname + queryKeys only and fails 
     const st = fs.lstatSync(logPath);
     assert.equal(st.mode & 0o777, 0o600);
     const entry = JSON.parse(fs.readFileSync(logPath, 'utf8').trim());
+    assert.equal(entry.origin, 'https://api.github.com');
     assert.equal(entry.pathname, '/user/repos');
     assert.deepEqual(entry.queryKeys, ['per_page']);
     assert.equal(entry.status, 200);
