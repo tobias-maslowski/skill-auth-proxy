@@ -1,0 +1,10 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "command": "sap status >/dev/null 2>&1 || true",
+        "description": "Optional non-blocking daemon status check at session start (proxy auto-starts lazily on first sap call)"
+      }
+    ]
+  }
+}

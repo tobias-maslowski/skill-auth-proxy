@@ -1,0 +1,185 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  defaultPaths,
+  probeHealth,
+  resolveSystemBinary,
+  udsRequest,
+  validateSocketPath,
+  verifyPrivateFile,
+} from '../src/shared/runtime.mjs';
+
+const HTTP_VERBS = new Set(['get', 'head', 'post', 'put', 'patch', 'delete']);
+process.stdout.on('error', (err) => { if (err.code === 'EPIPE') process.exit(0); });
+const writeAndExit = (stream, data, code) =>
+  new Promise((resolve) => {
+    if (!data || data.length === 0) return resolve();
+    stream.write(data, () => resolve());
+  }).then(() => process.exit(code));
+const exitErr = (obj, code) => writeAndExit(process.stderr, JSON.stringify(obj) + '\n', code);
+
+async function readStdin() {
+  const chunks = [];
+  for await (const chunk of process.stdin) chunks.push(chunk);
+  return Buffer.concat(chunks);
+}
+
+async function stopDaemon(socketPath) {
+  const health = await probeHealth(socketPath);
+  if (!health?.ok || !Number.isInteger(health.pid)) return { existed: false, stopped: true };
+  try { process.kill(health.pid, 'SIGTERM'); } catch (err) {
+    if (err.code === 'ESRCH') return { existed: false, stopped: true };
+    throw err;
+  }
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline) {
+    if (!(await probeHealth(socketPath, 200))) return { existed: true, stopped: true };
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return { existed: true, stopped: false, pid: health.pid };
+}
+
+async function runDoctor(socketPath, configPath) {
+  const { loadRouterConfig } = await import('../src/proxy/router.mjs');
+  const checks = [];
+  let ok = true;
+  const check = (name, fn) => {
+    try { checks.push({ name, ok: true, detail: fn() }); } catch (err) { ok = false; checks.push({ name, ok: false, error: err.message }); }
+  };
+
+  check('node_binary', () => resolveSystemBinary('node'));
+  check('op_binary', () => resolveSystemBinary('op'));
+  check('socket_path', () => {
+    if (!socketPath || !path.isAbsolute(socketPath)) throw new Error(`Socket path must be absolute: ${socketPath}`);
+    if (Buffer.byteLength(socketPath) > 103) throw new Error(`Socket path exceeds 103 bytes (${Buffer.byteLength(socketPath)}): ${socketPath}`);
+    if (!fs.existsSync(path.dirname(socketPath))) return { status: 'not_created_yet', path: socketPath };
+    return validateSocketPath(socketPath);
+  });
+  check('hosts_permissions', () => verifyPrivateFile(configPath));
+
+  let state = null;
+  check('config_schema', () => {
+    state = loadRouterConfig(configPath, { verifyPermissions: false });
+    if (state.quarantined.length > 0) throw new Error(`Quarantined prefixes: ${state.quarantined.map((q) => q.prefix).join(', ')}`);
+    if (state.errors.length > 0) throw new Error(`Route errors: ${state.errors.map((e) => `${e.source}: ${e.error}`).join('; ')}`);
+    return {
+      bindings: Object.keys(state.bindings),
+      routeSources: state.routeSources,
+      routes: state.routes.map((r) => ({ prefix: r.prefix, binding: r.binding })),
+    };
+  });
+
+  const health = await probeHealth(socketPath);
+  checks.push({ name: 'daemon', ok: Boolean(health?.ok), detail: health || 'stopped' });
+  return writeAndExit(process.stdout, JSON.stringify({ ok, checks, quarantined: state?.quarantined ?? [] }, null, 2) + '\n', ok ? 0 : 1);
+}
+
+async function ensureRunning(socketPath, defaults) {
+  const { ensureProxy } = await import('../src/cli/ensure-proxy.mjs');
+  return ensureProxy({ socketPath, configPath: defaults.configPath, auditLogPath: defaults.auditLogPath });
+}
+
+async function sendWithAutoStart(opts, defaults) {
+  try {
+    return await udsRequest(opts);
+  } catch (err) {
+    if (err.code !== 'ENOENT' && err.code !== 'ECONNREFUSED') throw err;
+    await ensureRunning(opts.socketPath, defaults);
+    return udsRequest(opts);
+  }
+}
+
+async function main() {
+  const defaults = defaultPaths();
+  let socketPath = process.env.SKILL_AUTH_PROXY_SOCK || defaults.socketPath;
+
+  const argv = process.argv.slice(2);
+  const args = [];
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--socket' && argv[i + 1] !== undefined) socketPath = argv[++i];
+    else args.push(argv[i]);
+  }
+
+  const cmd = (args[0] || '').toLowerCase();
+  if (!cmd || cmd === '-h' || cmd === '--help') {
+    process.stderr.write(
+      'Usage: sap <get|head|post|put|patch|delete> <path> [-H "Key: Val"] [-d <body|@->] [--json <json>]\n' +
+        '       sap <unlock [binding...]|doctor|status|stop|restart>\n',
+    );
+    process.exit(cmd ? 0 : 2);
+  }
+
+  if (cmd === 'doctor') return runDoctor(socketPath, defaults.configPath);
+
+  if (cmd === 'status') {
+    const health = await probeHealth(socketPath);
+    if (health?.ok) return writeAndExit(process.stdout, JSON.stringify(health, null, 2) + '\n', 0);
+    return exitErr({ error: 'proxy_stopped', reason: 'Proxy daemon is not running', socketPath }, 1);
+  }
+
+  if (cmd === 'stop') {
+    const res = await stopDaemon(socketPath);
+    if (!res.stopped) return exitErr({ error: 'stop_timeout', reason: `Daemon PID ${res.pid} did not exit within 3s` }, 1);
+    return writeAndExit(process.stdout, JSON.stringify({ ok: true, stopped: res.existed }) + '\n', 0);
+  }
+
+  if (cmd === 'restart') {
+    const res = await stopDaemon(socketPath);
+    if (!res.stopped) return exitErr({ error: 'stop_timeout', reason: `Daemon PID ${res.pid} did not exit within 3s` }, 1);
+    const health = await ensureRunning(socketPath, defaults);
+    return writeAndExit(process.stdout, JSON.stringify({ ok: true, restarted: true, pid: health.pid }) + '\n', 0);
+  }
+
+  if (cmd === 'unlock') {
+    const body = Buffer.from(JSON.stringify({ bindings: args.slice(1) }), 'utf8');
+    const res = await sendWithAutoStart(
+      { socketPath, method: 'POST', reqPath: '/__unlock', headers: { 'content-type': 'application/json' }, body },
+      defaults,
+    );
+    const text = res.body.toString('utf8').trim() + '\n';
+    if (res.status >= 200 && res.status < 300) return writeAndExit(process.stdout, text, 0);
+    return writeAndExit(process.stderr, text, 1);
+  }
+
+  if (!HTTP_VERBS.has(cmd)) return exitErr({ error: 'unknown_command', reason: `Unknown command: ${args[0]}` }, 2);
+  const reqPath = args[1];
+  if (!reqPath) return exitErr({ error: 'missing_path', reason: 'Request path is required (e.g. /github/user)' }, 2);
+
+  const headers = {};
+  let body = null;
+  for (let i = 2; i < args.length; i++) {
+    const a = args[i];
+    if ((a === '-H' || a === '--header') && args[i + 1] !== undefined) {
+      const h = args[++i];
+      const idx = h.indexOf(':');
+      if (idx <= 0) return exitErr({ error: 'invalid_header', reason: `Malformed header: ${h}` }, 2);
+      headers[h.slice(0, idx).trim().toLowerCase()] = h.slice(idx + 1).trim();
+    } else if ((a === '-d' || a === '--data') && args[i + 1] !== undefined) {
+      const d = args[++i];
+      if (d === '@-') body = await readStdin();
+      else if (d.startsWith('@')) {
+        try { body = fs.readFileSync(d.slice(1)); } catch (e) {
+          return exitErr({ error: 'data_file_error', reason: `Cannot read data file ${d.slice(1)}: ${e.code || e.message}` }, 2);
+        }
+      } else body = Buffer.from(d, 'utf8');
+    } else if (a === '--json' && args[i + 1] !== undefined) {
+      headers['content-type'] = headers['content-type'] || 'application/json';
+      body = Buffer.from(args[++i], 'utf8');
+    } else {
+      return exitErr({ error: 'invalid_argument', reason: `Unexpected argument: ${a}` }, 2);
+    }
+  }
+
+  const res = await sendWithAutoStart({ socketPath, method: cmd.toUpperCase(), reqPath, headers, body }, defaults);
+  if (res.status >= 200 && res.status < 300) {
+    return writeAndExit(process.stdout, res.body, 0);
+  }
+  if (res.status >= 300 && res.status < 400) {
+    return exitErr({ error: 'upstream_redirect', status: res.status, location: res.headers.location || '' }, 3);
+  }
+  if (res.headers['x-skill-proxy-error']) return writeAndExit(process.stderr, res.body.toString('utf8').trim() + '\n', 1);
+  return exitErr({ error: 'upstream_http_error', status: res.status, reason: res.body.toString('utf8').slice(0, 4096) }, 1);
+}
+
+main().catch((err) => exitErr({ error: 'client_error', reason: err.message, remediation: 'Run: sap doctor' }, 2));

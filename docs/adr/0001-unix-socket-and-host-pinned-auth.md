@@ -1,6 +1,6 @@
 # ADR 0001: Unix Domain Socket Transport, Vault-Bound Credentials, and Constructive Forwarding
 
-- **Status:** Proposed (Target: `v0.1` Core Implementation)
+- **Status:** Accepted (Implemented in `v0.1`)
 - **Date:** 2026-11-28
 
 ## Context and Problem Statement

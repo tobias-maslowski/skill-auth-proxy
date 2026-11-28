@@ -1,0 +1,30 @@
+{
+  "op": {
+    "account": "my.1password.com"
+  },
+  "routeSources": [
+    "~/.config/skill-auth-proxy/skills"
+  ],
+  "bindings": {
+    "github-personal": {
+      "origin": "https://api.github.com",
+      "basePath": "/",
+      "vault": "Private",
+      "itemId": "GitHub-PAT",
+      "secretTtlSeconds": 600,
+      "auth": {
+        "type": "bearer",
+        "field": "token"
+      },
+      "ceiling": {
+        "allow": [
+          { "methods": ["GET"], "paths": ["/user", "/user/repos", "/repos/*/**"] },
+          { "methods": ["POST"], "paths": ["/repos/*/*/issues/*/comments"] }
+        ],
+        "deny": ["/gists/**", "/authorizations/**"],
+        "allowHeaders": ["X-GitHub-Api-Version"],
+        "allowQueryParams": ["per_page", "page", "state", "sort"]
+      }
+    }
+  }
+}

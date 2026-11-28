@@ -1,0 +1,225 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import { fileURLToPath } from 'node:url';
+import { defaultPaths, findUnexpectedEnvKeys, validateSocketPath } from '../shared/runtime.mjs';
+import { loadRouterConfig, routeRequest } from './router.mjs';
+import { createVaultResolver, VaultError } from './vault.mjs';
+import { appendAuditLog, forwardUpstream, readRequestBody } from './forward.mjs';
+
+function sendJson(res, status, payload, extraHeaders = {}) {
+  const body = Buffer.from(JSON.stringify(payload), 'utf8');
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': String(body.length),
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+const sendProxyError = (res, status, error, reason, remediation = '') =>
+  sendJson(res, status, { error, reason, status, remediation }, { 'x-skill-proxy-error': '1' });
+
+export function createProxyServer({
+  state,
+  vault = createVaultResolver(),
+  auditLogPath = null,
+  fetchImpl = fetch,
+  idleTimeoutMs = 15 * 60_000,
+  onIdle = null,
+}) {
+  const startedAt = Date.now();
+  let inFlightRequests = 0;
+  let boundSocketPath = null;
+  let boundSocketInode = null;
+  let idleTimer = null;
+  let evictTimer = null;
+
+  const audit = (entry) => appendAuditLog(auditLogPath, entry);
+
+  function resetIdleTimer() {
+    if (!idleTimeoutMs || idleTimeoutMs <= 0) return;
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      if (inFlightRequests === 0 && vault.getPendingCount() === 0) onIdle?.();
+      else resetIdleTimer();
+    }, idleTimeoutMs);
+    idleTimer.unref();
+  }
+
+  const server = http.createServer(async (req, res) => {
+    inFlightRequests++;
+    resetIdleTimer();
+    try {
+      const method = req.method || 'GET';
+      const url = req.url || '';
+
+      if (method === 'GET' && url === '/__health') {
+        return sendJson(res, 200, {
+          ok: true,
+          pid: process.pid,
+          uptimeMs: Date.now() - startedAt,
+          routes: state.routes.map((r) => ({ prefix: r.prefix, binding: r.binding })),
+          quarantined: state.quarantined,
+          bindings: Object.keys(state.bindings),
+        });
+      }
+
+      if (method === 'POST' && url === '/__unlock') {
+        const raw = await readRequestBody(req, 64 * 1024);
+        let requested = Object.keys(state.bindings);
+        if (raw.length > 0) {
+          try {
+            const parsed = JSON.parse(raw.toString('utf8'));
+            if (Array.isArray(parsed.bindings) && parsed.bindings.length > 0) requested = parsed.bindings;
+          } catch {
+            return sendProxyError(res, 400, 'invalid_json', 'Body must be valid JSON', 'Pass {"bindings": ["id"]}');
+          }
+        }
+        const results = {};
+        let allOk = true;
+        for (const id of requested) {
+          if (!Object.hasOwn(state.bindings, id)) {
+            results[id] = { ok: false, error: 'unknown_binding', reason: `Binding "${id}" not found` };
+            allOk = false;
+            continue;
+          }
+          const b = state.bindings[id];
+          try {
+            await vault.resolveCredentials(b, { force: true });
+            results[id] = { ok: true };
+          } catch (err) {
+            results[id] = { ok: false, error: err.code || 'vault_error', reason: err.message };
+            allOk = false;
+          }
+        }
+        return sendJson(res, allOk ? 200 : 502, { ok: allOk, results }, allOk ? {} : { 'x-skill-proxy-error': '1' });
+      }
+
+      const declaredBody = Number(req.headers['content-length'] || 0) > 0 || req.headers['transfer-encoding'] !== undefined;
+      let reqBody = (method === 'GET' || method === 'HEAD') && !declaredBody ? await readRequestBody(req, 1024) : Buffer.alloc(0);
+      const routed = routeRequest({ method, url, headers: req.headers, hasBody: declaredBody || reqBody.length > 0 }, state);
+      if (!routed.ok) {
+        audit({ method, pathname: url.split('?')[0], status: routed.status, decision: 'deny', errorCode: routed.error });
+        return sendProxyError(res, routed.status, routed.error, routed.reason, routed.remediation);
+      }
+
+      if (method !== 'GET' && method !== 'HEAD') reqBody = await readRequestBody(req, routed.binding.maxRequestBodyBytes);
+
+      const baseAudit = {
+        bindingId: routed.binding.id,
+        routePrefix: routed.route.prefix,
+        method,
+        pathname: routed.pathname,
+        queryKeys: routed.queryKeys,
+      };
+
+      let cred;
+      try {
+        cred = await vault.resolveCredentials(routed.binding);
+      } catch (err) {
+        const status = err instanceof VaultError ? err.status : 502;
+        const code = err instanceof VaultError ? err.code : 'vault_error';
+        audit({ ...baseAudit, status, decision: 'deny', errorCode: code });
+        return sendProxyError(res, status, code, err.message, err.remediation || 'Run: sap unlock');
+      }
+
+      let upstream;
+      try {
+        upstream = await forwardUpstream({ routed, cred, activeSecrets: vault.getAllActiveSecrets(), reqBody, fetchImpl });
+      } catch (err) {
+        const status = err.status || 502;
+        const code = err.code || 'upstream_error';
+        audit({ ...baseAudit, status, decision: 'error', errorCode: code });
+        return sendProxyError(res, status, code, err.message, 'Retry or check upstream availability.');
+      }
+
+      if (upstream.status === 401) vault.evictOn401(routed.binding.id);
+      audit({ ...baseAudit, status: upstream.status, decision: 'allow' });
+      res.writeHead(upstream.status, upstream.headers);
+      res.end(method === 'HEAD' || upstream.body.length === 0 ? undefined : upstream.body);
+    } catch (err) {
+      const status = err.status || 500;
+      const code = err.code || 'internal_error';
+      audit({ method: req.method || 'GET', pathname: (req.url || '').split('?')[0], status, decision: 'deny', errorCode: code });
+      if (!res.headersSent) sendProxyError(res, status, code, err.message || 'Internal proxy error', 'Run: sap doctor');
+      else res.end();
+    } finally {
+      inFlightRequests--;
+      resetIdleTimer();
+    }
+  });
+
+  function listen(sockPath) {
+    validateSocketPath(sockPath);
+    return new Promise((resolve, reject) => {
+      const prevUmask = process.umask(0o177);
+      const onError = (err) => { process.umask(prevUmask); reject(err); };
+      server.once('error', onError);
+      server.listen(sockPath, () => {
+        server.off('error', onError);
+        process.umask(prevUmask);
+        boundSocketPath = sockPath;
+        try { boundSocketInode = fs.lstatSync(sockPath).ino; } catch { boundSocketInode = null; }
+        resetIdleTimer();
+        evictTimer = setInterval(() => vault.evictExpired(), 60_000);
+        evictTimer.unref();
+        resolve({ socketPath: sockPath, inode: boundSocketInode });
+      });
+    });
+  }
+
+  function close() {
+    if (idleTimer) clearTimeout(idleTimer);
+    if (evictTimer) clearInterval(evictTimer);
+    return new Promise((resolve) => {
+      server.close(() => {
+        if (boundSocketPath && boundSocketInode !== null) {
+          try {
+            if (fs.lstatSync(boundSocketPath).ino === boundSocketInode) fs.unlinkSync(boundSocketPath);
+          } catch {}
+        }
+        boundSocketInode = null;
+        resolve();
+      });
+      server.closeIdleConnections?.();
+    });
+  }
+
+  return { server, listen, close };
+}
+
+function parseArgs(argv) {
+  const defaults = defaultPaths();
+  let socketPath = defaults.socketPath;
+  let configPath = defaults.configPath;
+  let auditLogPath = defaults.auditLogPath;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--socket' && argv[i + 1] !== undefined) socketPath = argv[++i];
+    else if (argv[i] === '--config' && argv[i + 1] !== undefined) configPath = argv[++i];
+    else if (argv[i] === '--audit-log' && argv[i + 1] !== undefined) auditLogPath = argv[++i];
+    else throw new Error(`Unknown or incomplete argument: ${argv[i]}`);
+  }
+  return { socketPath, configPath, auditLogPath };
+}
+
+const isMain = process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+if (isMain) {
+  const unexpected = findUnexpectedEnvKeys(process.env);
+  if (unexpected.length > 0) {
+    process.stderr.write(JSON.stringify({ error: 'unsafe_environment', reason: `Unexpected environment variables: ${unexpected.join(', ')}` }) + '\n');
+    process.exit(78);
+  }
+  try {
+    const { socketPath, configPath, auditLogPath } = parseArgs(process.argv.slice(2));
+    const state = loadRouterConfig(configPath);
+    let proxy;
+    const shutdown = () => { if (!proxy) process.exit(0); proxy.close().finally(() => process.exit(0)); };
+    proxy = createProxyServer({ state, auditLogPath, onIdle: shutdown });
+    process.on('SIGTERM', shutdown);
+    process.on('SIGINT', shutdown);
+    await proxy.listen(socketPath);
+  } catch (err) {
+    process.stderr.write(JSON.stringify({ error: 'startup_failed', reason: err.message }) + '\n');
+    process.exit(1);
+  }
+}

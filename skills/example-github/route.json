@@ -1,0 +1,13 @@
+{
+  "prefix": "/github/",
+  "binding": "github-personal",
+  "narrow": {
+    "allow": [
+      {
+        "methods": ["GET"],
+        "paths": ["/user/repos", "/repos/*/**"]
+      }
+    ],
+    "deny": ["/repos/*/*/pulls/*/merge"]
+  }
+}

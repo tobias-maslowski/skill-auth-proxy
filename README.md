@@ -90,6 +90,26 @@ It replaces fleets of stateful local `stdio` MCP servers and leaky `op run` shel
 
 ---
 
+## Quickstart
+
+```bash
+# 1. Create the private config dirs (0700) and copy the example config (0600)
+mkdir -p ~/.config/skill-auth-proxy/skills
+chmod 0700 ~/.config/skill-auth-proxy ~/.config/skill-auth-proxy/skills
+cp hosts.example.json ~/.config/skill-auth-proxy/hosts.json
+chmod 0600 ~/.config/skill-auth-proxy/hosts.json
+
+# 2. Link or copy a skill route manifest into routeSources
+ln -s "$(pwd)/skills/example-github" ~/.config/skill-auth-proxy/skills/example-github
+
+# 3. On the 1Password item, add custom field: sap_allowed_origin = https://api.github.com
+# 4. Verify setup and make your first authenticated call
+./bin/sap doctor
+./bin/sap get '/github/user/repos?per_page=5' | jq -e '.[].full_name'
+```
+
+---
+
 ## Repository & Plugin Layout
 
 ```text
