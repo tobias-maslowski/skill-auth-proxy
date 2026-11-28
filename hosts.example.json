@@ -1,4 +1,5 @@
 {
+  "notifications": true,
   "providers": {
     "1password": {
       "account": "my.1password.com"
@@ -19,7 +20,12 @@
       "policy": {
         "allow": [
           { "methods": ["GET"], "paths": ["/user", "/user/repos", "/repos/*/**"] },
-          { "methods": ["POST"], "paths": ["/repos/*/*/issues/*/comments"] }
+          {
+            "methods": ["POST"],
+            "paths": ["/repos/*/*/issues/*/comments"],
+            "confirm": "dialog",
+            "confirmTtlSeconds": 120
+          }
         ],
         "deny": ["/gists/**", "/authorizations/**", "/repos/*/*/pulls/*/merge"],
         "allowHeaders": ["X-GitHub-Api-Version"],

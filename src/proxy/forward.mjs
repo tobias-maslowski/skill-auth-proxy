@@ -181,6 +181,8 @@ export function appendAuditLog(auditPath, entry) {
       decision: entry.decision ?? 'deny',
       errorCode: entry.errorCode ?? null,
     };
+    if (entry.confirmMode !== undefined) record.confirmMode = entry.confirmMode;
+    if (entry.confirmOutcome !== undefined) record.confirmOutcome = entry.confirmOutcome;
     fs.writeSync(fd, JSON.stringify(record) + '\n', undefined, 'utf8');
   } catch (err) {
     process.stderr.write(`audit_log_warning: ${err.message}\n`);

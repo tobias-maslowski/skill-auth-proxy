@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import { defaultPaths, findUnexpectedEnvKeys, validateSocketPath } from '../shared/runtime.mjs';
 import { SAP_PROTOCOL_VERSION, SAP_VERSION } from '../shared/version.mjs';
+import { createConfirmationManager } from './confirm.mjs';
 import { loadRouterConfig, routeRequest } from './router.mjs';
 import { createVaultResolver, VaultError } from './vault.mjs';
 import { appendAuditLog, forwardUpstream, readRequestBody } from './forward.mjs';
@@ -21,7 +22,11 @@ const sendProxyError = (res, status, error, reason, remediation = '', extra = {}
 
 export function createProxyServer({
   state,
-  vault = createVaultResolver(),
+  vault = null,
+  confirmationManager = null,
+  confirmImpl,
+  notifyImpl,
+  strictRoot = false,
   auditLogPath = null,
   fetchImpl = fetch,
   idleTimeoutMs = 15 * 60_000,
@@ -29,6 +34,18 @@ export function createProxyServer({
   version = SAP_VERSION,
   protocolVersion = SAP_PROTOCOL_VERSION,
 }) {
+  const mgr = confirmationManager ?? createConfirmationManager({ confirmImpl, notifyImpl, strictRoot });
+  const vaultResolver = vault ?? createVaultResolver({
+    strictRoot,
+    onBeforeInteractiveFetch: state.notifications !== false
+      ? ({ bindingId, origin, providerId }) =>
+        mgr.sendNotification({
+          title: 'skill-auth-proxy',
+          subtitle: `Unlocking ${bindingId}`,
+          message: `Authenticating ${origin} via ${providerId}`,
+        })
+      : null,
+  });
   const startedAt = Date.now();
   let inFlightRequests = 0;
   let boundSocketPath = null;
@@ -42,15 +59,46 @@ export function createProxyServer({
     if (!idleTimeoutMs || idleTimeoutMs <= 0) return;
     if (idleTimer) clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
-      if (inFlightRequests === 0 && vault.getPendingCount() === 0) onIdle?.();
+      if (inFlightRequests === 0 && vaultResolver.getPendingCount() === 0 && mgr.getPendingCount() === 0) onIdle?.();
       else resetIdleTimer();
     }, idleTimeoutMs);
     idleTimer.unref();
   }
 
+  async function parseBindingsControlBody(req, res) {
+    const raw = await readRequestBody(req, 64 * 1024);
+    let requested = Object.keys(state.bindings);
+    if (raw.length > 0) {
+      let parsed;
+      try {
+        parsed = JSON.parse(raw.toString('utf8'));
+      } catch {
+        sendProxyError(res, 400, 'invalid_json', 'Body must be valid JSON', 'Pass {"bindings": ["id"]}');
+        return null;
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        sendProxyError(res, 400, 'invalid_json', 'Body must be a JSON object', 'Pass {"bindings": ["id"]}');
+        return null;
+      }
+      if (parsed.bindings !== undefined) {
+        if (!Array.isArray(parsed.bindings) || parsed.bindings.some((x) => typeof x !== 'string')) {
+          sendProxyError(res, 400, 'invalid_json', '"bindings" must be an array of binding ID strings', 'Pass {"bindings": ["id"]}');
+          return null;
+        }
+        if (parsed.bindings.length > 0) requested = Array.from(new Set(parsed.bindings));
+      }
+    }
+    return requested;
+  }
+
   const server = http.createServer(async (req, res) => {
     inFlightRequests++;
     resetIdleTimer();
+    const reqAbort = new AbortController();
+    const onResClose = () => {
+      if (!res.writableEnded) reqAbort.abort('client_disconnected');
+    };
+    res.on('close', onResClose);
     let auditMeta = { bindingId: null, origin: null };
     try {
       const method = req.method || 'GET';
@@ -64,7 +112,8 @@ export function createProxyServer({
           pid: process.pid,
           version,
           protocolVersion,
-          busy: inFlightRequests > 1 || vault.getPendingCount() > 0,
+          configHash: state.configHash ?? null,
+          busy: inFlightRequests > 1 || vaultResolver.getPendingCount() > 0 || mgr.getPendingCount() > 0,
           uptimeMs: Date.now() - startedAt,
           bindings: Object.values(state.bindings).map((b) => ({
             id: b.id,
@@ -75,25 +124,8 @@ export function createProxyServer({
       }
 
       if (isInternalControl && method === 'POST' && url === '/__unlock') {
-        const raw = await readRequestBody(req, 64 * 1024);
-        let requested = Object.keys(state.bindings);
-        if (raw.length > 0) {
-          let parsed;
-          try {
-            parsed = JSON.parse(raw.toString('utf8'));
-          } catch {
-            return sendProxyError(res, 400, 'invalid_json', 'Body must be valid JSON', 'Pass {"bindings": ["id"]}');
-          }
-          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-            return sendProxyError(res, 400, 'invalid_json', 'Body must be a JSON object', 'Pass {"bindings": ["id"]}');
-          }
-          if (parsed.bindings !== undefined) {
-            if (!Array.isArray(parsed.bindings) || parsed.bindings.some((x) => typeof x !== 'string')) {
-              return sendProxyError(res, 400, 'invalid_json', '"bindings" must be an array of binding ID strings', 'Pass {"bindings": ["id"]}');
-            }
-            if (parsed.bindings.length > 0) requested = parsed.bindings;
-          }
-        }
+        const requested = await parseBindingsControlBody(req, res);
+        if (!requested) return;
         const results = Object.create(null);
         let allOk = true;
         for (const id of requested) {
@@ -104,10 +136,43 @@ export function createProxyServer({
           }
           const b = state.bindings[id];
           try {
-            await vault.resolveCredentials(b, { force: true });
-            results[id] = { ok: true };
+            const cred = await vaultResolver.resolveCredentials(b, { force: true });
+            results[id] = { ok: true, provider: b.secret.provider, originSource: cred.originSource ?? null };
           } catch (err) {
-            results[id] = { ok: false, error: err.code || 'vault_error', reason: err.message };
+            results[id] = { ok: false, provider: b.secret.provider, error: err.code || 'vault_error', reason: err.message };
+            allOk = false;
+          }
+        }
+        return sendJson(res, allOk ? 200 : 502, { ok: allOk, results }, allOk ? {} : { 'x-skill-proxy-error': '1' });
+      }
+
+      if (isInternalControl && method === 'POST' && url === '/__verify') {
+        const requested = await parseBindingsControlBody(req, res);
+        if (!requested) return;
+        const results = Object.create(null);
+        let allOk = true;
+        for (const id of requested) {
+          if (!Object.hasOwn(state.bindings, id)) {
+            results[id] = { ok: false, error: 'unknown_binding', reason: `Binding "${id}" not found` };
+            allOk = false;
+            continue;
+          }
+          const b = state.bindings[id];
+          try {
+            const cred = await vaultResolver.resolveCredentials(b, { force: true, notify: false });
+            const entry = { ok: true, provider: b.secret.provider, originSource: cred.originSource ?? null };
+            if (cred.originSource === 'urls') {
+              entry.warning = `Origin matched via fallback URLs; set explicit sap_allowed_origin="${b.origin}" custom field for stricter pinning.`;
+            }
+            results[id] = entry;
+          } catch (err) {
+            results[id] = {
+              ok: false,
+              provider: b.secret.provider,
+              error: err.code || 'vault_error',
+              reason: err.message,
+              remediation: err.remediation || 'Run: sap unlock',
+            };
             allOk = false;
           }
         }
@@ -142,28 +207,56 @@ export function createProxyServer({
         queryKeys: routed.queryKeys,
       };
 
+      let confirmAudit = {};
+      if (routed.confirm) {
+        if (!res.writableEnded && (res.destroyed || res.closed || req.socket?.destroyed)) {
+          reqAbort.abort('client_disconnected');
+        }
+        const conf = await mgr.confirmRequest(
+          {
+            bindingId: routed.binding.id,
+            origin: routed.origin,
+            method,
+            pathname: routed.pathname,
+            queryKeys: routed.queryKeys,
+            bodyBytes: reqBody.length,
+            contentType: routed.forwardHeaders['content-type'] ?? null,
+            confirm: routed.confirm,
+          },
+          { signal: reqAbort.signal },
+        );
+        confirmAudit = { confirmMode: conf.mode, confirmOutcome: conf.outcome };
+        if (!conf.ok) {
+          audit({ ...baseAudit, ...confirmAudit, status: conf.status, decision: 'deny', errorCode: conf.code });
+          if (!res.writableEnded && !res.destroyed) {
+            return sendProxyError(res, conf.status, conf.code, conf.reason, conf.remediation || '');
+          }
+          return;
+        }
+      }
+
       let cred;
       try {
-        cred = await vault.resolveCredentials(routed.binding);
+        cred = await vaultResolver.resolveCredentials(routed.binding);
       } catch (err) {
         const status = err instanceof VaultError ? err.status : 502;
         const code = err instanceof VaultError ? err.code : 'vault_error';
-        audit({ ...baseAudit, status, decision: 'deny', errorCode: code });
+        audit({ ...baseAudit, ...confirmAudit, status, decision: 'deny', errorCode: code });
         return sendProxyError(res, status, code, err.message, err.remediation || 'Run: sap unlock');
       }
 
       let upstream;
       try {
-        upstream = await forwardUpstream({ routed, cred, activeSecrets: vault.getAllActiveSecrets(), reqBody, fetchImpl });
+        upstream = await forwardUpstream({ routed, cred, activeSecrets: vaultResolver.getAllActiveSecrets(), reqBody, fetchImpl });
       } catch (err) {
         const status = err.status || 502;
         const code = err.code || 'upstream_error';
-        audit({ ...baseAudit, status, decision: 'error', errorCode: code });
+        audit({ ...baseAudit, ...confirmAudit, status, decision: 'error', errorCode: code });
         return sendProxyError(res, status, code, err.message, 'Retry or check upstream availability.');
       }
 
-      if (upstream.status === 401) vault.evictOn401(routed.binding.id);
-      audit({ ...baseAudit, status: upstream.status, decision: 'allow' });
+      if (upstream.status === 401) vaultResolver.evictOn401(routed.binding.id);
+      audit({ ...baseAudit, ...confirmAudit, status: upstream.status, decision: 'allow' });
       res.writeHead(upstream.status, upstream.headers);
       res.end(method === 'HEAD' || upstream.body.length === 0 ? undefined : upstream.body);
     } catch (err) {
@@ -173,6 +266,7 @@ export function createProxyServer({
       if (!res.headersSent) sendProxyError(res, status, code, err.message || 'Internal proxy error', 'Run: sap doctor');
       else res.end();
     } finally {
+      res.off('close', onResClose);
       inFlightRequests--;
       resetIdleTimer();
     }
@@ -190,7 +284,10 @@ export function createProxyServer({
         boundSocketPath = sockPath;
         try { boundSocketInode = fs.lstatSync(sockPath).ino; } catch { boundSocketInode = null; }
         resetIdleTimer();
-        evictTimer = setInterval(() => vault.evictExpired(), 60_000);
+        evictTimer = setInterval(() => {
+          vaultResolver.evictExpired();
+          mgr.evictExpired();
+        }, 60_000);
         evictTimer.unref();
         resolve({ socketPath: sockPath, inode: boundSocketInode });
       });
@@ -200,6 +297,7 @@ export function createProxyServer({
   function close() {
     if (idleTimer) clearTimeout(idleTimer);
     if (evictTimer) clearInterval(evictTimer);
+    mgr.shutdown();
     return new Promise((resolve) => {
       server.close(() => {
         if (boundSocketPath && boundSocketInode !== null) {

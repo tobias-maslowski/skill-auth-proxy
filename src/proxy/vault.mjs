@@ -87,14 +87,14 @@ function extractBindingCredentials(vaultItem, binding, provider) {
   if (binding.auth.type === 'bearer') {
     const token = extractFieldValue(vaultItem, binding.auth.field);
     assertLen(token, binding.auth.field);
-    return { headerName: 'authorization', headerValue: `Bearer ${token}`, secrets: [token] };
+    return { headerName: 'authorization', headerValue: `Bearer ${token}`, secrets: [token], originSource: originCheck.source };
   }
   if (binding.auth.type === 'basic') {
     const user = extractFieldValue(vaultItem, binding.auth.usernameField);
     const pass = extractFieldValue(vaultItem, binding.auth.passwordField);
     assertLen(pass, binding.auth.passwordField);
     const composite = Buffer.from(`${user}:${pass}`, 'utf8').toString('base64');
-    return { headerName: 'authorization', headerValue: `Basic ${composite}`, secrets: [pass, composite] };
+    return { headerName: 'authorization', headerValue: `Basic ${composite}`, secrets: [pass, composite], originSource: originCheck.source };
   }
   const val = extractFieldValue(vaultItem, binding.auth.field);
   assertLen(val, binding.auth.field);
@@ -102,6 +102,7 @@ function extractBindingCredentials(vaultItem, binding, provider) {
     headerName: binding.auth.headerName.toLowerCase(),
     headerValue: `${binding.auth.prefix ?? ''}${val}`,
     secrets: [val],
+    originSource: originCheck.source,
   };
 }
 
@@ -111,6 +112,7 @@ export function createVaultResolver({
   strictRoot = false,
   timeoutMs = FETCH_TIMEOUT_MS,
   now = () => Date.now(),
+  onBeforeInteractiveFetch = null,
 } = {}) {
   const positiveCache = new Map();
   const negativeCache = new Map();
@@ -119,7 +121,7 @@ export function createVaultResolver({
   const last401Evict = new Map();
   let pendingLocks = 0;
 
-  function fetchRawItem(binding) {
+  function fetchRawItem(binding, { notify = true } = {}) {
     const providerId = binding?.secret?.provider;
     const provider = getProvider(providerId, providers);
     if (!provider) {
@@ -162,6 +164,11 @@ export function createVaultResolver({
           }, timeoutMs);
           timer.unref?.();
         });
+        if (notify && provider.mayPromptUser && typeof onBeforeInteractiveFetch === 'function') {
+          Promise.resolve()
+            .then(() => onBeforeInteractiveFetch({ bindingId: binding.id, origin: binding.origin, providerId }))
+            .catch(() => {});
+        }
         const fetchPromise = Promise.resolve().then(() =>
           provider.fetchItem(binding.secret, { executor, signal: controller.signal, strictRoot }),
         );
@@ -183,7 +190,7 @@ export function createVaultResolver({
     return p;
   }
 
-  async function resolveCredentials(binding, { force = false } = {}) {
+  async function resolveCredentials(binding, { force = false, notify = true } = {}) {
     const t = now();
     const cacheKey = binding.id;
     if (force) {
@@ -201,7 +208,7 @@ export function createVaultResolver({
 
     const provider = getProvider(binding?.secret?.provider, providers);
     try {
-      const vaultItem = await fetchRawItem(binding);
+      const vaultItem = await fetchRawItem(binding, { notify });
       const cred = extractBindingCredentials(vaultItem, binding, provider);
       positiveCache.set(cacheKey, { value: cred, expiresAt: now() + binding.secretTtlSeconds * 1000 });
       return cred;

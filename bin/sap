@@ -86,8 +86,15 @@ async function stopDaemon(socketPath) {
   return { existed: true, stopped: false, pid: health.pid };
 }
 
-async function runDoctor(socketPath, configPath) {
-  const result = await runDoctorChecks({ socketPath, configPath });
+async function runDoctor(socketPath, defaults, { vault = false, probe = false, bindings = [] } = {}) {
+  const result = await runDoctorChecks({
+    socketPath,
+    configPath: defaults.configPath,
+    vault,
+    probe,
+    bindings,
+    ensureDaemon: () => ensureRunning(socketPath, defaults),
+  });
   return writeAndExit(process.stdout, JSON.stringify(result, null, 2) + '\n', result.ok ? 0 : 1);
 }
 
@@ -159,7 +166,7 @@ async function main() {
   if (!rawCmd || rawCmd === '-h' || rawCmd === '--help') {
     process.stderr.write(
       'Usage: sap [--socket <path>] [-b <binding>] <get|head|post|put|patch|delete> <https://host/path> [-H "Key: Val"] [-d <body|@->] [--json <json>]\n' +
-        '       sap [--socket <path>] <unlock [binding...]|doctor|status|stop|restart|version>\n',
+        '       sap [--socket <path>] <unlock [--all | binding...]|doctor [--vault] [--probe] [binding...]|status|stop|restart|version>\n',
     );
     process.exit(rawCmd ? 0 : 2);
   }
@@ -176,6 +183,9 @@ async function main() {
       return exitErr({ error: 'invalid_argument', reason: `-b/--binding is not valid for "${cmd}"` }, 2);
     }
     const restArgs = [];
+    let unlockAll = false;
+    let doctorVault = false;
+    let doctorProbe = false;
     while (i < argv.length) {
       const a = argv[i];
       if (a === '--socket') {
@@ -184,6 +194,16 @@ async function main() {
         i += 2;
       } else if (a === '-b' || a === '--binding') {
         return exitErr({ error: 'invalid_argument', reason: `-b/--binding is not valid for "${cmd}"` }, 2);
+      } else if (cmd === 'unlock' && a === '--all') {
+        if (unlockAll) return exitErr({ error: 'invalid_argument', reason: 'Duplicate --all flag' }, 2);
+        unlockAll = true;
+        i++;
+      } else if (cmd === 'doctor' && a === '--vault') {
+        doctorVault = true;
+        i++;
+      } else if (cmd === 'doctor' && a === '--probe') {
+        doctorProbe = true;
+        i++;
       } else if (a.startsWith('-')) {
         return exitErr({ error: 'invalid_argument', reason: `Unexpected argument: ${a}` }, 2);
       } else {
@@ -191,13 +211,31 @@ async function main() {
         i++;
       }
     }
-    if (cmd !== 'unlock' && restArgs.length > 0) {
+    if (cmd === 'unlock') {
+      if (unlockAll && restArgs.length > 0) {
+        return exitErr({ error: 'invalid_argument', reason: 'Cannot combine --all with explicit binding IDs' }, 2);
+      }
+      for (const id of restArgs) {
+        if (!BINDING_ID_RE.test(id)) {
+          return exitErr({ error: 'invalid_binding', reason: `Invalid binding ID: ${id}` }, 2);
+        }
+      }
+    } else if (cmd === 'doctor') {
+      if (!doctorVault && !doctorProbe && restArgs.length > 0) {
+        return exitErr({ error: 'invalid_argument', reason: `Unexpected argument: ${restArgs[0]} (binding IDs require --vault or --probe)` }, 2);
+      }
+      for (const id of restArgs) {
+        if (!BINDING_ID_RE.test(id)) {
+          return exitErr({ error: 'invalid_binding', reason: `Invalid binding ID: ${id}` }, 2);
+        }
+      }
+    } else if (restArgs.length > 0) {
       return exitErr({ error: 'invalid_argument', reason: `Unexpected argument: ${restArgs[0]}` }, 2);
     }
     if (cmd === 'version') {
       return writeAndExit(process.stdout, JSON.stringify({ version: SAP_VERSION, protocolVersion: SAP_PROTOCOL_VERSION }) + '\n', 0);
     }
-    if (cmd === 'doctor') return runDoctor(socketPath, defaults.configPath);
+    if (cmd === 'doctor') return runDoctor(socketPath, defaults, { vault: doctorVault, probe: doctorProbe, bindings: restArgs });
     if (cmd === 'status') {
       const sock = validateExistingSocketPath(socketPath);
       const health = sock.exists ? await probeHealth(socketPath) : null;

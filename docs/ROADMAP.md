@@ -102,10 +102,10 @@ To keep the security core small, auditable, and empirically verified (~2,300 LOC
 **Goal:** Add human-in-the-loop native macOS write confirmation dialogs and deep vault-linting diagnostics.
 
 ### Deliverables
-- [ ] **Native Write Confirmation (`confirm: "dialog" | "notify"`):**
+- [x] **Native Write Confirmation (`confirm: "dialog" | "notify"`):**
   - Out-of-band macOS confirmation dialog (`osascript`) displaying binding, HTTP method, and canonical path before forwarding state-changing requests, with short-lived per-template approval caching.
   - Pre-prompt notification banner before cold interactive/biometric provider requests (`provider.mayPromptUser === true`) so users can correlate TouchID/unlock prompts with binding intent.
-- [ ] **Enhanced `sap doctor` & `sap unlock --all`:**
+- [x] **Enhanced `sap doctor` & `sap unlock --all`:**
   - Verifies vault items across configured providers have valid `sap_allowed_origin` / URL entries matching `hosts.json`, checks directory/file permissions and ancestor symlinks, and optionally probes upstream readiness.
 
 ---

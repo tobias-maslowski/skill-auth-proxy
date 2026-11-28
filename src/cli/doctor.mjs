@@ -1,33 +1,206 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import {
+  currentUid,
   probeHealth,
   resolveSystemBinary,
+  udsRequest,
   validateExistingSocketPath,
+  verifyPrivateDir,
   verifyPrivateFile,
 } from '../shared/runtime.mjs';
 import {
   checkDaemonCompatibility,
+  compareSemver,
   isNodeVersionSupported,
+  normalizeDaemonVersion,
   SAP_PROTOCOL_VERSION,
   SAP_VERSION,
 } from '../shared/version.mjs';
 import { loadRouterConfig } from '../proxy/router.mjs';
 import { PROVIDERS, getProvider } from '../proxy/providers/index.mjs';
 
-export async function runDoctorChecks({ socketPath, configPath, providers = PROVIDERS }) {
+const OS_ROOT_SYMLINKS = new Set(['/var', '/tmp']);
+
+function checkAncestors(targetPath, platform) {
+  const issues = [];
+  const notes = [];
+  let cur = path.dirname(path.resolve(targetPath));
+  const visited = new Set();
+  while (cur && !visited.has(cur)) {
+    visited.add(cur);
+    let st;
+    try {
+      st = fs.lstatSync(cur);
+    } catch (err) {
+      if (err.code !== 'ENOENT') issues.push(`Cannot stat ancestor ${cur}: ${err.code || err.message}`);
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      if (platform === 'darwin' && st.uid === 0 && OS_ROOT_SYMLINKS.has(cur)) {
+        notes.push(`OS-managed symlink ${cur}`);
+      } else {
+        issues.push(`Ancestor symlink detected at ${cur}; move config/socket to a non-symlinked path`);
+      }
+    } else if (st.isDirectory()) {
+      const worldWritable = (st.mode & 0o002) !== 0;
+      const sticky = (st.mode & 0o1000) !== 0;
+      if (worldWritable && !sticky) {
+        issues.push(`World-writable non-sticky ancestor directory: ${cur}`);
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return { issues, notes };
+}
+
+function checkOptionalPrivateFile(filePath) {
+  let st;
+  try {
+    st = fs.lstatSync(filePath);
+  } catch (err) {
+    if (err.code === 'ENOENT') return { status: 'not_created_yet' };
+    throw err;
+  }
+  if (st.isSymbolicLink()) throw new Error(`Runtime file must not be a symlink: ${filePath}`);
+  if (!st.isFile()) throw new Error(`Runtime path is not a regular file: ${filePath}`);
+  if (st.uid !== currentUid()) throw new Error(`Runtime file not owned by current user: ${filePath}`);
+  if ((st.mode & 0o777) !== 0o600) {
+    throw new Error(`Runtime file must have mode 0600 (got 0${(st.mode & 0o777).toString(8)}): ${filePath}`);
+  }
+  return { status: 'ok', mode: '0600' };
+}
+
+function checkPathHygiene(socketPath, configPath, platform) {
+  const issues = [];
+  const ancestorNotes = [];
+  const runtimeDir = path.dirname(path.resolve(socketPath));
+  const detail = { runtimeDir: 'not_created_yet', auditLog: 'not_created_yet', daemonErrLog: 'not_created_yet' };
+
+  let runtimeDirExists = false;
+  try {
+    fs.lstatSync(runtimeDir);
+    runtimeDirExists = true;
+  } catch (err) {
+    if (err.code !== 'ENOENT') issues.push(err.message);
+  }
+
+  if (runtimeDirExists) {
+    try {
+      verifyPrivateDir(runtimeDir);
+      detail.runtimeDir = 'ok';
+    } catch (err) {
+      issues.push(err.message);
+    }
+    try {
+      detail.auditLog = checkOptionalPrivateFile(path.join(runtimeDir, 'audit.jsonl')).status;
+    } catch (err) {
+      issues.push(err.message);
+    }
+    try {
+      detail.daemonErrLog = checkOptionalPrivateFile(path.join(runtimeDir, 'daemon.err.log')).status;
+    } catch (err) {
+      issues.push(err.message);
+    }
+  }
+
+  for (const target of [configPath, socketPath]) {
+    const res = checkAncestors(target, platform);
+    issues.push(...res.issues);
+    ancestorNotes.push(...res.notes);
+  }
+
+  if (issues.length > 0) {
+    throw new Error(Array.from(new Set(issues)).join('; '));
+  }
+  if (ancestorNotes.length > 0) {
+    detail.ancestorNotes = Array.from(new Set(ancestorNotes));
+  }
+  return detail;
+}
+
+function detectConfirmUsage(loadedState) {
+  let hasDialog = false;
+  let hasNotify = false;
+  for (const b of Object.values(loadedState.bindings)) {
+    for (const r of b.policy.allow ?? []) {
+      if (r.confirm === 'dialog') hasDialog = true;
+      else if (r.confirm === 'notify') hasNotify = true;
+    }
+  }
+  return { hasDialog, hasNotify };
+}
+
+async function runUpstreamProbes(loadedState, requestedBindings, { fetchImpl = fetch, timeoutMs = 5_000 } = {}) {
+  const bindingIds = requestedBindings.length > 0 ? requestedBindings : Object.keys(loadedState.bindings);
+  const origins = Array.from(new Set(bindingIds.map((id) => loadedState.bindings[id].origin)));
+  const results = Object.create(null);
+  let allOk = true;
+
+  for (const origin of origins) {
+    const started = Date.now();
+    try {
+      const res = await fetchImpl(`${origin}/`, {
+        method: 'HEAD',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      await res.body?.cancel?.().catch(() => {});
+      results[origin] = { ok: true, status: res.status, latencyMs: Date.now() - started };
+    } catch (err) {
+      allOk = false;
+      const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+      const causeCode = err?.cause?.code || err?.cause?.errors?.[0]?.code;
+      const safeCause = typeof causeCode === 'string' && /^[A-Z0-9_]+$/.test(causeCode) ? causeCode : null;
+      results[origin] = {
+        ok: false,
+        error: isTimeout ? 'probe_timeout' : 'probe_failed',
+        reason: isTimeout
+          ? `Upstream probe timed out after ${timeoutMs}ms`
+          : safeCause
+            ? `Upstream connection failed (${safeCause})`
+            : 'Upstream connection failed',
+        latencyMs: Date.now() - started,
+      };
+    }
+  }
+  return { ok: allOk, results };
+}
+
+export async function runDoctorChecks({
+  socketPath,
+  configPath,
+  providers = PROVIDERS,
+  vault = false,
+  probe = false,
+  bindings = [],
+  ensureDaemon = null,
+  fetchImpl = fetch,
+  probeTimeoutMs = 5_000,
+  platform = process.platform,
+  resolveBinaryImpl = resolveSystemBinary,
+}) {
   const checks = [];
   let ok = true;
   const check = (name, fn) => {
     try {
       checks.push({ name, ok: true, detail: fn() });
+      return true;
     } catch (err) {
       ok = false;
       checks.push({ name, ok: false, error: err.message });
+      return false;
     }
   };
 
-  check('node_binary', () => {
-    const binary = resolveSystemBinary('node');
+  const nodeOk = check('node_binary', () => {
+    const binary = resolveBinaryImpl('node');
     const version = execFileSync(binary, ['-p', 'process.versions.node'], {
       env: {},
       encoding: 'utf8',
@@ -40,17 +213,19 @@ export async function runDoctorChecks({ socketPath, configPath, providers = PROV
     }
     return { binary, version };
   });
+
   let socketPathSafe = false;
-  check('socket_path', () => {
+  const sockOk = check('socket_path', () => {
     const sock = validateExistingSocketPath(socketPath);
     socketPathSafe = sock.exists;
     if (!sock.exists) return { status: 'not_created_yet', path: socketPath };
     return sock.socketPath;
   });
-  check('hosts_permissions', () => verifyPrivateFile(configPath));
+  const permsOk = check('hosts_permissions', () => verifyPrivateFile(configPath));
+  check('path_hygiene', () => checkPathHygiene(socketPath, configPath, platform));
 
   let loadedState = null;
-  check('config_schema', () => {
+  const schemaOk = check('config_schema', () => {
     loadedState = loadRouterConfig(configPath, { verifyPermissions: false, providers });
     return {
       providers: Object.keys(loadedState.providers),
@@ -67,13 +242,66 @@ export async function runDoctorChecks({ socketPath, configPath, providers = PROV
       const provider = getProvider(providerId, providers);
       check(`provider_${providerId}`, () => provider.doctorCheck(providerCfg));
     }
+
+    const { hasDialog, hasNotify } = detectConfirmUsage(loadedState);
+    if (hasDialog || hasNotify) {
+      if (platform !== 'darwin') {
+        if (hasDialog) {
+          ok = false;
+          checks.push({
+            name: 'confirm_dialog',
+            ok: false,
+            error: 'confirm: "dialog" is configured, but native confirmation dialogs are only supported on macOS',
+          });
+        } else {
+          checks.push({
+            name: 'confirm_dialog',
+            ok: true,
+            warning: 'confirm: "notify" is configured, but native notifications require macOS',
+          });
+        }
+      } else {
+        try {
+          const binary = resolveBinaryImpl('osascript', { dirs: ['/usr/bin'] });
+          checks.push({ name: 'confirm_dialog', ok: true, detail: { binary } });
+        } catch (err) {
+          if (hasDialog) {
+            ok = false;
+            checks.push({ name: 'confirm_dialog', ok: false, error: err.message });
+          } else {
+            checks.push({ name: 'confirm_dialog', ok: true, warning: err.message });
+          }
+        }
+      }
+    }
   }
 
-  const health = socketPathSafe ? await probeHealth(socketPath) : null;
+  let bindingFilterOk = true;
+  if ((vault || probe) && bindings.length > 0 && loadedState) {
+    const unknown = bindings.filter((id) => !Object.hasOwn(loadedState.bindings, id));
+    if (unknown.length > 0) {
+      bindingFilterOk = false;
+      ok = false;
+      checks.push({
+        name: 'binding_filter',
+        ok: false,
+        error: `Unknown binding(s): ${unknown.join(', ')}`,
+      });
+    }
+  }
+
+  let health = socketPathSafe ? await probeHealth(socketPath) : null;
   if (!health?.ok) {
     checks.push({ name: 'daemon', ok: false, detail: 'stopped' });
   } else {
     const compat = checkDaemonCompatibility(health);
+    const warnings = [];
+    if (compat.action === 'upgrade') {
+      warnings.push(`Running daemon (${compat.daemonVersion}) is older than CLI (${SAP_VERSION}); next request or sap restart will upgrade it`);
+    }
+    if (loadedState?.configHash && health.configHash && health.configHash !== loadedState.configHash) {
+      warnings.push('Running daemon has stale hosts.json in memory; run: sap restart');
+    }
     if (compat.action === 'protocol_mismatch') {
       ok = false;
       checks.push({
@@ -83,15 +311,103 @@ export async function runDoctorChecks({ socketPath, configPath, providers = PROV
         remediation: compat.remediation,
         detail: health,
       });
-    } else if (compat.action === 'upgrade') {
+    } else if (warnings.length > 0) {
       checks.push({
         name: 'daemon',
         ok: true,
-        warning: `Running daemon (${compat.daemonVersion}) is older than CLI (${SAP_VERSION}); next request or sap restart will upgrade it`,
+        warning: warnings.join('; '),
         detail: health,
       });
     } else {
       checks.push({ name: 'daemon', ok: true, detail: health });
+    }
+  }
+
+  if (vault) {
+    if (!nodeOk || !sockOk || !permsOk || !schemaOk || !bindingFilterOk) {
+      ok = false;
+      checks.push({
+        name: 'vault_lint',
+        ok: false,
+        error: 'Skipped vault lint because local prerequisite checks failed',
+      });
+    } else {
+      try {
+        let activeHealth = health;
+        const needsEnsure = !activeHealth?.ok || checkDaemonCompatibility(activeHealth).action === 'upgrade';
+        if (needsEnsure && typeof ensureDaemon === 'function') {
+          activeHealth = await ensureDaemon();
+        }
+        if (!activeHealth?.ok) {
+          ok = false;
+          checks.push({
+            name: 'vault_lint',
+            ok: false,
+            error: 'daemon_unavailable',
+            reason: 'Proxy daemon is not running and could not be started',
+            remediation: 'Run: sap restart',
+          });
+        } else {
+          const norm = normalizeDaemonVersion(activeHealth);
+          if (norm.invalidVersion || compareSemver(norm.version, '0.2.0') < 0) {
+            ok = false;
+            checks.push({
+              name: 'vault_lint',
+              ok: false,
+              error: 'daemon_upgrade_required',
+              reason: `Running daemon (${norm.version}) does not support /__verify (requires >= 0.2.0)`,
+              remediation: 'Upgrade and restart the sap daemon (sap restart).',
+            });
+          } else {
+            const verifyRes = await udsRequest({
+              socketPath,
+              method: 'POST',
+              reqPath: '/__verify',
+              headers: { 'content-type': 'application/json' },
+              body: Buffer.from(JSON.stringify({ bindings }), 'utf8'),
+            });
+            const parsed = JSON.parse(verifyRes.body.toString('utf8'));
+            const vaultOk = verifyRes.status === 200 && parsed?.ok === true;
+            if (!vaultOk) ok = false;
+            const vaultEntry = {
+              name: 'vault_lint',
+              ok: vaultOk,
+              detail: parsed?.results ?? parsed,
+            };
+            if (loadedState?.configHash && activeHealth.configHash && activeHealth.configHash !== loadedState.configHash) {
+              vaultEntry.warning = 'Verified against stale in-memory daemon config; run: sap restart';
+            }
+            checks.push(vaultEntry);
+          }
+        }
+      } catch (err) {
+        ok = false;
+        checks.push({
+          name: 'vault_lint',
+          ok: false,
+          error: err?.code || 'vault_lint_failed',
+          reason: err.message,
+        });
+      }
+    }
+  }
+
+  if (probe) {
+    if (!schemaOk || !bindingFilterOk || !loadedState) {
+      ok = false;
+      checks.push({
+        name: 'upstream_probe',
+        ok: false,
+        error: 'Skipped upstream probe because config_schema or binding_filter failed',
+      });
+    } else {
+      const probeRes = await runUpstreamProbes(loadedState, bindings, { fetchImpl, timeoutMs: probeTimeoutMs });
+      if (!probeRes.ok) ok = false;
+      checks.push({
+        name: 'upstream_probe',
+        ok: probeRes.ok,
+        detail: probeRes.results,
+      });
     }
   }
 

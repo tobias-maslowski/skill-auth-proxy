@@ -199,7 +199,7 @@ export function validateExistingSocketPath(sockPath) {
   return { exists: true, socketPath: sockPath };
 }
 
-export function udsRequest({ socketPath, method = 'GET', reqPath, headers = {}, body = null, timeoutMs = 80_000 }) {
+export function udsRequest({ socketPath, method = 'GET', reqPath, headers = {}, body = null, timeoutMs = 150_000 }) {
   return new Promise((resolve, reject) => {
     const reqHeaders = Object.create(null);
     for (const [k, v] of Object.entries(headers)) {

@@ -1,5 +1,7 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { CONTROL_RE, QUERY_VALUE_CONTROL_RE, verifyPrivateFile } from '../shared/runtime.mjs';
+import { DEFAULT_CONFIRM_TTL_SECONDS, MAX_CONFIRM_TTL_SECONDS } from './confirm.mjs';
 import { PROVIDERS, getProvider } from './providers/index.mjs';
 
 export const ALLOWED_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']);
@@ -69,12 +71,14 @@ function assertPolicyPath(p, label) {
   }
 }
 
-const ALLOWED_TOP_LEVEL_KEYS = new Set(['providers', 'bindings']);
+const ALLOWED_TOP_LEVEL_KEYS = new Set(['providers', 'bindings', 'notifications']);
 const ALLOWED_BINDING_KEYS = new Set([
   'origin', 'secret', 'secretTtlSeconds', 'maxRequestBodyBytes', 'maxResponseBodyBytes', 'auth', 'policy',
 ]);
 const ALLOWED_POLICY_KEYS = new Set(['allow', 'deny', 'allowHeaders', 'allowQueryParams']);
-const ALLOWED_RULE_KEYS = new Set(['methods', 'paths']);
+const ALLOWED_ALLOW_RULE_KEYS = new Set(['methods', 'paths', 'confirm', 'confirmTtlSeconds']);
+const ALLOWED_DENY_RULE_KEYS = new Set(['methods', 'paths']);
+const ALLOWED_CONFIRM_MODES = new Set(['dialog', 'notify']);
 const ALLOWED_AUTH_KEYS = {
   bearer: new Set(['type', 'field']),
   basic: new Set(['type', 'usernameField', 'passwordField']),
@@ -97,10 +101,21 @@ function validatePolicy(policy, label) {
     if (!rule || typeof rule !== 'object' || Array.isArray(rule) || !Array.isArray(rule.methods) || !Array.isArray(rule.paths)) {
       throw new Error(`${label}.allow entries require methods[] and paths[]`);
     }
-    assertNoUnknownKeys(rule, ALLOWED_RULE_KEYS, `${label}.allow[]`);
+    assertNoUnknownKeys(rule, ALLOWED_ALLOW_RULE_KEYS, `${label}.allow[]`);
     for (const m of rule.methods) if (!ALLOWED_METHODS.has(m)) throw new Error(`${label} disallowed method: ${m}`);
     assertStringArray(rule.paths, `${label}.allow[].paths`);
     for (const p of rule.paths) assertPolicyPath(p, `${label}.allow[].paths`);
+    if (rule.confirm !== undefined && (typeof rule.confirm !== 'string' || !ALLOWED_CONFIRM_MODES.has(rule.confirm))) {
+      throw new Error(`${label}.allow[].confirm must be "dialog" or "notify"`);
+    }
+    if (rule.confirmTtlSeconds !== undefined) {
+      if (rule.confirm !== 'dialog') {
+        throw new Error(`${label}.allow[].confirmTtlSeconds is only valid when confirm is "dialog"`);
+      }
+      if (!Number.isInteger(rule.confirmTtlSeconds) || rule.confirmTtlSeconds < 0 || rule.confirmTtlSeconds > MAX_CONFIRM_TTL_SECONDS) {
+        throw new Error(`${label}.allow[].confirmTtlSeconds must be an integer between 0 and ${MAX_CONFIRM_TTL_SECONDS}`);
+      }
+    }
   }
   if (policy.deny !== undefined) {
     if (!Array.isArray(policy.deny)) throw new Error(`${label}.deny must be an array`);
@@ -110,7 +125,7 @@ function validatePolicy(policy, label) {
         continue;
       }
       if (!d || typeof d !== 'object' || Array.isArray(d) || !Array.isArray(d.paths)) throw new Error(`${label}.deny entry invalid`);
-      assertNoUnknownKeys(d, ALLOWED_RULE_KEYS, `${label}.deny[]`);
+      assertNoUnknownKeys(d, ALLOWED_DENY_RULE_KEYS, `${label}.deny[]`);
       if (d.methods !== undefined && (!Array.isArray(d.methods) || d.methods.some((m) => !ALLOWED_METHODS.has(m)))) {
         throw new Error(`${label}.deny[].methods invalid`);
       }
@@ -139,6 +154,10 @@ export function validateHostsConfig(rawConfig, { providers: registry = PROVIDERS
     throw new Error('hosts.json top-level "op" was replaced by "providers.1password" in v0.1.2');
   }
   assertNoUnknownKeys(rawConfig, ALLOWED_TOP_LEVEL_KEYS, 'hosts.json');
+  if (rawConfig.notifications !== undefined && typeof rawConfig.notifications !== 'boolean') {
+    throw new Error('hosts.json notifications must be a boolean');
+  }
+  const notifications = rawConfig.notifications ?? true;
 
   if (rawConfig.providers === undefined) {
     const hasLegacyBindingSecret =
@@ -281,12 +300,14 @@ export function validateHostsConfig(rawConfig, { providers: registry = PROVIDERS
       policy: validatePolicy(b.policy, `bindings.${id}.policy`),
     };
   }
-  return { providers: normalizedProviders, bindings };
+  return { providers: normalizedProviders, bindings, notifications };
 }
 
 export function loadRouterConfig(configPath, { verifyPermissions = true, providers = PROVIDERS } = {}) {
   if (verifyPermissions) verifyPrivateFile(configPath);
-  return validateHostsConfig(JSON.parse(fs.readFileSync(configPath, 'utf8')), { providers });
+  const rawBytes = fs.readFileSync(configPath);
+  const configHash = crypto.createHash('sha256').update(rawBytes).digest('hex');
+  return { ...validateHostsConfig(JSON.parse(rawBytes.toString('utf8')), { providers }), configHash };
 }
 
 const splitPattern = (p) => {
@@ -308,21 +329,63 @@ function matchSegments(pat, segs) {
   return dp[pat.length][segs.length];
 }
 
-export function matchesPolicy(policy, method, segments) {
+export function evaluatePolicy(policy, method, segments) {
   const lowerSegs = segments.map(asciiLower);
   for (const d of policy.deny ?? []) {
-    if (typeof d === 'string' && matchSegments(splitPattern(d).map(asciiLower), lowerSegs)) return false;
+    if (typeof d === 'string' && matchSegments(splitPattern(d).map(asciiLower), lowerSegs)) {
+      return { allowed: false, confirm: null };
+    }
     if (
       typeof d === 'object' &&
       (!d.methods || d.methods.includes(method)) &&
       d.paths.some((p) => matchSegments(splitPattern(p).map(asciiLower), lowerSegs))
     ) {
-      return false;
+      return { allowed: false, confirm: null };
     }
   }
-  return (policy.allow ?? []).some(
-    (r) => r.methods.includes(method) && r.paths.some((p) => matchSegments(splitPattern(p), segments)),
-  );
+  let allowed = false;
+  let hasDialog = false;
+  let hasNotify = false;
+  const dialogPatternTtls = new Map();
+
+  for (const r of policy.allow ?? []) {
+    if (!r.methods.includes(method)) continue;
+    let ruleMatched = false;
+    for (const p of r.paths) {
+      const patSegs = splitPattern(p);
+      if (!matchSegments(patSegs, segments)) continue;
+      ruleMatched = true;
+      allowed = true;
+      if (r.confirm === 'dialog') {
+        hasDialog = true;
+        const normPattern = '/' + patSegs.join('/');
+        const isCatchAll = patSegs.includes('**');
+        const ruleTtl = r.confirmTtlSeconds !== undefined
+          ? r.confirmTtlSeconds
+          : (isCatchAll || method === 'DELETE' ? 0 : DEFAULT_CONFIRM_TTL_SECONDS);
+        const prev = dialogPatternTtls.get(normPattern);
+        dialogPatternTtls.set(normPattern, prev === undefined ? ruleTtl : Math.min(prev, ruleTtl));
+      }
+    }
+    if (ruleMatched && r.confirm === 'notify') hasNotify = true;
+  }
+
+  if (!allowed) return { allowed: false, confirm: null };
+  if (hasDialog) {
+    const matchedPatterns = Array.from(dialogPatternTtls.entries())
+      .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+      .map(([pattern, ttlSeconds]) => ({ pattern, ttlSeconds }));
+    const effectiveTtlSeconds = Math.min(...matchedPatterns.map((x) => x.ttlSeconds));
+    return { allowed: true, confirm: { mode: 'dialog', matchedPatterns, effectiveTtlSeconds } };
+  }
+  if (hasNotify) {
+    return { allowed: true, confirm: { mode: 'notify', matchedPatterns: [], effectiveTtlSeconds: 0 } };
+  }
+  return { allowed: true, confirm: null };
+}
+
+export function matchesPolicy(policy, method, segments) {
+  return evaluatePolicy(policy, method, segments).allowed;
 }
 
 const errRes = (status, error, reason, remediation, extra = {}) => ({ ok: false, status, error, reason, remediation, ...extra });
@@ -431,7 +494,8 @@ export function routeRequest({ method, url, headers = {}, hasBody = false }, sta
     segments.push(decoded);
   }
 
-  if (!matchesPolicy(binding.policy, method, segments)) {
+  const policyEval = evaluatePolicy(binding.policy, method, segments);
+  if (!policyEval.allowed) {
     return errRes(
       403,
       'policy_denied',
@@ -476,6 +540,7 @@ export function routeRequest({ method, url, headers = {}, hasBody = false }, sta
     ok: true, binding, origin: binding.origin, method, segments,
     pathname: '/' + segments.join('/'),
     queryKeys, forwardHeaders,
+    confirm: policyEval.confirm,
     upstreamUrl: `${binding.origin}${fullPath}${qs ? '?' + qs : ''}`,
   };
 }
