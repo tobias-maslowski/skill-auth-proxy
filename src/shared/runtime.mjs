@@ -18,6 +18,13 @@ const CF_ENCODING_RE = /^0x[0-9A-Fa-f]+:0x[0-9A-Fa-f]+:0x[0-9A-Fa-f]+$/;
 
 export const currentUid = () => os.userInfo().uid;
 
+/**
+ * Form-encode a single string component using application/x-www-form-urlencoded (RFC 6749 §2.3.1).
+ */
+export function formUrlEncodeComponent(value) {
+  return new URLSearchParams([['k', String(value)]]).toString().slice(2);
+}
+
 export function defaultPaths() {
   const home = os.userInfo().homedir;
   const runtimeDir = path.join(home, '.skill-auth-proxy');
@@ -199,7 +206,7 @@ export function validateExistingSocketPath(sockPath) {
   return { exists: true, socketPath: sockPath };
 }
 
-export function udsRequest({ socketPath, method = 'GET', reqPath, headers = {}, body = null, timeoutMs = 150_000 }) {
+export function udsRequest({ socketPath, method = 'GET', reqPath, headers = {}, body = null, timeoutMs = 220_000 }) {
   return new Promise((resolve, reject) => {
     const reqHeaders = Object.create(null);
     for (const [k, v] of Object.entries(headers)) {

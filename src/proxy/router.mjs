@@ -35,6 +35,15 @@ export const BLOCKED_QUERY_KEYS = new Set([
 
 const BAD_SEGMENT_RE = /[\/\\;%\x00-\x1F\x7F-\x9F\u2028\u2029\p{Cf}\p{Cs}]/u;
 const BAD_POLICY_PATH_RE = /[?#\\;%\x00-\x1F\x7F-\x9F\u2028\u2029\p{Cf}\p{Cs}]/u;
+const PRINTABLE_NON_SPACE_ASCII_RE = /^[\x21-\x7E]+$/;
+const SCOPE_TOKEN_RE = /^[\x21\x23-\x5B\x5D-\x7E]+$/;
+const RESERVED_AUTHZ_QUERY_PARAMS = new Set([
+  'response_type', 'client_id', 'redirect_uri', 'state', 'code_challenge', 'code_challenge_method', 'scope',
+]);
+const RESERVED_TOKEN_QUERY_PARAMS = new Set([
+  'grant_type', 'code', 'redirect_uri', 'client_id', 'client_secret', 'code_verifier', 'refresh_token', 'device_code', 'scope',
+]);
+const ALLOWED_TOKEN_AUTH_METHODS = new Set(['none', 'client_secret_basic', 'client_secret_post']);
 const asciiLower = (s) => s.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
 const BINDING_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
@@ -72,6 +81,54 @@ export function assertCanonicalHttpsOrigin(raw, label = 'origin') {
   return u.origin;
 }
 
+export function assertCanonicalHttpsEndpointUrl(raw, label = 'endpointUrl') {
+  if (typeof raw !== 'string' || !raw || !PRINTABLE_NON_SPACE_ASCII_RE.test(raw)) {
+    throw new Error(`${label} must be a non-empty printable ASCII URL`);
+  }
+  if (raw.includes('#') || raw.includes('\\')) {
+    throw new Error(`${label} must not contain fragments or backslashes: ${raw}`);
+  }
+  let u;
+  try { u = new URL(raw); } catch { throw new Error(`${label} is not a valid URL: ${raw}`); }
+  if (u.protocol !== 'https:' || u.username || u.password || u.hash || !u.hostname || u.hostname.endsWith('.')) {
+    throw new Error(`${label} must be a canonical https: URL without userinfo or trailing dot: ${raw}`);
+  }
+  const afterOrigin = raw.slice(u.origin.length);
+  if (!raw.startsWith(u.origin) || (afterOrigin !== '' && !afterOrigin.startsWith('/') && !afterOrigin.startsWith('?'))) {
+    throw new Error(`${label} must use canonical lowercase host without default :443 port (${u.origin}): ${raw}`);
+  }
+  const qIdx = afterOrigin.indexOf('?');
+  const rawPath = qIdx === -1 ? afterOrigin : afterOrigin.slice(0, qIdx);
+  if (rawPath.includes('//') || rawPath.split('/').some((seg) => seg === '.' || seg === '..') ||
+      u.pathname.includes('//') || u.pathname.split('/').some((seg) => seg === '..')) {
+    throw new Error(`${label} must not contain ".", "..", or "//" path segments: ${raw}`);
+  }
+  return raw;
+}
+
+export function assertCanonicalIssuerUrl(raw, label = 'issuer') {
+  if (typeof raw !== 'string' || !raw || !PRINTABLE_NON_SPACE_ASCII_RE.test(raw)) {
+    throw new Error(`${label} must be a non-empty printable ASCII URL`);
+  }
+  if (raw.includes('?') || raw.includes('#') || raw.includes('\\')) {
+    throw new Error(`${label} must not contain query, fragment, or backslash: ${raw}`);
+  }
+  let u;
+  try { u = new URL(raw); } catch { throw new Error(`${label} is not a valid URL: ${raw}`); }
+  if (u.protocol !== 'https:' || u.username || u.password || u.search || u.hash || !u.hostname || u.hostname.endsWith('.')) {
+    throw new Error(`${label} must be a canonical https: issuer URL: ${raw}`);
+  }
+  const rawPath = raw.slice(u.origin.length);
+  if (!raw.startsWith(u.origin) || (rawPath !== '' && !rawPath.startsWith('/'))) {
+    throw new Error(`${label} must use canonical lowercase origin without default :443 port (${u.origin}): ${raw}`);
+  }
+  if (rawPath.includes('//') || rawPath.split('/').some((seg) => seg === '.' || seg === '..') ||
+      u.pathname.includes('//') || u.pathname.split('/').some((seg) => seg === '..')) {
+    throw new Error(`${label} must not contain ".", "..", or "//" path segments: ${raw}`);
+  }
+  return raw;
+}
+
 function assertStringArray(val, label) {
   if (!Array.isArray(val) || val.some((x) => typeof x !== 'string' || !x)) {
     throw new Error(`${label} must be an array of non-empty strings`);
@@ -100,7 +157,148 @@ const ALLOWED_AUTH_KEYS = {
   bearer: new Set(['type', 'field']),
   basic: new Set(['type', 'usernameField', 'passwordField']),
   header: new Set(['type', 'headerName', 'field', 'prefix']),
+  oauth: new Set([
+    'type',
+    'clientId',
+    'authorizationUrl',
+    'tokenUrl',
+    'deviceAuthorizationUrl',
+    'issuer',
+    'scopes',
+    'callbackPort',
+    'callbackPath',
+    'clientSecretField',
+    'tokenEndpointAuthMethod',
+    'tokenField',
+  ]),
 };
+
+function assertNoQueryCollisions(rawUrl, reservedKeys, label) {
+  const u = new URL(rawUrl);
+  for (const k of u.searchParams.keys()) {
+    if (reservedKeys.has(asciiLower(k))) {
+      throw new Error(`${label} must not contain reserved OAuth query parameter "${k}"`);
+    }
+  }
+}
+
+function validateOAuthConfig(auth, label) {
+  assertNoUnknownKeys(auth, ALLOWED_AUTH_KEYS.oauth, label);
+
+  if (typeof auth.clientId !== 'string' || !auth.clientId || auth.clientId.length > 512 || CONTROL_RE.test(auth.clientId)) {
+    throw new Error(`${label}.clientId must be a non-empty string (<= 512 chars) without control characters`);
+  }
+
+  const tokenUrl = assertCanonicalHttpsEndpointUrl(auth.tokenUrl, `${label}.tokenUrl`);
+  assertNoQueryCollisions(tokenUrl, RESERVED_TOKEN_QUERY_PARAMS, `${label}.tokenUrl`);
+
+  let authorizationUrl = null;
+  if (auth.authorizationUrl !== undefined) {
+    authorizationUrl = assertCanonicalHttpsEndpointUrl(auth.authorizationUrl, `${label}.authorizationUrl`);
+    assertNoQueryCollisions(authorizationUrl, RESERVED_AUTHZ_QUERY_PARAMS, `${label}.authorizationUrl`);
+  }
+
+  let deviceAuthorizationUrl = null;
+  if (auth.deviceAuthorizationUrl !== undefined) {
+    deviceAuthorizationUrl = assertCanonicalHttpsEndpointUrl(auth.deviceAuthorizationUrl, `${label}.deviceAuthorizationUrl`);
+    assertNoQueryCollisions(deviceAuthorizationUrl, RESERVED_TOKEN_QUERY_PARAMS, `${label}.deviceAuthorizationUrl`);
+  }
+
+  if (!authorizationUrl && !deviceAuthorizationUrl) {
+    throw new Error(`${label} requires at least one of authorizationUrl or deviceAuthorizationUrl`);
+  }
+
+  const issuer = auth.issuer !== undefined ? assertCanonicalIssuerUrl(auth.issuer, `${label}.issuer`) : null;
+
+  let scopes = [];
+  if (auth.scopes !== undefined) {
+    if (!Array.isArray(auth.scopes)) throw new Error(`${label}.scopes must be an array`);
+    const seen = new Set();
+    for (const s of auth.scopes) {
+      if (typeof s !== 'string' || !s || !SCOPE_TOKEN_RE.test(s)) {
+        throw new Error(`${label}.scopes entries must be valid RFC 6749 scope tokens`);
+      }
+      if (!seen.has(s)) {
+        seen.add(s);
+        scopes.push(s);
+      }
+    }
+  }
+
+  if (!authorizationUrl && (auth.callbackPort !== undefined || auth.callbackPath !== undefined)) {
+    throw new Error(`${label}.callbackPort and callbackPath are only valid when authorizationUrl is configured`);
+  }
+
+  let callbackPort = 0;
+  if (auth.callbackPort !== undefined) {
+    if (!Number.isInteger(auth.callbackPort) || (auth.callbackPort !== 0 && (auth.callbackPort < 1024 || auth.callbackPort > 65535))) {
+      throw new Error(`${label}.callbackPort must be 0 or an integer between 1024 and 65535`);
+    }
+    callbackPort = auth.callbackPort;
+  }
+
+  let callbackPath = '/oauth/callback';
+  if (auth.callbackPath !== undefined) {
+    assertPolicyPath(auth.callbackPath, `${label}.callbackPath`);
+    if (auth.callbackPath.includes('*') || auth.callbackPath === '/__' || auth.callbackPath.startsWith('/__')) {
+      throw new Error(`${label}.callbackPath must not contain wildcards or reserved /__ prefix`);
+    }
+    callbackPath = auth.callbackPath;
+  }
+
+  let clientSecretField = null;
+  if (auth.clientSecretField !== undefined) {
+    if (typeof auth.clientSecretField !== 'string' || !auth.clientSecretField || CONTROL_RE.test(auth.clientSecretField)) {
+      throw new Error(`${label}.clientSecretField must be a non-empty string without control characters`);
+    }
+    if (auth.clientSecretField === 'sap_allowed_origin') {
+      throw new Error(`${label}.clientSecretField cannot be "sap_allowed_origin"`);
+    }
+    clientSecretField = auth.clientSecretField;
+  }
+
+  let tokenField = 'oauth_token';
+  if (auth.tokenField !== undefined) {
+    if (typeof auth.tokenField !== 'string' || !auth.tokenField || CONTROL_RE.test(auth.tokenField)) {
+      throw new Error(`${label}.tokenField must be a non-empty string without control characters`);
+    }
+    if (auth.tokenField === 'sap_allowed_origin') {
+      throw new Error(`${label}.tokenField cannot be "sap_allowed_origin"`);
+    }
+    tokenField = auth.tokenField;
+  }
+
+  if (clientSecretField !== null && tokenField === clientSecretField) {
+    throw new Error(`${label}.tokenField must not equal ${label}.clientSecretField`);
+  }
+
+  const defaultMethod = clientSecretField === null ? 'none' : 'client_secret_basic';
+  const tokenEndpointAuthMethod = auth.tokenEndpointAuthMethod !== undefined ? auth.tokenEndpointAuthMethod : defaultMethod;
+  if (typeof tokenEndpointAuthMethod !== 'string' || !ALLOWED_TOKEN_AUTH_METHODS.has(tokenEndpointAuthMethod)) {
+    throw new Error(`${label}.tokenEndpointAuthMethod must be "none", "client_secret_basic", or "client_secret_post"`);
+  }
+  if (tokenEndpointAuthMethod === 'none' && clientSecretField !== null) {
+    throw new Error(`${label}.tokenEndpointAuthMethod "none" is only valid when clientSecretField is omitted`);
+  }
+  if (tokenEndpointAuthMethod !== 'none' && clientSecretField === null) {
+    throw new Error(`${label}.tokenEndpointAuthMethod "${tokenEndpointAuthMethod}" requires clientSecretField`);
+  }
+
+  return {
+    type: 'oauth',
+    clientId: auth.clientId,
+    authorizationUrl,
+    tokenUrl,
+    deviceAuthorizationUrl,
+    issuer,
+    scopes,
+    callbackPort: authorizationUrl ? callbackPort : null,
+    callbackPath: authorizationUrl ? callbackPath : null,
+    clientSecretField,
+    tokenEndpointAuthMethod,
+    tokenField,
+  };
+}
 
 function assertNoUnknownKeys(obj, allowed, label) {
   for (const key of Object.keys(obj)) {
@@ -382,6 +580,8 @@ export function validateHostsConfig(rawConfig, { providers: registry = PROVIDERS
         typeof prefix !== 'string' || CONTROL_RE.test(prefix)
       ) throw new Error(`bindings.${id}.auth header config invalid`);
       normalizedAuth = { type: 'header', headerName: hLower, field: auth.field, prefix };
+    } else if (auth.type === 'oauth') {
+      normalizedAuth = validateOAuthConfig(auth, `bindings.${id}.auth`);
     } else {
       throw new Error(`bindings.${id}.auth.type unsupported: ${auth.type}`);
     }
@@ -410,6 +610,11 @@ export function validateHostsConfig(rawConfig, { providers: registry = PROVIDERS
     }
 
     const provider = getProvider(providerId, registry);
+    if (normalizedAuth.type === 'oauth' && typeof provider.writeItem !== 'function') {
+      throw new Error(
+        `Secret provider "${providerId}" is read-only and cannot be used with auth.type "oauth" in bindings.${id} (provider lacks writeItem support)`,
+      );
+    }
     const secret = provider.validateSecretConfig(
       b.secret,
       normalizedProviders[providerId],

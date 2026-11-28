@@ -1,3 +1,11 @@
+import { formUrlEncodeComponent } from '../shared/runtime.mjs';
+import {
+  buildClientAuthHeadersAndParams,
+  fetchOAuthJsonEndpoint,
+  getRequiredOriginsForBinding,
+  parseAndValidateTokenResponse,
+  sanitizeOAuthDisplayText,
+} from './oauth.mjs';
 import { PROVIDERS, getProvider } from './providers/index.mjs';
 import { VaultError } from './vault-error.mjs';
 
@@ -6,6 +14,8 @@ export { VaultError };
 const FETCH_TIMEOUT_MS = 45_000;
 const NEGATIVE_CACHE_MS = 30_000;
 const EVICT_401_WINDOW_MS = 60_000;
+const MAX_RETIRED_SECRETS = 32;
+const DEFAULT_RETIRED_TTL_SECONDS = 600;
 
 export function parseCanonicalHttpsOrigin(raw, { allowPath = false } = {}) {
   if (typeof raw !== 'string') return null;
@@ -58,51 +68,170 @@ export function verifyVaultItemOrigin(vaultItem, expectedOrigin) {
   return { ok: true, source: 'urls' };
 }
 
-function extractFieldValue(vaultItem, fieldName) {
+function verifyBindingOrigins(vaultItem, binding, provider) {
+  const requiredOrigins = getRequiredOriginsForBinding(binding);
+  let source = null;
+  for (const reqOrigin of requiredOrigins) {
+    const check = verifyVaultItemOrigin(vaultItem, reqOrigin);
+    if (!check.ok) {
+      const remediation =
+        provider?.originRemediation?.(binding, requiredOrigins) ||
+        `Configure allowed origin "${requiredOrigins.join(', ')}" on the ${binding.secret.provider} vault item.`;
+      throw new VaultError('origin_mismatch', check.reason, 403, remediation);
+    }
+    if (!source) source = check.source;
+  }
+  return source;
+}
+
+function findMatchingFields(vaultItem, fieldName) {
   const fields = Array.isArray(vaultItem?.fields) ? vaultItem.fields : [];
   const matches = fields.filter((f) => f && (f.label === fieldName || f.id === fieldName));
   if (matches.length > 1) {
     throw new VaultError('ambiguous_field', `Multiple fields match "${fieldName}" in vault item`, 502);
   }
-  const value = typeof matches[0]?.value === 'string' ? matches[0].value : '';
+  return matches[0] ?? null;
+}
+
+function extractFieldValue(vaultItem, fieldName) {
+  const match = findMatchingFields(vaultItem, fieldName);
+  const value = typeof match?.value === 'string' ? match.value : '';
   if (!value || value === '[concealed]') {
     throw new VaultError('secret_missing', `Field "${fieldName}" is missing or concealed in vault item`, 502);
   }
   return value;
 }
 
-function extractBindingCredentials(vaultItem, binding, provider) {
-  const originCheck = verifyVaultItemOrigin(vaultItem, binding.origin);
-  if (!originCheck.ok) {
-    const remediation =
-      provider?.originRemediation?.(binding) ||
-      `Configure allowed origin "${binding.origin}" on the ${binding.secret.provider} vault item.`;
-    throw new VaultError('origin_mismatch', originCheck.reason, 403, remediation);
+function extractOptionalOAuthTokenField(vaultItem, fieldName, bindingId, originSource) {
+  const match = findMatchingFields(vaultItem, fieldName);
+  if (!match) return null;
+  const value = typeof match.value === 'string' ? match.value : '';
+  if (value === '[concealed]') {
+    const err = new VaultError('secret_missing', `Field "${fieldName}" is concealed in vault item`, 502);
+    err.originSource = originSource;
+    throw err;
   }
-  const assertLen = (s, lbl) => {
-    if (Buffer.byteLength(s, 'utf8') < 8) {
-      throw new VaultError('secret_too_short', `Secret "${lbl}" must be >= 8 bytes`, 502);
-    }
+  if (!value.trim()) return null;
+  return value;
+}
+
+function assertSecretLength(secret, label) {
+  if (Buffer.byteLength(secret, 'utf8') < 8) {
+    throw new VaultError('secret_too_short', `Secret "${label}" must be >= 8 bytes`, 502);
+  }
+}
+
+function parseStoredOAuthBundle(rawJsonStr, bindingId, originSource = null) {
+  let parsed;
+  try {
+    parsed = JSON.parse(rawJsonStr);
+  } catch {
+    const err = new VaultError(
+      'oauth_corrupt_token_state',
+      `Stored OAuth token state for binding "${bindingId}" is malformed JSON`,
+      502,
+      `Run: sap login ${bindingId}`,
+    );
+    if (originSource) err.originSource = originSource;
+    throw err;
+  }
+  const validTokenType = typeof parsed?.token_type === 'string' && parsed.token_type.trim().toLowerCase() === 'bearer';
+  const validAccess = typeof parsed?.access_token === 'string' && Buffer.byteLength(parsed.access_token, 'utf8') >= 8;
+  const validExpires =
+    parsed?.expires_at === null || (typeof parsed?.expires_at === 'number' && Number.isFinite(parsed.expires_at));
+  const validIssued =
+    parsed?.issued_at === undefined ||
+    parsed?.issued_at === null ||
+    (typeof parsed?.issued_at === 'number' && Number.isFinite(parsed.issued_at));
+  const validRefresh =
+    parsed?.refresh_token === undefined ||
+    parsed?.refresh_token === null ||
+    (typeof parsed?.refresh_token === 'string' && Buffer.byteLength(parsed.refresh_token, 'utf8') >= 8);
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.v !== 1 || !validTokenType || !validAccess || !validExpires || !validIssued || !validRefresh) {
+    const err = new VaultError(
+      'oauth_corrupt_token_state',
+      `Stored OAuth token state for binding "${bindingId}" is invalid`,
+      502,
+      `Run: sap login ${bindingId}`,
+    );
+    if (originSource) err.originSource = originSource;
+    throw err;
+  }
+
+  return {
+    v: 1,
+    access_token: parsed.access_token,
+    refresh_token: parsed.refresh_token ?? null,
+    token_type: 'Bearer',
+    expires_at: parsed.expires_at,
+    issued_at: parsed.issued_at ?? 0,
+    scope: typeof parsed.scope === 'string' ? parsed.scope : null,
   };
+}
+
+function computeLeewayMs(bundle) {
+  if (bundle.expires_at === null) return 0;
+  return Math.min(60_000, Math.max(0, Math.floor((bundle.expires_at - (bundle.issued_at || 0)) / 2)));
+}
+
+function isTokenDueForRefresh(bundle, nowMs) {
+  if (bundle.expires_at === null) return false;
+  return nowMs >= bundle.expires_at - computeLeewayMs(bundle);
+}
+
+function computePositiveCacheExpiry(bundle, secretTtlSeconds, nowMs) {
+  const ttlExpiry = nowMs + secretTtlSeconds * 1000;
+  if (bundle.expires_at === null) return ttlExpiry;
+  return Math.min(ttlExpiry, bundle.expires_at - computeLeewayMs(bundle));
+}
+
+function buildOAuthSecretsList(binding, bundle, clientSecret) {
+  const secrets = [];
+  if (bundle?.access_token) secrets.push(bundle.access_token);
+  if (bundle?.refresh_token) secrets.push(bundle.refresh_token);
+  if (clientSecret) {
+    secrets.push(clientSecret);
+    secrets.push(
+      Buffer.from(`${formUrlEncodeComponent(binding.auth.clientId)}:${formUrlEncodeComponent(clientSecret)}`, 'utf8').toString('base64'),
+    );
+    secrets.push(Buffer.from(`${binding.auth.clientId}:${clientSecret}`, 'utf8').toString('base64'));
+  }
+  return secrets;
+}
+
+function buildOAuthCred(binding, bundle, clientSecret, originSource) {
+  return {
+    headerName: 'authorization',
+    headerValue: `Bearer ${bundle.access_token}`,
+    accessToken: bundle.access_token,
+    canRefresh: Boolean(bundle.refresh_token),
+    secrets: buildOAuthSecretsList(binding, bundle, clientSecret),
+    originSource,
+  };
+}
+
+function extractBindingCredentials(vaultItem, binding, provider) {
+  const originSource = verifyBindingOrigins(vaultItem, binding, provider);
   if (binding.auth.type === 'bearer') {
     const token = extractFieldValue(vaultItem, binding.auth.field);
-    assertLen(token, binding.auth.field);
-    return { headerName: 'authorization', headerValue: `Bearer ${token}`, secrets: [token], originSource: originCheck.source };
+    assertSecretLength(token, binding.auth.field);
+    return { headerName: 'authorization', headerValue: `Bearer ${token}`, secrets: [token], originSource };
   }
   if (binding.auth.type === 'basic') {
     const user = extractFieldValue(vaultItem, binding.auth.usernameField);
     const pass = extractFieldValue(vaultItem, binding.auth.passwordField);
-    assertLen(pass, binding.auth.passwordField);
+    assertSecretLength(pass, binding.auth.passwordField);
     const composite = Buffer.from(`${user}:${pass}`, 'utf8').toString('base64');
-    return { headerName: 'authorization', headerValue: `Basic ${composite}`, secrets: [pass, composite], originSource: originCheck.source };
+    return { headerName: 'authorization', headerValue: `Basic ${composite}`, secrets: [pass, composite], originSource };
   }
   const val = extractFieldValue(vaultItem, binding.auth.field);
-  assertLen(val, binding.auth.field);
+  assertSecretLength(val, binding.auth.field);
   return {
     headerName: binding.auth.headerName.toLowerCase(),
     headerValue: `${binding.auth.prefix ?? ''}${val}`,
     secrets: [val],
-    originSource: originCheck.source,
+    originSource,
   };
 }
 
@@ -113,26 +242,63 @@ export function createVaultResolver({
   timeoutMs = FETCH_TIMEOUT_MS,
   now = () => Date.now(),
   onBeforeInteractiveFetch = null,
+  fetchImpl = fetch,
+  state = null,
+  audit = null,
 } = {}) {
   const positiveCache = new Map();
   const negativeCache = new Map();
   const authLocks = new Map();
   const rawItemLocks = new Map();
+  const oauthRefreshLocks = new Map();
+  const unpersistedRotatedTokens = new Map();
+  const retiredSecrets = new Map();
+  const knownBindingsBySlot = new Map();
   const last401Evict = new Map();
+  const lastOAuth401Retry = new Map();
   let pendingLocks = 0;
 
-  function fetchRawItem(binding, { notify = true } = {}) {
+  function retireSecrets(secrets, ttlSeconds = DEFAULT_RETIRED_TTL_SECONDS) {
+    if (!Array.isArray(secrets)) return;
+    const expiresAt = now() + Math.max(60, ttlSeconds) * 1000;
+    for (const s of secrets) {
+      if (typeof s !== 'string' || Buffer.byteLength(s, 'utf8') < 8) continue;
+      retiredSecrets.delete(s);
+      retiredSecrets.set(s, expiresAt);
+      while (retiredSecrets.size > MAX_RETIRED_SECRETS) {
+        const oldest = retiredSecrets.keys().next().value;
+        retiredSecrets.delete(oldest);
+      }
+    }
+  }
+
+  function evictPositiveCache(bindingId, ttlOrOpts = DEFAULT_RETIRED_TTL_SECONDS) {
+    const isOpts = ttlOrOpts && typeof ttlOrOpts === 'object';
+    const ttlSeconds = isOpts ? (ttlOrOpts.ttlSeconds ?? DEFAULT_RETIRED_TTL_SECONDS) : ttlOrOpts;
+    const expectedAccessToken = isOpts ? ttlOrOpts.expectedAccessToken : undefined;
+    const entry = positiveCache.get(bindingId);
+    if (entry) {
+      if (expectedAccessToken !== undefined && entry.value?.accessToken !== expectedAccessToken) {
+        return false;
+      }
+      retireSecrets(entry.value?.secrets, ttlSeconds);
+      positiveCache.delete(bindingId);
+      return true;
+    }
+    return false;
+  }
+
+  function getValidatedLockKeys(binding) {
     const providerId = binding?.secret?.provider;
     const provider = getProvider(providerId, providers);
     if (!provider) {
-      return Promise.reject(new VaultError('unknown_provider', `Unknown secret provider: ${providerId}`, 502));
+      throw new VaultError('unknown_provider', `Unknown secret provider: ${providerId}`, 502);
     }
-
     let rawKeys;
     try {
       rawKeys = provider.getLockKeys(binding.secret);
     } catch (err) {
-      return Promise.reject(err instanceof VaultError ? err : new VaultError('vault_error', err.message, 502));
+      throw err instanceof VaultError ? err : new VaultError('vault_error', err.message, 502);
     }
     if (
       !rawKeys ||
@@ -140,14 +306,50 @@ export function createVaultResolver({
       !rawKeys.itemKey ||
       (rawKeys.authKey !== null && (typeof rawKeys.authKey !== 'string' || !rawKeys.authKey))
     ) {
-      return Promise.reject(new VaultError('vault_error', `Provider "${providerId}" returned invalid lock keys`, 502));
+      throw new VaultError('vault_error', `Provider "${providerId}" returned invalid lock keys`, 502);
     }
-
     const itemKey = `${providerId}\0${rawKeys.itemKey}`;
     const authKey = rawKeys.authKey === null ? null : `${providerId}\0${rawKeys.authKey}`;
+    const tokenSlotKey = binding.auth?.type === 'oauth' ? `${itemKey}\0${binding.auth.tokenField}` : null;
+    return { provider, providerId, itemKey, authKey, tokenSlotKey };
+  }
 
-    if (rawItemLocks.has(itemKey)) return rawItemLocks.get(itemKey);
+  function registerSlotBinding(tokenSlotKey, bindingId) {
+    if (!tokenSlotKey) return;
+    let set = knownBindingsBySlot.get(tokenSlotKey);
+    if (!set) {
+      set = new Set();
+      knownBindingsBySlot.set(tokenSlotKey, set);
+    }
+    set.add(bindingId);
+  }
 
+  function invalidateSlotCaches(tokenSlotKey, ttlSeconds = DEFAULT_RETIRED_TTL_SECONDS) {
+    const seenIds = new Set(knownBindingsBySlot.get(tokenSlotKey) ?? []);
+    if (state?.bindings) {
+      for (const b of Object.values(state.bindings)) {
+        if (b.auth?.type !== 'oauth') continue;
+        try {
+          const keys = getValidatedLockKeys(b);
+          if (keys.tokenSlotKey === tokenSlotKey) seenIds.add(b.id);
+        } catch {}
+      }
+    }
+    for (const id of seenIds) {
+      evictPositiveCache(id, ttlSeconds);
+      negativeCache.delete(id);
+    }
+  }
+
+  // Tier-2 inner lock: acquires authLocks only around a single provider fetchItem or writeItem call.
+  function runProviderOp(binding, { notify = true } = {}, opFn) {
+    let keys;
+    try {
+      keys = getValidatedLockKeys(binding);
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    const { provider, providerId, authKey } = keys;
     const prevAuth = authKey !== null ? (authLocks.get(authKey) ?? Promise.resolve()) : Promise.resolve();
     const executor = executors && Object.hasOwn(executors, providerId) ? executors[providerId] : undefined;
 
@@ -169,37 +371,291 @@ export function createVaultResolver({
             .then(() => onBeforeInteractiveFetch({ bindingId: binding.id, origin: binding.origin, providerId }))
             .catch(() => {});
         }
-        const fetchPromise = Promise.resolve().then(() =>
-          provider.fetchItem(binding.secret, { executor, signal: controller.signal, strictRoot }),
+        const opPromise = Promise.resolve().then(() =>
+          opFn({ provider, providerId, executor, signal: controller.signal, strictRoot }),
         );
-        // Prevent unhandled rejection if timeoutPromise settles first
-        fetchPromise.catch(() => {});
-        return Promise.race([fetchPromise, timeoutPromise]).finally(() => {
+        opPromise.catch(() => {});
+        return Promise.race([opPromise, timeoutPromise]).finally(() => {
           clearTimeout(timer);
         });
       })
       .finally(() => {
         pendingLocks--;
-        rawItemLocks.delete(itemKey);
         if (authKey !== null && authLocks.get(authKey) === chain) authLocks.delete(authKey);
       });
 
     const chain = p.catch(() => {});
     if (authKey !== null) authLocks.set(authKey, chain);
+    return p;
+  }
+
+  // Tier-1 outer lock: serializes OAuth refresh/write operations per vault item without holding authLocks.
+  function withOAuthRefreshLock(itemKey, fn) {
+    const prev = oauthRefreshLocks.get(itemKey) ?? Promise.resolve();
+    pendingLocks++;
+    const p = prev
+      .catch(() => {})
+      .then(() => fn())
+      .finally(() => {
+        pendingLocks--;
+        if (oauthRefreshLocks.get(itemKey) === chain) oauthRefreshLocks.delete(itemKey);
+      });
+    const chain = p.catch(() => {});
+    oauthRefreshLocks.set(itemKey, chain);
+    return p;
+  }
+
+  function fetchRawItem(binding, { notify = true } = {}) {
+    let keys;
+    try {
+      keys = getValidatedLockKeys(binding);
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    const { itemKey } = keys;
+    if (rawItemLocks.has(itemKey)) return rawItemLocks.get(itemKey);
+
+    const p = runProviderOp(binding, { notify }, ({ provider, executor, signal }) =>
+      provider.fetchItem(binding.secret, { executor, signal, strictRoot }),
+    ).finally(() => {
+      rawItemLocks.delete(itemKey);
+    });
+
     rawItemLocks.set(itemKey, p);
     return p;
   }
 
-  async function resolveCredentials(binding, { force = false, notify = true } = {}) {
+  async function flushUnpersistedEntry(binding, tokenSlotKey, provider, pending, { notify = true } = {}) {
+    try {
+      await runProviderOp(binding, { notify }, ({ executor, signal }) =>
+        provider.writeItem(
+          binding.secret,
+          { fields: { [binding.auth.tokenField]: JSON.stringify(pending.bundle) } },
+          {
+            verifyBeforeWrite: (item) => verifyBindingOrigins(item, binding, provider),
+            executor,
+            signal,
+            strictRoot,
+          },
+        ),
+      );
+      unpersistedRotatedTokens.delete(tokenSlotKey);
+      invalidateSlotCaches(tokenSlotKey, binding.secretTtlSeconds);
+    } catch (err) {
+      if (err instanceof VaultError && err.code === 'origin_mismatch') {
+        throw err;
+      }
+      throw new VaultError(
+        'vault_write_failed',
+        `Failed to persist rotated OAuth tokens for "${binding.id}": ${err.message}`,
+        502,
+        `Unlock secret provider and run: sap unlock ${binding.id}`,
+      );
+    }
+  }
+
+  async function resolveOAuthCredentials(binding, { force = false, notify = true, forceRefreshAccessToken = null } = {}) {
+    const t = now();
+    const cacheKey = binding.id;
+    const keys = getValidatedLockKeys(binding);
+    const { provider, itemKey, tokenSlotKey } = keys;
+    registerSlotBinding(tokenSlotKey, binding.id);
+
+    if (force) {
+      negativeCache.delete(cacheKey);
+      evictPositiveCache(cacheKey, binding.secretTtlSeconds);
+    } else if (!forceRefreshAccessToken) {
+      const cached = positiveCache.get(cacheKey);
+      if (cached && t < cached.expiresAt) return cached.value;
+      if (cached) evictPositiveCache(cacheKey, binding.secretTtlSeconds);
+
+      const neg = negativeCache.get(cacheKey);
+      if (neg && t < neg.expiresAt) throw neg.error;
+      if (neg) negativeCache.delete(cacheKey);
+    }
+
+    try {
+      return await withOAuthRefreshLock(itemKey, async () => {
+        if (!force) {
+          const cached = positiveCache.get(cacheKey);
+          if (cached && now() < cached.expiresAt) {
+            if (!forceRefreshAccessToken || cached.value.accessToken !== forceRefreshAccessToken) {
+              return cached.value;
+            }
+          }
+        }
+
+        const pending = unpersistedRotatedTokens.get(tokenSlotKey);
+        if (pending) {
+          await flushUnpersistedEntry(binding, tokenSlotKey, provider, pending, { notify });
+        }
+
+        const vaultItem = await runProviderOp(binding, { notify }, ({ executor, signal }) =>
+          provider.fetchItem(binding.secret, { executor, signal, strictRoot }),
+        );
+
+        const originSource = verifyBindingOrigins(vaultItem, binding, provider);
+
+        let clientSecret = null;
+        if (binding.auth.clientSecretField) {
+          clientSecret = extractFieldValue(vaultItem, binding.auth.clientSecretField);
+          assertSecretLength(clientSecret, binding.auth.clientSecretField);
+        }
+
+        const rawTokenJson = extractOptionalOAuthTokenField(vaultItem, binding.auth.tokenField, binding.id, originSource);
+        if (!rawTokenJson) {
+          const err = new VaultError(
+            'auth_required',
+            `OAuth authentication required for binding "${binding.id}"`,
+            401,
+            `Run: sap login ${binding.id}`,
+          );
+          err.originSource = originSource;
+          throw err;
+        }
+
+        const bundle = parseStoredOAuthBundle(rawTokenJson, binding.id, originSource);
+        const curNow = now();
+        const needsRefresh =
+          isTokenDueForRefresh(bundle, curNow) ||
+          (forceRefreshAccessToken !== null && bundle.access_token === forceRefreshAccessToken);
+
+        if (!needsRefresh) {
+          const cred = buildOAuthCred(binding, bundle, clientSecret, originSource);
+          negativeCache.delete(cacheKey);
+          positiveCache.set(cacheKey, {
+            value: cred,
+            expiresAt: computePositiveCacheExpiry(bundle, binding.secretTtlSeconds, curNow),
+          });
+          return cred;
+        }
+
+        if (!bundle.refresh_token) {
+          throw new VaultError(
+            'auth_required',
+            `OAuth token for binding "${binding.id}" expired and no refresh_token is available`,
+            401,
+            `Run: sap login ${binding.id}`,
+          );
+        }
+
+        const { headers, params } = buildClientAuthHeadersAndParams({
+          clientId: binding.auth.clientId,
+          clientSecret,
+          tokenEndpointAuthMethod: binding.auth.tokenEndpointAuthMethod,
+        });
+        const formParams = [
+          ['grant_type', 'refresh_token'],
+          ['refresh_token', bundle.refresh_token],
+          ...params,
+        ];
+        const res = await fetchOAuthJsonEndpoint(binding.auth.tokenUrl, {
+          formParams,
+          headers,
+          fetchImpl,
+          secretsToScrub: buildOAuthSecretsList(binding, bundle, clientSecret),
+        });
+
+        if (res.status !== 200) {
+          const errCode = typeof res.data.error === 'string' ? res.data.error : '';
+          if ((res.status === 400 || res.status === 401) && (errCode === 'invalid_grant' || errCode === 'unauthorized_client')) {
+            throw new VaultError(
+              'auth_required',
+              `OAuth refresh rejected (${errCode}) for binding "${binding.id}"`,
+              401,
+              `Run: sap login ${binding.id}`,
+            );
+          }
+          const detail = sanitizeOAuthDisplayText(res.scrub(res.data.error_description || errCode || `HTTP ${res.status}`), 256);
+          throw new VaultError('oauth_refresh_failed', `OAuth token refresh failed: ${detail}`, 502, `Run: sap login ${binding.id}`);
+        }
+
+        const nextBundle = parseAndValidateTokenResponse(res.data, {
+          previousRefreshToken: bundle.refresh_token,
+          nowMs: now(),
+        });
+
+        retireSecrets(
+          [
+            bundle.access_token,
+            ...(bundle.refresh_token && bundle.refresh_token !== nextBundle.refresh_token ? [bundle.refresh_token] : []),
+          ],
+          binding.secretTtlSeconds,
+        );
+
+        const nextCred = buildOAuthCred(binding, nextBundle, clientSecret, originSource);
+        unpersistedRotatedTokens.set(tokenSlotKey, {
+          bundle: nextBundle,
+          bindingId: binding.id,
+          tokenField: binding.auth.tokenField,
+          secrets: nextCred.secrets,
+        });
+
+        try {
+          await runProviderOp(binding, { notify }, ({ executor, signal }) =>
+            provider.writeItem(
+              binding.secret,
+              { fields: { [binding.auth.tokenField]: JSON.stringify(nextBundle) } },
+              {
+                verifyBeforeWrite: (item) => verifyBindingOrigins(item, binding, provider),
+                executor,
+                signal,
+                strictRoot,
+              },
+            ),
+          );
+          unpersistedRotatedTokens.delete(tokenSlotKey);
+        } catch (err) {
+          if (err instanceof VaultError && err.code === 'origin_mismatch') {
+            throw err;
+          }
+          throw new VaultError(
+            'vault_write_failed',
+            `Failed to persist rotated OAuth tokens for "${binding.id}": ${err.message}`,
+            502,
+            `Unlock secret provider and run: sap unlock ${binding.id}`,
+          );
+        }
+
+        invalidateSlotCaches(tokenSlotKey, binding.secretTtlSeconds);
+        positiveCache.set(cacheKey, {
+          value: nextCred,
+          expiresAt: computePositiveCacheExpiry(nextBundle, binding.secretTtlSeconds, now()),
+        });
+        if (typeof audit === 'function') {
+          audit({
+            bindingId: binding.id,
+            origin: binding.origin,
+            method: 'POST',
+            pathname: '/__oauth/refresh',
+            queryKeys: [],
+            status: 200,
+            decision: 'allow',
+            oauth: { event: 'refresh', grantType: 'refresh_token' },
+          });
+        }
+        return nextCred;
+      });
+    } catch (err) {
+      const vErr = err instanceof VaultError ? err : new VaultError('vault_error', err.message, 502);
+      negativeCache.set(cacheKey, { error: vErr, expiresAt: now() + NEGATIVE_CACHE_MS });
+      throw vErr;
+    }
+  }
+
+  async function resolveCredentials(binding, { force = false, notify = true, forceRefreshAccessToken = null } = {}) {
+    if (binding?.auth?.type === 'oauth') {
+      return resolveOAuthCredentials(binding, { force, notify, forceRefreshAccessToken });
+    }
     const t = now();
     const cacheKey = binding.id;
     if (force) {
       negativeCache.delete(cacheKey);
-      positiveCache.delete(cacheKey);
+      evictPositiveCache(cacheKey, binding.secretTtlSeconds);
     } else {
       const cached = positiveCache.get(cacheKey);
       if (cached && t < cached.expiresAt) return cached.value;
-      if (cached) positiveCache.delete(cacheKey);
+      if (cached) evictPositiveCache(cacheKey, binding.secretTtlSeconds);
 
       const neg = negativeCache.get(cacheKey);
       if (neg && t < neg.expiresAt) throw neg.error;
@@ -219,12 +675,138 @@ export function createVaultResolver({
     }
   }
 
+  // Live pre-flight check for sap login (bypasses negativeCache so remediated items work immediately).
+  async function preflightOAuthBinding(binding) {
+    const keys = getValidatedLockKeys(binding);
+    const { provider, tokenSlotKey } = keys;
+    registerSlotBinding(tokenSlotKey, binding.id);
+
+    const vaultItem = await runProviderOp(binding, { notify: false }, ({ executor, signal }) =>
+      provider.fetchItem(binding.secret, { executor, signal, strictRoot }),
+    );
+    const originSource = verifyBindingOrigins(vaultItem, binding, provider);
+
+    if (vaultItem.writeSafety && !vaultItem.writeSafety.ok) {
+      throw new VaultError(
+        vaultItem.writeSafety.code || 'op_unsafe_item_template',
+        vaultItem.writeSafety.reason || 'Vault item cannot be safely edited',
+        502,
+        'Use a dedicated 1Password API Credential or Password item without passkeys or file attachments.',
+      );
+    }
+
+    let clientSecret = null;
+    if (binding.auth.clientSecretField) {
+      clientSecret = extractFieldValue(vaultItem, binding.auth.clientSecretField);
+      assertSecretLength(clientSecret, binding.auth.clientSecretField);
+    }
+
+    const secrets = buildOAuthSecretsList(binding, null, clientSecret);
+    return { vaultItem, originSource, clientSecret, secrets };
+  }
+
+  // Strictly non-mutating OAuth verification for POST /__verify (sap doctor --vault).
+  async function verifyOAuthBinding(binding) {
+    const preflight = await preflightOAuthBinding(binding);
+    const { vaultItem, originSource } = preflight;
+    const rawTokenJson = extractOptionalOAuthTokenField(vaultItem, binding.auth.tokenField, binding.id, originSource);
+    if (!rawTokenJson) {
+      const err = new VaultError(
+        'auth_required',
+        `OAuth authentication required for binding "${binding.id}"`,
+        401,
+        `Run: sap login ${binding.id}`,
+      );
+      err.originSource = originSource;
+      throw err;
+    }
+
+    const bundle = parseStoredOAuthBundle(rawTokenJson, binding.id, originSource);
+    if (!isTokenDueForRefresh(bundle, now())) {
+      return { ok: true, originSource, oauthStatus: 'authenticated' };
+    }
+    if (bundle.refresh_token) {
+      return { ok: true, originSource, oauthStatus: 'refreshable' };
+    }
+    const err = new VaultError(
+      'auth_required',
+      `OAuth token for binding "${binding.id}" expired and no refresh_token is available`,
+      401,
+      `Run: sap login ${binding.id}`,
+    );
+    err.originSource = originSource;
+    throw err;
+  }
+
+  // Persist freshly obtained OAuth tokens from sap login under the outer item lock.
+  async function storeOAuthTokens(binding, bundle) {
+    const keys = getValidatedLockKeys(binding);
+    const { provider, itemKey, tokenSlotKey } = keys;
+    registerSlotBinding(tokenSlotKey, binding.id);
+
+    return withOAuthRefreshLock(itemKey, async () => {
+      const pending = unpersistedRotatedTokens.get(tokenSlotKey);
+      if (pending) {
+        retireSecrets(pending.secrets, binding.secretTtlSeconds);
+        unpersistedRotatedTokens.delete(tokenSlotKey);
+      }
+
+      let originSource = null;
+      let clientSecret = null;
+      let wasAuthenticated = false;
+
+      await runProviderOp(binding, { notify: false }, ({ executor, signal }) =>
+        provider.writeItem(
+          binding.secret,
+          { fields: { [binding.auth.tokenField]: JSON.stringify(bundle) } },
+          {
+            verifyBeforeWrite: (item) => {
+              originSource = verifyBindingOrigins(item, binding, provider);
+              if (binding.auth.clientSecretField) {
+                clientSecret = extractFieldValue(item, binding.auth.clientSecretField);
+                assertSecretLength(clientSecret, binding.auth.clientSecretField);
+              }
+              const existingRaw = extractOptionalOAuthTokenField(item, binding.auth.tokenField, binding.id, originSource);
+              if (existingRaw) {
+                try {
+                  const prevBundle = parseStoredOAuthBundle(existingRaw, binding.id, originSource);
+                  wasAuthenticated = true;
+                  retireSecrets([prevBundle.access_token, prevBundle.refresh_token], binding.secretTtlSeconds);
+                } catch {}
+              }
+            },
+            executor,
+            signal,
+            strictRoot,
+          },
+        ),
+      );
+
+      invalidateSlotCaches(tokenSlotKey, binding.secretTtlSeconds);
+      const cred = buildOAuthCred(binding, bundle, clientSecret, originSource);
+      positiveCache.set(binding.id, {
+        value: cred,
+        expiresAt: computePositiveCacheExpiry(bundle, binding.secretTtlSeconds, now()),
+      });
+
+      return { originSource, wasAuthenticated };
+    });
+  }
+
   function evictOn401(bindingId) {
     const t = now();
     const last = last401Evict.get(bindingId);
     if (last !== undefined && t - last < EVICT_401_WINDOW_MS) return false;
-    positiveCache.delete(bindingId);
+    evictPositiveCache(bindingId);
     last401Evict.set(bindingId, t);
+    return true;
+  }
+
+  function claimOAuth401Retry(bindingId) {
+    const t = now();
+    const last = lastOAuth401Retry.get(bindingId);
+    if (last !== undefined && t - last < EVICT_401_WINDOW_MS) return false;
+    lastOAuth401Retry.set(bindingId, t);
     return true;
   }
 
@@ -232,17 +814,47 @@ export function createVaultResolver({
     const t = now();
     const out = [];
     for (const [k, entry] of positiveCache.entries()) {
-      if (t >= entry.expiresAt) positiveCache.delete(k);
-      else out.push(...entry.value.secrets);
+      if (t >= entry.expiresAt) {
+        retireSecrets(entry.value?.secrets);
+        positiveCache.delete(k);
+      } else {
+        out.push(...entry.value.secrets);
+      }
+    }
+    for (const entry of unpersistedRotatedTokens.values()) {
+      out.push(...entry.secrets);
+    }
+    for (const [secretStr, expiresAt] of retiredSecrets.entries()) {
+      if (t >= expiresAt) retiredSecrets.delete(secretStr);
+      else out.push(secretStr);
     }
     return out;
   }
 
   function evictExpired() {
     const t = now();
-    for (const [k, e] of positiveCache.entries()) if (t >= e.expiresAt) positiveCache.delete(k);
+    for (const [k, e] of positiveCache.entries()) {
+      if (t >= e.expiresAt) {
+        retireSecrets(e.value?.secrets);
+        positiveCache.delete(k);
+      }
+    }
     for (const [k, e] of negativeCache.entries()) if (t >= e.expiresAt) negativeCache.delete(k);
+    for (const [s, expiresAt] of retiredSecrets.entries()) if (t >= expiresAt) retiredSecrets.delete(s);
   }
 
-  return { resolveCredentials, evictOn401, getAllActiveSecrets, evictExpired, getPendingCount: () => pendingLocks };
+  return {
+    resolveCredentials,
+    preflightOAuthBinding,
+    verifyOAuthBinding,
+    storeOAuthTokens,
+    evictPositiveCache,
+    evictOn401,
+    claimOAuth401Retry,
+    getAllActiveSecrets,
+    evictExpired,
+    getPendingCount: () => pendingLocks,
+    getUnpersistedCount: () => unpersistedRotatedTokens.size,
+    getUnpersistedBindingIds: () => Array.from(new Set(Array.from(unpersistedRotatedTokens.values()).map((e) => e.bindingId))),
+  };
 }

@@ -15,6 +15,7 @@ import {
 import { runProxyDaemon } from '../src/proxy/daemon.mjs';
 import { runDoctorChecks } from '../src/cli/doctor.mjs';
 import { ensureProxy } from '../src/cli/ensure-proxy.mjs';
+import { runLogin } from '../src/cli/login.mjs';
 
 const HTTP_VERBS = new Set(['get', 'head', 'post', 'put', 'patch', 'delete']);
 const CONTROL_COMMANDS = new Set(['doctor', 'status', 'stop', 'restart', 'unlock', 'version']);
@@ -166,6 +167,7 @@ async function main() {
   if (!rawCmd || rawCmd === '-h' || rawCmd === '--help') {
     process.stderr.write(
       'Usage: sap [--socket <path>] [-b <binding>] <get|head|post|put|patch|delete> <https://host/path> [-H "Key: Val"] [-d <body|@->] [--json <json>]\n' +
+        '       sap [--socket <path>] login [--device | --no-browser] <binding>\n' +
         '       sap [--socket <path>] <unlock [--all | binding...]|doctor [--vault] [--probe] [binding...]|status|stop|restart|version>\n',
     );
     process.exit(rawCmd ? 0 : 2);
@@ -262,6 +264,64 @@ async function main() {
     const text = res.body.toString('utf8').trim() + '\n';
     if (res.status >= 200 && res.status < 300) return writeAndExit(process.stdout, text, 0);
     return writeAndExit(process.stderr, text, 1);
+  }
+
+  if (cmd === 'login') {
+    if (binding !== null) {
+      return exitErr({ error: 'invalid_argument', reason: '-b/--binding is not valid for "login"' }, 2);
+    }
+    let device = false;
+    let noBrowser = false;
+    let loginBinding = null;
+    while (i < argv.length) {
+      const a = argv[i];
+      if (a === '--socket') {
+        if (i + 1 >= argv.length || !argv[i + 1]) return exitErr({ error: 'invalid_argument', reason: '--socket requires a non-empty path' }, 2);
+        socketPath = argv[i + 1];
+        i += 2;
+      } else if (a === '-b' || a === '--binding') {
+        return exitErr({ error: 'invalid_argument', reason: '-b/--binding is not valid for "login"' }, 2);
+      } else if (a === '--device') {
+        if (device) return exitErr({ error: 'invalid_argument', reason: 'Duplicate --device flag' }, 2);
+        device = true;
+        i++;
+      } else if (a === '--no-browser') {
+        if (noBrowser) return exitErr({ error: 'invalid_argument', reason: 'Duplicate --no-browser flag' }, 2);
+        noBrowser = true;
+        i++;
+      } else if (a.startsWith('-')) {
+        return exitErr({ error: 'invalid_argument', reason: `Unexpected argument: ${a}` }, 2);
+      } else if (loginBinding === null) {
+        if (!BINDING_ID_RE.test(a)) {
+          return exitErr({ error: 'invalid_binding', reason: `Invalid binding ID: ${a}` }, 2);
+        }
+        loginBinding = a;
+        i++;
+      } else {
+        return exitErr({ error: 'invalid_argument', reason: `Unexpected argument: ${a}` }, 2);
+      }
+    }
+    if (device && noBrowser) {
+      return exitErr({ error: 'invalid_argument', reason: 'Cannot combine --device and --no-browser' }, 2);
+    }
+    if (loginBinding === null) {
+      return exitErr({ error: 'invalid_argument', reason: 'login requires a <binding> argument' }, 2);
+    }
+    const res = await runLogin(loginBinding, {
+      socketPath,
+      configPath: defaults.configPath,
+      auditLogPath: defaults.auditLogPath,
+      device,
+      noBrowser,
+      ensureDaemon: () => ensureRunning(socketPath, defaults),
+    });
+    if (res.ok) {
+      return writeAndExit(process.stdout, JSON.stringify(res) + '\n', 0);
+    }
+    return exitErr(
+      { error: res.error, reason: res.reason, ...(res.remediation ? { remediation: res.remediation } : {}) },
+      res.exitCode || 1,
+    );
   }
 
   if (!HTTP_VERBS.has(cmd)) return exitErr({ error: 'unknown_command', reason: `Unknown command: ${rawCmd}` }, 2);

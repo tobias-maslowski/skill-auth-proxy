@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { currentUid, verifyPrivateDir } from '../shared/runtime.mjs';
+import { currentUid, formUrlEncodeComponent, verifyPrivateDir } from '../shared/runtime.mjs';
 
 const REDACTED_STR = '[REDACTED]';
 const REDACTED_BUF = Buffer.from(REDACTED_STR, 'utf8');
@@ -15,10 +15,28 @@ export function buildRedactionPatterns(secrets) {
     const buf = Buffer.from(raw, 'utf8');
     const urlEnc = encodeURIComponent(raw);
     const urlEncLower = urlEnc.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase());
+    const formUrlEnc = formUrlEncodeComponent(raw);
+    const formUrlEncLower = formUrlEnc.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase());
+    const formUrlEncStar = formUrlEnc.replaceAll('*', '%2A');
+    const formUrlEncStarLower = formUrlEncStar.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase());
     const jsonEsc = JSON.stringify(raw).slice(1, -1);
     const jsonSlash = jsonEsc.replaceAll('/', '\\/');
     const htmlEsc = (s) => s.replaceAll('&', '\\u0026').replaceAll('<', '\\u003c').replaceAll('>', '\\u003e');
-    for (const f of [raw, buf.toString('base64'), buf.toString('base64url'), urlEnc, urlEncLower, jsonEsc, jsonSlash, htmlEsc(jsonEsc), htmlEsc(jsonSlash)]) {
+    for (const f of [
+      raw,
+      buf.toString('base64'),
+      buf.toString('base64url'),
+      urlEnc,
+      urlEncLower,
+      formUrlEnc,
+      formUrlEncLower,
+      formUrlEncStar,
+      formUrlEncStarLower,
+      jsonEsc,
+      jsonSlash,
+      htmlEsc(jsonEsc),
+      htmlEsc(jsonSlash),
+    ]) {
       if (f && Buffer.byteLength(f, 'utf8') >= 8) unique.add(f);
     }
   }
@@ -191,6 +209,16 @@ export function appendAuditLog(auditPath, entry) {
         documentHash: entry.graphql.documentHash ?? null,
         ...(Number.isInteger(entry.graphql.totalRootFields) ? { totalRootFields: entry.graphql.totalRootFields } : {}),
       };
+    }
+    if (entry.oauth && typeof entry.oauth === 'object') {
+      const oauthRecord = {};
+      if (typeof entry.oauth.event === 'string') oauthRecord.event = entry.oauth.event;
+      if (typeof entry.oauth.flow === 'string') oauthRecord.flow = entry.oauth.flow;
+      if (typeof entry.oauth.grantType === 'string') oauthRecord.grantType = entry.oauth.grantType;
+      if (Array.isArray(entry.oauth.bindings)) {
+        oauthRecord.bindings = entry.oauth.bindings.filter((x) => typeof x === 'string');
+      }
+      if (Object.keys(oauthRecord).length > 0) record.oauth = oauthRecord;
     }
     fs.writeSync(fd, JSON.stringify(record) + '\n', undefined, 'utf8');
   } catch (err) {

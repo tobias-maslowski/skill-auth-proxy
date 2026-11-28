@@ -484,7 +484,7 @@ test('runDoctorChecks validates configured providers dynamically, handles bad pe
     const schemaCheck = okRes.checks.find((c) => c.name === 'config_schema');
     assert.deepEqual(schemaCheck.detail, {
       providers: ['mockprov'],
-      bindings: [{ id: 'gh', origin: 'https://api.github.com', provider: 'mockprov' }],
+      bindings: [{ id: 'gh', origin: 'https://api.github.com', provider: 'mockprov', authType: 'bearer' }],
     });
     const provCheck = okRes.checks.find((c) => c.name === 'provider_mockprov');
     assert.equal(provCheck.ok, true);

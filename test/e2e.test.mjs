@@ -53,7 +53,10 @@ test('E2E subprocess: real daemon + hosts.example.json + policy enforcement + au
     // 1. Spawn real clean-env daemon via ensureProxy
     const health = await ensureProxy({ socketPath, configPath, auditLogPath });
     assert.equal(health.ok, true);
-    assert.deepEqual(health.bindings, [{ id: 'github-personal', origin: 'https://api.github.com', provider: '1password' }]);
+    assert.deepEqual(health.bindings, [
+      { id: 'github-personal', origin: 'https://api.github.com', provider: '1password', authType: 'bearer' },
+      { id: 'linear-oauth', origin: 'https://api.linear.app', provider: '1password', authType: 'oauth' },
+    ]);
 
     // 2. sap status over real UDS
     const st = await runAsync(process.execPath, [SAP_BIN, '--socket', socketPath, 'status']);

@@ -40,6 +40,40 @@
           "confirmTtlSeconds": 0
         }
       }
+    },
+    "linear-oauth": {
+      "origin": "https://api.linear.app",
+      "secret": {
+        "vault": "Work",
+        "itemId": "Linear-OAuth"
+      },
+      "secretTtlSeconds": 600,
+      "auth": {
+        "type": "oauth",
+        "clientId": "0123456789abcdef",
+        "authorizationUrl": "https://linear.app/oauth/authorize",
+        "tokenUrl": "https://api.linear.app/oauth/token",
+        "deviceAuthorizationUrl": "https://linear.app/oauth/device",
+        "issuer": "https://linear.app",
+        "scopes": ["read", "write"],
+        "callbackPort": 0,
+        "callbackPath": "/oauth/callback",
+        "clientSecretField": "client_secret",
+        "tokenEndpointAuthMethod": "client_secret_basic",
+        "tokenField": "oauth_token"
+      },
+      "policy": {
+        "allow": [
+          { "methods": ["POST"], "paths": ["/graphql"] }
+        ],
+        "graphql": {
+          "paths": ["/graphql"],
+          "allowOperations": ["query", "mutation"],
+          "allowIntrospection": false,
+          "confirmMutations": "dialog",
+          "confirmTtlSeconds": 0
+        }
+      }
     }
   }
 }

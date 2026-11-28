@@ -81,7 +81,12 @@ function checkPathHygiene(socketPath, configPath, platform) {
   const issues = [];
   const ancestorNotes = [];
   const runtimeDir = path.dirname(path.resolve(socketPath));
-  const detail = { runtimeDir: 'not_created_yet', auditLog: 'not_created_yet', daemonErrLog: 'not_created_yet' };
+  const detail = {
+    runtimeDir: 'not_created_yet',
+    auditLog: 'not_created_yet',
+    daemonErrLog: 'not_created_yet',
+    loginToken: 'not_created_yet',
+  };
 
   let runtimeDirExists = false;
   try {
@@ -105,6 +110,11 @@ function checkPathHygiene(socketPath, configPath, platform) {
     }
     try {
       detail.daemonErrLog = checkOptionalPrivateFile(path.join(runtimeDir, 'daemon.err.log')).status;
+    } catch (err) {
+      issues.push(err.message);
+    }
+    try {
+      detail.loginToken = checkOptionalPrivateFile(path.join(runtimeDir, 'login.token')).status;
     } catch (err) {
       issues.push(err.message);
     }
@@ -158,7 +168,16 @@ function findUnreachableGraphqlPaths(loadedState) {
 
 async function runUpstreamProbes(loadedState, requestedBindings, { fetchImpl = fetch, timeoutMs = 5_000 } = {}) {
   const bindingIds = requestedBindings.length > 0 ? requestedBindings : Object.keys(loadedState.bindings);
-  const origins = Array.from(new Set(bindingIds.map((id) => loadedState.bindings[id].origin)));
+  const originSet = new Set();
+  for (const id of bindingIds) {
+    const b = loadedState.bindings[id];
+    originSet.add(b.origin);
+    if (b.auth?.type === 'oauth') {
+      if (b.auth.tokenUrl) originSet.add(new URL(b.auth.tokenUrl).origin);
+      if (b.auth.deviceAuthorizationUrl) originSet.add(new URL(b.auth.deviceAuthorizationUrl).origin);
+    }
+  }
+  const origins = Array.from(originSet);
   const results = Object.create(null);
   let allOk = true;
 
@@ -252,6 +271,7 @@ export async function runDoctorChecks({
         id: b.id,
         origin: b.origin,
         provider: b.secret.provider,
+        authType: b.auth.type,
       })),
     };
   });
@@ -265,7 +285,10 @@ export async function runDoctorChecks({
   if (loadedState) {
     for (const [providerId, providerCfg] of Object.entries(loadedState.providers)) {
       const provider = getProvider(providerId, providers);
-      check(`provider_${providerId}`, () => provider.doctorCheck(providerCfg));
+      const requiresWrite = Object.values(loadedState.bindings).some(
+        (b) => b.secret.provider === providerId && b.auth?.type === 'oauth',
+      );
+      check(`provider_${providerId}`, () => provider.doctorCheck(providerCfg, { requiresWrite }));
     }
 
     const { hasDialog, hasNotify } = detectConfirmUsage(loadedState);

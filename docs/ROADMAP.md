@@ -127,11 +127,11 @@ To keep the security core small, auditable, and empirically verified (~2,300 LOC
 **Goal:** Support OAuth-only services without ever popping open unexpected browser windows from background agent requests.
 
 ### Deliverables
-- [ ] **Human-Only Interactive Login (`sap login <binding>`):**
+- [x] **Human-Only Interactive Login (`sap login <binding>`):**
   - Agent requests to unauthenticated OAuth bindings fail immediately with `401 {"error": "auth_required", "remediation": "Run: sap login <binding>"}`.
   - Ephemeral/fixed loopback listener bound strictly to literal `127.0.0.1` (never `localhost`), 256-bit single-use `state`, `S256` PKCE, RFC 9207 `iss` validation, and 120s hard close timeout.
   - RFC 8628 Device Authorization Grant fallback for headless/SSH environments.
-- [ ] **Vault-Backed Refresh Token Persistence & Singleflight Rotation:**
+- [x] **Vault-Backed Refresh Token Persistence & Singleflight Rotation:**
   - Add optional `writeItem` capability to secret providers (failing closed at config load if an OAuth binding targets a read-only provider) and persist rotated refresh tokens with per-binding singleflight refresh locking.
 
 ---
