@@ -25,11 +25,20 @@
             "paths": ["/repos/*/*/issues/*/comments"],
             "confirm": "dialog",
             "confirmTtlSeconds": 120
-          }
+          },
+          { "methods": ["POST"], "paths": ["/graphql"] }
         ],
         "deny": ["/gists/**", "/authorizations/**", "/repos/*/*/pulls/*/merge"],
         "allowHeaders": ["X-GitHub-Api-Version"],
-        "allowQueryParams": ["per_page", "page", "state", "sort"]
+        "allowQueryParams": ["per_page", "page", "state", "sort"],
+        "graphql": {
+          "paths": ["/graphql"],
+          "allowOperations": ["query", "mutation"],
+          "allowMutations": ["addComment"],
+          "allowIntrospection": false,
+          "confirmMutations": "dialog",
+          "confirmTtlSeconds": 0
+        }
       }
     }
   }

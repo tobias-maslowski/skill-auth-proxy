@@ -2,6 +2,19 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { CONTROL_RE, QUERY_VALUE_CONTROL_RE, verifyPrivateFile } from '../shared/runtime.mjs';
 import { DEFAULT_CONFIRM_TTL_SECONDS, MAX_CONFIRM_TTL_SECONDS } from './confirm.mjs';
+import {
+  ALLOWED_GRAPHQL_OPERATIONS,
+  DEFAULT_MAX_DEPTH,
+  DEFAULT_MAX_QUERY_BYTES,
+  DEFAULT_MAX_TOKENS,
+  FORBIDDEN_GRAPHQL_QUERY_PARAMS,
+  GRAPHQL_NAME_RE,
+  MAX_DEPTH_LIMIT,
+  MAX_QUERY_BYTES_LIMIT,
+  MAX_TOKENS_LIMIT,
+  SHA256_HEX_RE,
+  validateGraphqlTransportHeaders,
+} from './graphql.mjs';
 import { PROVIDERS, getProvider } from './providers/index.mjs';
 
 export const ALLOWED_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']);
@@ -75,7 +88,11 @@ const ALLOWED_TOP_LEVEL_KEYS = new Set(['providers', 'bindings', 'notifications'
 const ALLOWED_BINDING_KEYS = new Set([
   'origin', 'secret', 'secretTtlSeconds', 'maxRequestBodyBytes', 'maxResponseBodyBytes', 'auth', 'policy',
 ]);
-const ALLOWED_POLICY_KEYS = new Set(['allow', 'deny', 'allowHeaders', 'allowQueryParams']);
+const ALLOWED_POLICY_KEYS = new Set(['allow', 'deny', 'allowHeaders', 'allowQueryParams', 'graphql']);
+const ALLOWED_GRAPHQL_POLICY_KEYS = new Set([
+  'paths', 'allowOperations', 'allowMutations', 'denyMutations', 'allowIntrospection',
+  'confirmMutations', 'confirmTtlSeconds', 'maxQueryBytes', 'maxTokens', 'maxDepth', 'trustedDocuments',
+]);
 const ALLOWED_ALLOW_RULE_KEYS = new Set(['methods', 'paths', 'confirm', 'confirmTtlSeconds']);
 const ALLOWED_DENY_RULE_KEYS = new Set(['methods', 'paths']);
 const ALLOWED_CONFIRM_MODES = new Set(['dialog', 'notify']);
@@ -140,7 +157,124 @@ function validatePolicy(policy, label) {
     }
   }
   if (policy.allowQueryParams !== undefined) assertStringArray(policy.allowQueryParams, `${label}.allowQueryParams`);
-  return policy;
+  let normalizedGraphql = null;
+  if (policy.graphql !== undefined) {
+    normalizedGraphql = validateGraphqlPolicy(policy.graphql, `${label}.graphql`);
+  }
+  return normalizedGraphql ? { ...policy, graphql: normalizedGraphql } : policy;
+}
+
+function validateGraphqlPolicy(gql, label) {
+  if (!gql || typeof gql !== 'object' || Array.isArray(gql)) {
+    throw new Error(`${label} must be a JSON object`);
+  }
+  assertNoUnknownKeys(gql, ALLOWED_GRAPHQL_POLICY_KEYS, label);
+
+  assertStringArray(gql.paths, `${label}.paths`);
+  if (gql.paths.length === 0) throw new Error(`${label}.paths must be a non-empty array`);
+  for (const p of gql.paths) assertPolicyPath(p, `${label}.paths`);
+
+  let allowOperations = ['query'];
+  if (gql.allowOperations !== undefined) {
+    assertStringArray(gql.allowOperations, `${label}.allowOperations`);
+    if (gql.allowOperations.length === 0) throw new Error(`${label}.allowOperations must be a non-empty array`);
+    for (const op of gql.allowOperations) {
+      if (!ALLOWED_GRAPHQL_OPERATIONS.has(op)) {
+        throw new Error(`${label}.allowOperations contains unsupported operation: ${op}`);
+      }
+    }
+    allowOperations = Array.from(new Set(gql.allowOperations));
+  }
+  const allowOperationSet = new Set(allowOperations);
+
+  let allowMutationSet = null;
+  if (gql.allowMutations !== undefined) {
+    if (!allowOperationSet.has('mutation')) {
+      throw new Error(`${label}.allowMutations is only valid when "mutation" is in allowOperations`);
+    }
+    assertStringArray(gql.allowMutations, `${label}.allowMutations`);
+    if (gql.allowMutations.length === 0) throw new Error(`${label}.allowMutations must be a non-empty array`);
+    for (const m of gql.allowMutations) {
+      if (!GRAPHQL_NAME_RE.test(m)) throw new Error(`${label}.allowMutations contains invalid GraphQL name: ${m}`);
+    }
+    allowMutationSet = new Set(gql.allowMutations);
+  }
+
+  const denyMutationSet = new Set();
+  if (gql.denyMutations !== undefined) {
+    assertStringArray(gql.denyMutations, `${label}.denyMutations`);
+    for (const m of gql.denyMutations) {
+      if (!GRAPHQL_NAME_RE.test(m)) throw new Error(`${label}.denyMutations contains invalid GraphQL name: ${m}`);
+      denyMutationSet.add(m);
+    }
+  }
+
+  if (gql.allowIntrospection !== undefined && typeof gql.allowIntrospection !== 'boolean') {
+    throw new Error(`${label}.allowIntrospection must be a boolean`);
+  }
+  const allowIntrospection = gql.allowIntrospection ?? false;
+
+  let confirmMutations = null;
+  if (gql.confirmMutations !== undefined) {
+    if (!allowOperationSet.has('mutation')) {
+      throw new Error(`${label}.confirmMutations is only valid when "mutation" is in allowOperations`);
+    }
+    if (typeof gql.confirmMutations !== 'string' || !ALLOWED_CONFIRM_MODES.has(gql.confirmMutations)) {
+      throw new Error(`${label}.confirmMutations must be "dialog" or "notify"`);
+    }
+    confirmMutations = gql.confirmMutations;
+  }
+
+  let confirmTtlSeconds = 0;
+  if (gql.confirmTtlSeconds !== undefined) {
+    if (confirmMutations !== 'dialog') {
+      throw new Error(`${label}.confirmTtlSeconds is only valid when confirmMutations is "dialog"`);
+    }
+    if (!Number.isInteger(gql.confirmTtlSeconds) || gql.confirmTtlSeconds < 0 || gql.confirmTtlSeconds > MAX_CONFIRM_TTL_SECONDS) {
+      throw new Error(`${label}.confirmTtlSeconds must be an integer between 0 and ${MAX_CONFIRM_TTL_SECONDS}`);
+    }
+    confirmTtlSeconds = gql.confirmTtlSeconds;
+  }
+
+  const boundedInt = (val, def, max, name) => {
+    if (val === undefined) return def;
+    if (!Number.isInteger(val) || val < 1 || val > max) {
+      throw new Error(`${label}.${name} must be an integer between 1 and ${max}`);
+    }
+    return val;
+  };
+
+  const maxQueryBytes = boundedInt(gql.maxQueryBytes, DEFAULT_MAX_QUERY_BYTES, MAX_QUERY_BYTES_LIMIT, 'maxQueryBytes');
+  const maxTokens = boundedInt(gql.maxTokens, DEFAULT_MAX_TOKENS, MAX_TOKENS_LIMIT, 'maxTokens');
+  const maxDepth = boundedInt(gql.maxDepth, DEFAULT_MAX_DEPTH, MAX_DEPTH_LIMIT, 'maxDepth');
+
+  let trustedDocumentSet = null;
+  if (gql.trustedDocuments !== undefined) {
+    assertStringArray(gql.trustedDocuments, `${label}.trustedDocuments`);
+    if (gql.trustedDocuments.length === 0) throw new Error(`${label}.trustedDocuments must be a non-empty array`);
+    for (const hash of gql.trustedDocuments) {
+      if (!SHA256_HEX_RE.test(hash)) {
+        throw new Error(`${label}.trustedDocuments contains invalid SHA-256 hex digest: ${hash}`);
+      }
+    }
+    trustedDocumentSet = new Set(gql.trustedDocuments);
+  }
+
+  return {
+    paths: gql.paths.slice(),
+    lowerPathPatterns: gql.paths.map((p) => splitPattern(p).map(asciiLower)),
+    allowOperations,
+    allowOperationSet,
+    allowMutationSet,
+    denyMutationSet,
+    allowIntrospection,
+    confirmMutations,
+    confirmTtlSeconds,
+    maxQueryBytes,
+    maxTokens,
+    maxDepth,
+    trustedDocumentSet,
+  };
 }
 
 export function validateHostsConfig(rawConfig, { providers: registry = PROVIDERS } = {}) {
@@ -329,19 +463,33 @@ function matchSegments(pat, segs) {
   return dp[pat.length][segs.length];
 }
 
-export function evaluatePolicy(policy, method, segments) {
+export function isDeniedByPolicy(policy, method, segments) {
   const lowerSegs = segments.map(asciiLower);
   for (const d of policy.deny ?? []) {
     if (typeof d === 'string' && matchSegments(splitPattern(d).map(asciiLower), lowerSegs)) {
-      return { allowed: false, confirm: null };
+      return true;
     }
     if (
       typeof d === 'object' &&
       (!d.methods || d.methods.includes(method)) &&
       d.paths.some((p) => matchSegments(splitPattern(p).map(asciiLower), lowerSegs))
     ) {
-      return { allowed: false, confirm: null };
+      return true;
     }
+  }
+  return false;
+}
+
+export function matchesGraphqlPath(graphqlPolicy, segments) {
+  if (!graphqlPolicy) return false;
+  const lowerSegs = segments.map(asciiLower);
+  const patterns = graphqlPolicy.lowerPathPatterns ?? graphqlPolicy.paths.map((p) => splitPattern(p).map(asciiLower));
+  return patterns.some((pat) => matchSegments(pat, lowerSegs));
+}
+
+export function evaluatePolicy(policy, method, segments) {
+  if (isDeniedByPolicy(policy, method, segments)) {
+    return { allowed: false, confirm: null };
   }
   let allowed = false;
   let hasDialog = false;
@@ -404,7 +552,7 @@ function getSingleHeader(headers, targetLower) {
   return { present: true, duplicate: false, value: found };
 }
 
-export function routeRequest({ method, url, headers = {}, hasBody = false }, state) {
+export function routeRequest({ method, url, headers = {}, rawHeaders = null, hasBody = false }, state) {
   if (!ALLOWED_METHODS.has(method)) return errRes(405, 'method_not_allowed', `Method ${method} is not allowed`, 'Use GET, HEAD, POST, PUT, PATCH, or DELETE.');
   if ((method === 'GET' || method === 'HEAD') && hasBody) return errRes(400, 'invalid_request', `${method} requests must not carry a body`, 'Remove the request body or use POST/PUT/PATCH.');
   if (typeof url !== 'string' || !url.startsWith('/') || url.startsWith('//') || url.includes('#')) {
@@ -494,6 +642,27 @@ export function routeRequest({ method, url, headers = {}, hasBody = false }, sta
     segments.push(decoded);
   }
 
+  if (isDeniedByPolicy(binding.policy, method, segments)) {
+    return errRes(
+      403,
+      'policy_denied',
+      `${method} /${segments.join('/')} denied by binding "${binding.id}" policy`,
+      'Verify allowed methods and paths in hosts.json.',
+      meta,
+    );
+  }
+
+  const isGraphql = binding.policy.graphql ? matchesGraphqlPath(binding.policy.graphql, segments) : false;
+  if (isGraphql && method !== 'POST') {
+    return errRes(
+      405,
+      'graphql_method_not_allowed',
+      `${method} /${segments.join('/')} is forbidden on GraphQL endpoint (only POST is allowed)`,
+      'Send GraphQL operations via POST with Content-Type: application/json.',
+      meta,
+    );
+  }
+
   const policyEval = evaluatePolicy(binding.policy, method, segments);
   if (!policyEval.allowed) {
     return errRes(
@@ -513,9 +682,25 @@ export function routeRequest({ method, url, headers = {}, hasBody = false }, sta
     for (const [k, v] of new URLSearchParams(rawQuery).entries()) {
       if (CONTROL_RE.test(k) || QUERY_VALUE_CONTROL_RE.test(v)) return errRes(400, 'invalid_query', 'Control character in query parameter', 'Remove control characters.', meta);
       if (BLOCKED_QUERY_KEYS.has(k.toLowerCase())) return errRes(400, 'forbidden_query_param', `Query parameter "${k}" is forbidden`, 'Remove auth/override query parameters.', meta);
+      if (isGraphql && FORBIDDEN_GRAPHQL_QUERY_PARAMS.has(k.toLowerCase())) {
+        return errRes(
+          400,
+          'graphql_query_param_forbidden',
+          `Query parameter "${k}" is forbidden on GraphQL endpoints`,
+          'Send GraphQL parameters in the JSON POST body.',
+          meta,
+        );
+      }
       if (policyQ && !policyQ.has(k)) return errRes(403, 'query_param_denied', `Query parameter "${k}" not allowed by binding policy`, 'Update policy.allowQueryParams if needed.', meta);
       queryKeys.push(k);
       rebuiltParams.append(k, v);
+    }
+  }
+
+  if (isGraphql) {
+    const transportCheck = validateGraphqlTransportHeaders(headers, rawHeaders);
+    if (!transportCheck.ok) {
+      return errRes(transportCheck.status, transportCheck.error, transportCheck.reason, transportCheck.remediation, meta);
     }
   }
 
@@ -541,6 +726,7 @@ export function routeRequest({ method, url, headers = {}, hasBody = false }, sta
     pathname: '/' + segments.join('/'),
     queryKeys, forwardHeaders,
     confirm: policyEval.confirm,
+    isGraphql,
     upstreamUrl: `${binding.origin}${fullPath}${qs ? '?' + qs : ''}`,
   };
 }

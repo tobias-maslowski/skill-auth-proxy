@@ -69,6 +69,36 @@ export function extractMimeEssence(rawContentType) {
   return MIME_ESSENCE_RE.test(essence) ? essence : null;
 }
 
+export function mergeConfirmConfigs(a, b) {
+  if (!a) return b || null;
+  if (!b) return a || null;
+  if (a.mode === 'dialog' || b.mode === 'dialog') {
+    const byPattern = new Map();
+    for (const src of [a, b]) {
+      if (src.mode !== 'dialog') continue;
+      for (const entry of src.matchedPatterns ?? []) {
+        const prev = byPattern.get(entry.pattern);
+        if (!prev) {
+          byPattern.set(entry.pattern, { ...entry });
+        } else {
+          byPattern.set(entry.pattern, {
+            ...prev,
+            display: prev.display ?? entry.display,
+            ttlSeconds: Math.min(prev.ttlSeconds, entry.ttlSeconds),
+          });
+        }
+      }
+    }
+    const matchedPatterns = Array.from(byPattern.values()).sort((x, y) => (x.pattern < y.pattern ? -1 : x.pattern > y.pattern ? 1 : 0));
+    const effectiveTtlSeconds = matchedPatterns.length > 0 ? Math.min(...matchedPatterns.map((x) => x.ttlSeconds)) : 0;
+    return { mode: 'dialog', matchedPatterns, effectiveTtlSeconds };
+  }
+  if (a.mode === 'notify' || b.mode === 'notify') {
+    return { mode: 'notify', matchedPatterns: [], effectiveTtlSeconds: 0 };
+  }
+  return null;
+}
+
 export function buildDialogMessage({
   bindingId,
   origin,
@@ -79,6 +109,7 @@ export function buildDialogMessage({
   contentType = null,
   cachePatterns = [],
   effectiveTtlSeconds = 0,
+  graphql = null,
 }) {
   const safeKeys = Array.isArray(queryKeys) && queryKeys.length > 0
     ? sanitizeDisplayText(queryKeys.map((k) => sanitizeDisplayText(k, 48)).filter(Boolean).join(', '), 128) || '(none)'
@@ -89,9 +120,25 @@ export function buildDialogMessage({
     `Binding: ${sanitizeDisplayText(bindingId, 64)}`,
     `Origin: ${sanitizeDisplayText(origin, 128)}`,
     `Request: ${sanitizeDisplayText(method, 16)} ${sanitizeDisplayText(pathname, 256)}`,
+  ];
+  if (graphql && typeof graphql === 'object' && graphql.operationType) {
+    const opType = sanitizeDisplayText(graphql.operationType, 16);
+    const opName = graphql.operationName ? ` ${sanitizeDisplayText(graphql.operationName, 64)}` : '';
+    let fields = '(none)';
+    if (Array.isArray(graphql.rootFields) && graphql.rootFields.length > 0) {
+      const sanitized = graphql.rootFields.map((f) => sanitizeDisplayText(f, 64)).filter(Boolean);
+      const shown = sanitized.slice(0, 16);
+      const extra = sanitized.length - shown.length;
+      const suffix = extra > 0 ? ` (+${extra} more)` : '';
+      const maxPrefixLen = Math.max(16, 160 - suffix.length);
+      fields = sanitizeDisplayText(shown.join(', '), maxPrefixLen) + suffix;
+    }
+    lines.push(`GraphQL: ${opType}${opName} (${fields})`);
+  }
+  lines.push(
     `Query keys: ${safeKeys}`,
     `Body: ${bodyLine}`,
-  ];
+  );
   if (effectiveTtlSeconds > 0 && Array.isArray(cachePatterns) && cachePatterns.length > 0) {
     const scope = sanitizeDisplayText(cachePatterns.join(', '), 160);
     lines.push(`Cache scope if allowed: ${sanitizeDisplayText(method, 16)} ${scope} (${effectiveTtlSeconds}s)`);
@@ -358,7 +405,7 @@ export function createConfirmationManager({
     signal?.addEventListener('abort', forwardAbort, { once: true });
 
     try {
-      const cachePatterns = req.confirm.matchedPatterns.map((p) => p.pattern);
+      const cachePatterns = req.confirm.matchedPatterns.map((p) => p.display ?? p.pattern);
       const effectiveTtlSeconds = req.confirm.effectiveTtlSeconds ?? 0;
       const message = buildDialogMessage({
         bindingId: req.bindingId,
@@ -370,6 +417,7 @@ export function createConfirmationManager({
         contentType: req.contentType,
         cachePatterns,
         effectiveTtlSeconds,
+        graphql: req.graphql ?? null,
       });
 
       const res = await confirmImpl({
@@ -380,6 +428,7 @@ export function createConfirmationManager({
         queryKeys: req.queryKeys,
         bodyBytes: req.bodyBytes,
         contentType: req.contentType,
+        graphql: req.graphql ?? null,
         message,
         effectiveTtlSeconds,
         cachePatterns,
@@ -472,10 +521,13 @@ export function createConfirmationManager({
       return { ok: true, mode: null, outcome: null };
     }
     if (req.confirm.mode === 'notify') {
+      const gqlSuffix = req.graphql?.operationType === 'mutation' && Array.isArray(req.graphql.rootFields) && req.graphql.rootFields.length > 0
+        ? ` — ${sanitizeDisplayText(req.graphql.rootFields.join(', '), 96)}`
+        : '';
       const res = await sendNotification({
         title: 'skill-auth-proxy',
         subtitle: `${req.bindingId}: ${req.method}`,
-        message: `${req.origin}${req.pathname}`,
+        message: `${req.origin}${req.pathname}${gqlSuffix}`,
       });
       return { ok: true, mode: 'notify', outcome: res.outcome };
     }

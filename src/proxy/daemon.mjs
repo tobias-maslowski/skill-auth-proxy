@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import http from 'node:http';
 import { defaultPaths, findUnexpectedEnvKeys, validateSocketPath } from '../shared/runtime.mjs';
 import { SAP_PROTOCOL_VERSION, SAP_VERSION } from '../shared/version.mjs';
-import { createConfirmationManager } from './confirm.mjs';
+import { createConfirmationManager, mergeConfirmConfigs } from './confirm.mjs';
+import { evaluateGraphqlRequest, GraphqlPolicyError } from './graphql.mjs';
 import { loadRouterConfig, routeRequest } from './router.mjs';
 import { createVaultResolver, VaultError } from './vault.mjs';
 import { appendAuditLog, forwardUpstream, readRequestBody } from './forward.mjs';
@@ -181,7 +182,7 @@ export function createProxyServer({
 
       const declaredBody = Number(req.headers['content-length'] || 0) > 0 || req.headers['transfer-encoding'] !== undefined;
       let reqBody = (method === 'GET' || method === 'HEAD') && !declaredBody ? await readRequestBody(req, 1024) : Buffer.alloc(0);
-      const routed = routeRequest({ method, url, headers: req.headers, hasBody: declaredBody || reqBody.length > 0 }, state);
+      const routed = routeRequest({ method, url, headers: req.headers, rawHeaders: req.rawHeaders, hasBody: declaredBody || reqBody.length > 0 }, state);
       if (!routed.ok) {
         audit({
           bindingId: routed.bindingId ?? null,
@@ -207,8 +208,44 @@ export function createProxyServer({
         queryKeys: routed.queryKeys,
       };
 
+      let effectiveConfirm = routed.confirm;
+      let graphqlMeta = null;
+      if (routed.isGraphql) {
+        let gqlRes;
+        try {
+          gqlRes = evaluateGraphqlRequest(reqBody, routed.binding.policy.graphql);
+        } catch (err) {
+          const status = err instanceof GraphqlPolicyError ? err.status : 400;
+          const code = err instanceof GraphqlPolicyError ? err.code : 'graphql_error';
+          const remediation = err instanceof GraphqlPolicyError ? err.remediation : 'Check your GraphQL request payload.';
+          const gqlAudit = err instanceof GraphqlPolicyError && err.extra?.graphql ? { graphql: err.extra.graphql } : {};
+          audit({ ...baseAudit, ...gqlAudit, status, decision: 'deny', errorCode: code });
+          return sendProxyError(res, status, code, err.message, remediation);
+        }
+        reqBody = gqlRes.canonicalBody;
+        routed.forwardHeaders['content-type'] = 'application/json; charset=utf-8';
+        graphqlMeta = { ...gqlRes.auditInfo, rootFields: gqlRes.rootFields };
+        baseAudit.graphql = gqlRes.auditInfo;
+
+        const gqlPolicy = routed.binding.policy.graphql;
+        if (gqlRes.operationType === 'mutation' && gqlPolicy.confirmMutations) {
+          const gqlConfirm = gqlPolicy.confirmMutations === 'dialog'
+            ? {
+                mode: 'dialog',
+                matchedPatterns: gqlRes.rootFields.map((field) => ({
+                  pattern: `graphql-mut\0${routed.pathname}\0${field}`,
+                  display: `${routed.pathname}#mutation:${field}`,
+                  ttlSeconds: gqlPolicy.confirmTtlSeconds ?? 0,
+                })),
+                effectiveTtlSeconds: gqlPolicy.confirmTtlSeconds ?? 0,
+              }
+            : { mode: 'notify', matchedPatterns: [], effectiveTtlSeconds: 0 };
+          effectiveConfirm = mergeConfirmConfigs(routed.confirm, gqlConfirm);
+        }
+      }
+
       let confirmAudit = {};
-      if (routed.confirm) {
+      if (effectiveConfirm) {
         if (!res.writableEnded && (res.destroyed || res.closed || req.socket?.destroyed)) {
           reqAbort.abort('client_disconnected');
         }
@@ -221,7 +258,8 @@ export function createProxyServer({
             queryKeys: routed.queryKeys,
             bodyBytes: reqBody.length,
             contentType: routed.forwardHeaders['content-type'] ?? null,
-            confirm: routed.confirm,
+            confirm: effectiveConfirm,
+            graphql: graphqlMeta,
           },
           { signal: reqAbort.signal },
         );

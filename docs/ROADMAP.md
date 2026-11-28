@@ -114,12 +114,12 @@ To keep the security core small, auditable, and empirically verified (~2,300 LOC
 **Goal:** Safe read/write separation for GraphQL APIs (e.g., Linear, GitHub GraphQL) where all operations use `POST`.
 
 ### Deliverables
-- [ ] **Zero-Dependency GraphQL Lexer & Operation Classifier:**
-  - Reject GraphQL-over-GET, batched arrays, non-`application/json` content types, and request `Content-Encoding`.
-  - Parse comments, string literals, fragments, and multi-operation documents (`operationName` resolution) to distinguish `query` from `mutation` / `subscription`.
-- [ ] **JSON Re-Serialization & Trusted Documents Mode:**
+- [x] **Zero-Dependency GraphQL Lexer & Operation Classifier (`src/proxy/graphql.mjs`):**
+  - Reject GraphQL-over-GET (`405`), query-string GraphQL params (`400`), batched arrays (`400`), non-`application/json` or duplicate `Content-Type` (`415` via `req.rawHeaders`), request `Content-Encoding` (`415`), `extensions` APQ smuggling (`400`), lone surrogates (`\p{Cs}`), and `"__proto__"` keys in `variables`.
+  - Spec-compliant lexer & bounded executable-document parser handling comments, single-line & block strings (`\"""` vs `\\"""`), inline/named fragments ($O(V+E)$ iterative cycle & DAG validation), and multi-operation documents (`operationName` resolution) to distinguish `query` from `mutation` / `subscription` and block introspection (`__*` except `__typename`).
+- [x] **JSON Re-Serialization, Trusted Documents Mode, & Mutation Confirmation:**
   - Re-serialize validated JSON payloads (`JSON.stringify`) before forwarding to eliminate duplicate-key parser differentials.
-  - Support mutation root-field allowlists and SHA-256 `trusted-documents` mode.
+  - Support mutation root-field allowlists/denylists (`allowMutations`/`denyMutations`), pre-parse SHA-256 `trustedDocuments` mode, per-mutation-field macOS `confirmMutations` (`dialog`/`notify`) integration, whitelisted `audit.jsonl` GraphQL metadata, and `sap doctor` checks.
 
 ---
 

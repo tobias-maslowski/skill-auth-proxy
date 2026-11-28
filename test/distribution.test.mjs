@@ -259,8 +259,8 @@ test('Shared-daemon version skew: protocol_mismatch fails closed, newer daemon r
     await mockProxy.close();
     mockProxy = null;
 
-    // 2. Newer daemon (0.2.0, same protocolVersion 1) -> reused silently without restart
-    mockProxy = createProxyServer({ state, version: '0.2.0', protocolVersion: 1 });
+    // 2. Newer daemon (0.99.0, same protocolVersion 1) -> reused silently without restart
+    mockProxy = createProxyServer({ state, version: '0.99.0', protocolVersion: 1 });
     await mockProxy.listen(fx.socketPath);
     const reused = await ensureProxy({
       socketPath: fx.socketPath,
@@ -270,7 +270,7 @@ test('Shared-daemon version skew: protocol_mismatch fails closed, newer daemon r
       useServeSubcommand: true,
     });
     assert.equal(reused.pid, process.pid);
-    assert.equal(reused.version, '0.2.0');
+    assert.equal(reused.version, '0.99.0');
     await mockProxy.close();
     mockProxy = null;
 
@@ -349,8 +349,8 @@ test('router.mjs rejects unknown keys on top-level, binding, auth, and policy ob
   assert.throws(() => validateHostsConfig(c3), /Unknown key "extraAuth" in bindings\.gh\.auth/);
 
   const c4 = base();
-  c4.bindings.gh.policy.graphql = { allowMutations: false };
-  assert.throws(() => validateHostsConfig(c4), /Unknown key "graphql" in bindings\.gh\.policy/);
+  c4.bindings.gh.policy.futureFeature = { enabled: true };
+  assert.throws(() => validateHostsConfig(c4), /Unknown key "futureFeature" in bindings\.gh\.policy/);
 
   const c5 = base();
   c5.bindings.gh.policy.allow[0].extraRule = true;

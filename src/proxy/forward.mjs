@@ -183,6 +183,15 @@ export function appendAuditLog(auditPath, entry) {
     };
     if (entry.confirmMode !== undefined) record.confirmMode = entry.confirmMode;
     if (entry.confirmOutcome !== undefined) record.confirmOutcome = entry.confirmOutcome;
+    if (entry.graphql && typeof entry.graphql === 'object') {
+      record.graphql = {
+        operationType: entry.graphql.operationType ?? null,
+        operationName: entry.graphql.operationName ?? null,
+        rootFields: Array.isArray(entry.graphql.rootFields) ? entry.graphql.rootFields : [],
+        documentHash: entry.graphql.documentHash ?? null,
+        ...(Number.isInteger(entry.graphql.totalRootFields) ? { totalRootFields: entry.graphql.totalRootFields } : {}),
+      };
+    }
     fs.writeSync(fd, JSON.stringify(record) + '\n', undefined, 'utf8');
   } catch (err) {
     process.stderr.write(`audit_log_warning: ${err.message}\n`);

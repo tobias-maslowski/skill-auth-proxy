@@ -18,7 +18,7 @@ import {
   SAP_PROTOCOL_VERSION,
   SAP_VERSION,
 } from '../shared/version.mjs';
-import { loadRouterConfig } from '../proxy/router.mjs';
+import { evaluatePolicy, loadRouterConfig } from '../proxy/router.mjs';
 import { PROVIDERS, getProvider } from '../proxy/providers/index.mjs';
 
 const OS_ROOT_SYMLINKS = new Set(['/var', '/tmp']);
@@ -133,8 +133,27 @@ function detectConfirmUsage(loadedState) {
       if (r.confirm === 'dialog') hasDialog = true;
       else if (r.confirm === 'notify') hasNotify = true;
     }
+    if (b.policy.graphql?.confirmMutations === 'dialog') hasDialog = true;
+    else if (b.policy.graphql?.confirmMutations === 'notify') hasNotify = true;
   }
   return { hasDialog, hasNotify };
+}
+
+function findUnreachableGraphqlPaths(loadedState) {
+  const warnings = [];
+  for (const b of Object.values(loadedState.bindings)) {
+    const gql = b.policy.graphql;
+    if (!gql) continue;
+    for (const p of gql.paths) {
+      if (p.includes('*')) continue;
+      const trimmed = p.replace(/^\/|\/$/g, '');
+      const segs = trimmed === '' ? [] : trimmed.split('/');
+      if (!evaluatePolicy(b.policy, 'POST', segs).allowed) {
+        warnings.push(`Binding "${b.id}" policy.graphql.paths entry "${p}" is not allowed for POST by policy.allow`);
+      }
+    }
+  }
+  return warnings;
 }
 
 async function runUpstreamProbes(loadedState, requestedBindings, { fetchImpl = fetch, timeoutMs = 5_000 } = {}) {
@@ -236,6 +255,12 @@ export async function runDoctorChecks({
       })),
     };
   });
+  if (schemaOk && loadedState) {
+    const gqlWarnings = findUnreachableGraphqlPaths(loadedState);
+    if (gqlWarnings.length > 0) {
+      checks[checks.length - 1].warning = gqlWarnings.join('; ');
+    }
+  }
 
   if (loadedState) {
     for (const [providerId, providerCfg] of Object.entries(loadedState.providers)) {
