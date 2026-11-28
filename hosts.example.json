@@ -1,12 +1,16 @@
 {
-  "op": {
-    "account": "my.1password.com"
+  "providers": {
+    "1password": {
+      "account": "my.1password.com"
+    }
   },
   "bindings": {
     "github-personal": {
       "origin": "https://api.github.com",
-      "vault": "Private",
-      "itemId": "GitHub-PAT",
+      "secret": {
+        "vault": "Private",
+        "itemId": "GitHub-PAT"
+      },
       "secretTtlSeconds": 600,
       "auth": {
         "type": "bearer",

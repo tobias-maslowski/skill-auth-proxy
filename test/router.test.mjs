@@ -5,17 +5,17 @@ import {
   routeRequest,
   validateHostsConfig,
 } from '../src/proxy/router.mjs';
+import { PROVIDERS } from '../src/proxy/providers/index.mjs';
 
 const GH_HDR = { 'x-sap-origin': 'https://api.github.com' };
 
 function makeState(extraBindings = {}) {
   return validateHostsConfig({
-    op: { account: 'my.1password.com' },
+    providers: { '1password': { account: 'my.1password.com' } },
     bindings: {
       gh: {
         origin: 'https://api.github.com',
-        vault: 'Private',
-        itemId: 'GitHub-PAT',
+        secret: { vault: 'Private', itemId: 'GitHub-PAT' },
         auth: { type: 'bearer', field: 'token' },
         policy: {
           allow: [
@@ -29,8 +29,7 @@ function makeState(extraBindings = {}) {
       },
       api: {
         origin: 'https://api.example.com',
-        vault: 'Private',
-        itemId: 'Example-Key',
+        secret: { vault: 'Private', itemId: 'Example-Key' },
         auth: { type: 'header', headerName: 'X-API-Key', field: 'credential' },
         policy: {
           allow: [{ methods: ['GET'], paths: ['/v1/**'] }],
@@ -75,8 +74,7 @@ test('enforces X-SAP-Origin, X-SAP-Binding, unknown host, and 409 ambiguous_bind
   const state = makeState({
     'gh-work': {
       origin: 'https://api.github.com',
-      vault: 'Work',
-      itemId: 'GitHub-Work-PAT',
+      secret: { vault: 'Work', itemId: 'GitHub-Work-PAT' },
       auth: { type: 'bearer', field: 'token' },
       policy: { allow: [{ methods: ['GET'], paths: ['/user'] }] },
     },
@@ -137,7 +135,6 @@ test('enforces deny rules independent of trailing slash and full-path matching',
     assert.equal(res.ok, false);
     assert.equal(res.status, 403);
   }
-  // Subpath-scoped binding allows /v1/ping but denies /v2/ping
   const okV1 = routeRequest({ method: 'GET', url: '/v1/ping', headers: { 'x-sap-origin': 'https://api.example.com' } }, state);
   assert.equal(okV1.ok, true);
   assert.equal(okV1.upstreamUrl, 'https://api.example.com/v1/ping');
@@ -216,36 +213,72 @@ test('strips smuggling and x-sap-* headers and rejects smuggling query params (%
   assert.equal(qDenied.status, 403);
 });
 
-test('rejects legacy v0.1 keys (routeSources, basePath, ceiling), default, bad binding IDs, and malformed policy paths', () => {
+test('rejects legacy v0.1 & v0.1.1 keys, bad binding IDs, and malformed policy paths', () => {
+  const providers = { '1password': { account: 'my.1password.com' } };
   const baseBinding = {
     origin: 'https://api.github.com',
-    vault: 'Private',
-    itemId: 'item',
+    secret: { vault: 'Private', itemId: 'item' },
     auth: { type: 'bearer', field: 'token' },
     policy: { allow: [] },
   };
 
+  // v0.1 -> v0.1.1 guards
   assert.throws(
-    () => validateHostsConfig({ op: { account: 'my.1password.com' }, routeSources: [], bindings: {} }),
+    () => validateHostsConfig({ providers, routeSources: [], bindings: {} }),
     /routeSources was removed/,
   );
   assert.throws(
-    () => validateHostsConfig({ op: { account: 'my.1password.com' }, bindings: { gh: { ...baseBinding, basePath: '/v1' } } }),
+    () => validateHostsConfig({ providers, bindings: { gh: { ...baseBinding, basePath: '/v1' } } }),
     /basePath was removed/,
   );
   assert.throws(
-    () => validateHostsConfig({ op: { account: 'my.1password.com' }, bindings: { gh: { ...baseBinding, ceiling: { allow: [] } } } }),
+    () => validateHostsConfig({ providers, bindings: { gh: { ...baseBinding, ceiling: { allow: [] } } } }),
     /renamed to bindings\.gh\.policy/,
   );
   assert.throws(
-    () => validateHostsConfig({ op: { account: 'my.1password.com' }, bindings: { gh: { ...baseBinding, default: true } } }),
+    () => validateHostsConfig({ providers, bindings: { gh: { ...baseBinding, default: true } } }),
     /default is not supported/,
   );
+
+  // v0.1.1 -> v0.1.2 migration guards (with and without top-level op)
   assert.throws(
-    () => validateHostsConfig({ op: { account: 'my.1password.com' }, bindings: { '-bad': baseBinding } }),
+    () => validateHostsConfig({ op: { account: 'my.1password.com' }, bindings: {} }),
+    /replaced by "providers\.1password" in v0\.1\.2/,
+  );
+  assert.throws(
+    () =>
+      validateHostsConfig({
+        bindings: {
+          gh: {
+            origin: 'https://api.github.com',
+            account: 'my.1password.com',
+            vault: 'Private',
+            itemId: 'item',
+            auth: { type: 'bearer', field: 'token' },
+            policy: { allow: [] },
+          },
+        },
+      }),
+    /requires "providers".*v0\.1\.2/,
+  );
+  for (const legacyKey of ['vault', 'itemId', 'account']) {
+    assert.throws(
+      () => validateHostsConfig({ providers, bindings: { gh: { ...baseBinding, [legacyKey]: 'x' } } }),
+      new RegExp(`bindings\\.gh\\.${legacyKey} moved under bindings\\.gh\\.secret in v0\\.1\\.2`),
+    );
+  }
+  assert.throws(
+    () => validateHostsConfig({ providers, bindings: { gh: { ...baseBinding, provider: '1password' } } }),
+    /must be configured under bindings\.gh\.secret\.provider/,
+  );
+  assert.throws(() => validateHostsConfig({ providers: {}, bindings: {} }), /at least one provider/);
+
+  assert.throws(
+    () => validateHostsConfig({ providers, bindings: { '-bad': baseBinding } }),
     /Invalid binding id/,
   );
-  // Malformed deny/allow path patterns (full URL, query, \, %, ;, control chars) must fail closed
+
+  // Malformed deny/allow path patterns must fail closed
   for (const badPath of [
     'https://api.github.com/gists/**', '/gists?all=1', '/gists#frag', '/a//b', '/a/../b',
     'no-leading-slash', '/a\\b', '/a%2fb', '/a;b', '/a\x00b',
@@ -253,7 +286,7 @@ test('rejects legacy v0.1 keys (routeSources, basePath, ceiling), default, bad b
     assert.throws(
       () =>
         validateHostsConfig({
-          op: { account: 'my.1password.com' },
+          providers,
           bindings: { gh: { ...baseBinding, policy: { allow: [], deny: [badPath] } } },
         }),
       /invalid path pattern/,
@@ -262,38 +295,206 @@ test('rejects legacy v0.1 keys (routeSources, basePath, ceiling), default, bad b
     assert.throws(
       () =>
         validateHostsConfig({
-          op: { account: 'my.1password.com' },
+          providers,
           bindings: { gh: { ...baseBinding, policy: { allow: [{ methods: ['GET'], paths: [badPath] }] } } },
         }),
       /invalid path pattern/,
       `Expected rejection for allow path: ${badPath}`,
     );
   }
+
   // Non-string basic/header auth fields must fail closed at config load
   assert.throws(() =>
     validateHostsConfig({
-      op: { account: 'my.1password.com' },
+      providers,
       bindings: { gh: { ...baseBinding, auth: { type: 'basic', usernameField: 123, passwordField: 'pw' } } },
     }),
   );
   assert.throws(() =>
     validateHostsConfig({
-      op: { account: 'my.1password.com' },
+      providers,
       bindings: { gh: { ...baseBinding, auth: { type: 'header', headerName: 'X-Key', field: 'tok', prefix: {} } } },
     }),
   );
 });
 
+test('enforces single-provider defaulting, multi-provider ambiguity, null/empty guards, and prototype/unknown-key rejection', () => {
+  // Single provider defaults unambiguously + empty providers.1password: {} works with per-binding secret.account
+  const singleState = validateHostsConfig({
+    providers: { '1password': {} },
+    bindings: {
+      gh: {
+        origin: 'https://api.github.com',
+        secret: { account: 'my.1password.com', vault: 'Private', itemId: 'GitHub-PAT' },
+        auth: { type: 'bearer', field: 'token' },
+        policy: { allow: [{ methods: ['GET'], paths: ['/user'] }] },
+      },
+    },
+  });
+  assert.equal(singleState.bindings.gh.secret.provider, '1password');
+  assert.equal(singleState.bindings.gh.secret.account, 'my.1password.com');
+
+  // secret.provider: "" or null must NOT silently fall back to sole provider
+  for (const badProvider of ['', null, 123]) {
+    assert.throws(
+      () =>
+        validateHostsConfig({
+          providers: { '1password': { account: 'my.1password.com' } },
+          bindings: {
+            gh: {
+              origin: 'https://api.github.com',
+              secret: { provider: badProvider, vault: 'Private', itemId: 'GitHub-PAT' },
+              auth: { type: 'bearer', field: 'token' },
+              policy: { allow: [] },
+            },
+          },
+        }),
+      /secret\.provider must be a non-empty string/,
+    );
+  }
+
+  // secret.account: null must NOT fall back via ?? to providers.1password.account
+  assert.throws(
+    () =>
+      validateHostsConfig({
+        providers: { '1password': { account: 'my.1password.com' } },
+        bindings: {
+          gh: {
+            origin: 'https://api.github.com',
+            secret: { account: null, vault: 'Private', itemId: 'GitHub-PAT' },
+            auth: { type: 'bearer', field: 'token' },
+            policy: { allow: [] },
+          },
+        },
+      }),
+    /Invalid bindings\.gh\.secret\.account/,
+  );
+
+  // Unknown keys / typos in providers.1password and bindings.<id>.secret fail closed
+  assert.throws(
+    () => validateHostsConfig({ providers: { '1password': { accountt: 'typo' } }, bindings: {} }),
+    /unknown key "accountt"/,
+  );
+  assert.throws(
+    () =>
+      validateHostsConfig({
+        providers: { '1password': { account: 'my.1password.com' } },
+        bindings: {
+          gh: {
+            origin: 'https://api.github.com',
+            secret: { vault: 'Private', item_id: 'GitHub-PAT', itemId: 'GitHub-PAT' },
+            auth: { type: 'bearer', field: 'token' },
+            policy: { allow: [] },
+          },
+        },
+      }),
+    /unknown key "item_id"/,
+  );
+
+  // Prototype keys via JSON.parse fail closed
+  for (const badJson of [
+    '{"providers":{"__proto__":{}},"bindings":{}}',
+    '{"providers":{"constructor":{}},"bindings":{}}',
+    '{"providers":{"toString":{}},"bindings":{}}',
+    '{"providers":{"1password":{"__proto__":"x"}},"bindings":{}}',
+    '{"providers":{"1password":{"account":"a"}},"bindings":{"gh":{"origin":"https://api.github.com","secret":{"provider":"toString","vault":"v","itemId":"i"},"auth":{"type":"bearer","field":"token"},"policy":{"allow":[]}}}}',
+    '{"providers":{"1password":{"account":"a"}},"bindings":{"gh":{"origin":"https://api.github.com","secret":{"__proto__":"x","vault":"v","itemId":"i"},"auth":{"type":"bearer","field":"token"},"policy":{"allow":[]}}}}',
+  ]) {
+    assert.throws(() => validateHostsConfig(JSON.parse(badJson)), `Expected rejection for ${badJson}`);
+  }
+
+  // Multi-provider: omitting secret.provider fails closed; explicit secret.provider succeeds & receives auth context
+  let receivedAuthContext = null;
+  const mockRegistry = Object.assign(Object.create(null), PROVIDERS, {
+    mockvault: Object.freeze({
+      id: 'mockvault',
+      mayPromptUser: false,
+      validateProviderConfig(rawCfg) {
+        if (!rawCfg || typeof rawCfg !== 'object' || Array.isArray(rawCfg)) throw new Error('invalid');
+        return Object.freeze({});
+      },
+      validateSecretConfig(rawSecret, _providerCfg, _label, context) {
+        receivedAuthContext = context?.auth ?? null;
+        return Object.freeze({ provider: 'mockvault', key: rawSecret.key });
+      },
+      doctorCheck: () => ({ ok: true }),
+      getLockKeys: (s) => ({ authKey: null, itemKey: s.key }),
+      fetchItem: async () => ({ explicitOriginValues: [], fallbackUrls: [], fields: [] }),
+    }),
+  });
+
+  assert.throws(
+    () =>
+      validateHostsConfig(
+        {
+          providers: { '1password': { account: 'my.1password.com' }, mockvault: {} },
+          bindings: {
+            gh: {
+              origin: 'https://api.github.com',
+              secret: { vault: 'Private', itemId: 'GitHub-PAT' },
+              auth: { type: 'bearer', field: 'token' },
+              policy: { allow: [] },
+            },
+          },
+        },
+        { providers: mockRegistry },
+      ),
+    /Multiple providers configured.*specify bindings\.gh\.secret\.provider/,
+  );
+
+  const multiOk = validateHostsConfig(
+    {
+      providers: { '1password': { account: 'my.1password.com' }, mockvault: {} },
+      bindings: {
+        gh: {
+          origin: 'https://api.github.com',
+          secret: { provider: 'mockvault', key: 'k1' },
+          auth: { type: 'bearer', field: 'token' },
+          policy: { allow: [] },
+        },
+      },
+    },
+    { providers: mockRegistry },
+  );
+  assert.equal(multiOk.bindings.gh.secret.provider, 'mockvault');
+  assert.deepEqual(receivedAuthContext, { type: 'bearer', field: 'token' });
+
+  // Valid built-in provider referenced by binding but omitted from hosts.json providers block -> fails closed
+  assert.throws(
+    () =>
+      validateHostsConfig(
+        {
+          providers: { mockvault: {} },
+          bindings: {
+            gh: {
+              origin: 'https://api.github.com',
+              secret: { provider: '1password', vault: 'Private', itemId: 'GitHub-PAT' },
+              auth: { type: 'bearer', field: 'token' },
+              policy: { allow: [] },
+            },
+          },
+        },
+        { providers: mockRegistry },
+      ),
+    /is not configured under providers/,
+  );
+
+  // Non-object providers.<id> and providers.1password.account: null fail closed
+  for (const badProvCfg of [null, [], 'str', { account: null }]) {
+    assert.throws(() => validateHostsConfig({ providers: { '1password': badProvCfg }, bindings: {} }));
+  }
+});
+
 test('rejects CLI option injection, non-canonical origins, and x-sap-* auth/allowHeaders', () => {
-  assert.throws(() => validateHostsConfig({ op: { account: '--evil' }, bindings: {} }));
+  assert.throws(() => validateHostsConfig({ providers: { '1password': { account: '--evil' } }, bindings: {} }));
+  const providers = { '1password': { account: 'my.1password.com' } };
   assert.throws(() =>
     validateHostsConfig({
-      op: { account: 'my.1password.com' },
+      providers,
       bindings: {
         bad: {
           origin: 'http://api.github.com',
-          vault: 'Private',
-          itemId: 'item',
+          secret: { vault: 'Private', itemId: 'item' },
           auth: { type: 'bearer', field: 'token' },
           policy: { allow: [] },
         },
@@ -302,12 +503,11 @@ test('rejects CLI option injection, non-canonical origins, and x-sap-* auth/allo
   );
   assert.throws(() =>
     validateHostsConfig({
-      op: { account: 'my.1password.com' },
+      providers,
       bindings: {
         bad: {
           origin: 'https://api.github.com',
-          vault: '-Private',
-          itemId: 'item',
+          secret: { vault: '-Private', itemId: 'item' },
           auth: { type: 'bearer', field: 'token' },
           policy: { allow: [] },
         },
@@ -316,12 +516,11 @@ test('rejects CLI option injection, non-canonical origins, and x-sap-* auth/allo
   );
   assert.throws(() =>
     validateHostsConfig({
-      op: { account: 'my.1password.com' },
+      providers,
       bindings: {
         bad: {
           origin: 'https://api.github.com',
-          vault: 'Private',
-          itemId: 'item',
+          secret: { vault: 'Private', itemId: 'item' },
           auth: { type: 'header', headerName: 'X-SAP-Origin', field: 'token' },
           policy: { allow: [] },
         },
@@ -330,12 +529,11 @@ test('rejects CLI option injection, non-canonical origins, and x-sap-* auth/allo
   );
   assert.throws(() =>
     validateHostsConfig({
-      op: { account: 'my.1password.com' },
+      providers,
       bindings: {
         bad: {
           origin: 'https://api.github.com',
-          vault: 'Private',
-          itemId: 'item',
+          secret: { vault: 'Private', itemId: 'item' },
           auth: { type: 'bearer', field: 'token' },
           policy: { allow: [], allowHeaders: ['X-SAP-Custom'] },
         },

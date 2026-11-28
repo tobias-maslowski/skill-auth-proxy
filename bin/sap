@@ -1,13 +1,9 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
-import path from 'node:path';
 import {
   defaultPaths,
   probeHealth,
-  resolveSystemBinary,
   udsRequest,
-  validateSocketPath,
-  verifyPrivateFile,
 } from '../src/shared/runtime.mjs';
 
 const HTTP_VERBS = new Set(['get', 'head', 'post', 'put', 'patch', 'delete']);
@@ -79,33 +75,9 @@ async function stopDaemon(socketPath) {
 }
 
 async function runDoctor(socketPath, configPath) {
-  const { loadRouterConfig } = await import('../src/proxy/router.mjs');
-  const checks = [];
-  let ok = true;
-  const check = (name, fn) => {
-    try { checks.push({ name, ok: true, detail: fn() }); } catch (err) { ok = false; checks.push({ name, ok: false, error: err.message }); }
-  };
-
-  check('node_binary', () => resolveSystemBinary('node'));
-  check('op_binary', () => resolveSystemBinary('op'));
-  check('socket_path', () => {
-    if (!socketPath || !path.isAbsolute(socketPath)) throw new Error(`Socket path must be absolute: ${socketPath}`);
-    if (Buffer.byteLength(socketPath) > 103) throw new Error(`Socket path exceeds 103 bytes (${Buffer.byteLength(socketPath)}): ${socketPath}`);
-    if (!fs.existsSync(path.dirname(socketPath))) return { status: 'not_created_yet', path: socketPath };
-    return validateSocketPath(socketPath);
-  });
-  check('hosts_permissions', () => verifyPrivateFile(configPath));
-
-  check('config_schema', () => {
-    const state = loadRouterConfig(configPath, { verifyPermissions: false });
-    return {
-      bindings: Object.values(state.bindings).map((b) => ({ id: b.id, origin: b.origin })),
-    };
-  });
-
-  const health = await probeHealth(socketPath);
-  checks.push({ name: 'daemon', ok: Boolean(health?.ok), detail: health || 'stopped' });
-  return writeAndExit(process.stdout, JSON.stringify({ ok, checks }, null, 2) + '\n', ok ? 0 : 1);
+  const { runDoctorChecks } = await import('../src/cli/doctor.mjs');
+  const result = await runDoctorChecks({ socketPath, configPath });
+  return writeAndExit(process.stdout, JSON.stringify(result, null, 2) + '\n', result.ok ? 0 : 1);
 }
 
 async function ensureRunning(socketPath, defaults) {

@@ -70,11 +70,12 @@ It replaces fleets of stateful local `stdio` MCP servers and leaky `op run` shel
 
 ---
 
-## Key Security Controls (`v0.1.1` Core)
+## Key Security Controls (`v0.1.2` Core)
 
-1. **Unconditional Vault-Carried Origin Binding:**
-   - The proxy fetches credentials via `op item get <itemId> --vault <vaultId> --account <accountId> --format json --reveal`.
-   - It inspects the item's `sap_allowed_origin` custom field (failing closed if present and empty/malformed; falling back to `urls[].href` only when absent) and requires an exact canonical `https:` origin match (`https://api.github.com`) before injecting credentials. There is no config boolean to disable this check.
+1. **Pluggable Secret Providers & Unconditional Vault-Carried Origin Binding (`ADR-0003`):**
+   - Secret backends live in a closed static provider registry (`src/proxy/providers/`, shipping with `1password` built-in). `hosts.json` configures `providers.<id>` and per-binding `secret` blocks (defaulting only when a single provider is configured; failing closed on multi-provider ambiguity).
+   - The `1password` provider fetches credentials via `op item get <itemId> --vault <vaultId> --account <accountId> --format json --reveal` under centralized singleflight locking and a 45s timeout.
+   - `vault.mjs` unconditionally inspects the normalized item's stored `sap_allowed_origin` metadata (failing closed if present and empty/malformed; falling back to stored URLs without userinfo only when absent) and requires an exact canonical `https:` origin match (`https://api.github.com`) before injecting credentials. There is no config boolean to disable this check.
 2. **Host-Direct Routing & Policy Enforcement (`ADR-0002`):**
    - `~/.config/skill-auth-proxy/hosts.json` (`0600` in `0700` dir) defines each binding's single canonical `origin`, auth scheme (`bearer`, `basic`, `header`), and `policy` (`allow` & `deny` method + full upstream path rules).
    - Skills remain 100% standard `SKILL.md` files calling real `https://` URLs directly (zero `route.json` or proprietary frontmatter). When multiple bindings share an `origin`, `sap` fails closed with `409 ambiguous_binding` until `-b <bindingId>` is passed.
@@ -119,11 +120,12 @@ skill-auth-proxy/
 │   ├── ROADMAP.md                  # Phased delivery plan (v0.1 -> v0.5) & test corpus
 │   └── adr/
 │       ├── 0001-unix-socket-and-host-pinned-auth.md
-│       └── 0002-host-direct-routing.md
+│       ├── 0002-host-direct-routing.md
+│       └── 0003-pluggable-secret-providers.md
 ├── bin/
 │   └── sap                         # Zero-dependency Node.js UDS CLI client
 ├── src/
-│   ├── proxy/                      # Unix socket server, router, vault resolver, scrubber
+│   ├── proxy/                      # Unix socket server, router, vault resolver, providers/, scrubber
 │   └── cli/                        # Atomic lock launcher, healthcheck, unlock & doctor
 └── skills/                         # Standard progressive HTTP skills bundled with the plugin
     └── example-github/

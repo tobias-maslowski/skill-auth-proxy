@@ -51,19 +51,35 @@ To keep the security core small, auditable, and empirically verified (< 900 LOC 
 
 ---
 
-## Phase 2: `v0.2` — Out-of-Band Write Confirmation & Vault Diagnostics (`ADR-0003`)
+## Phase 1.2: `v0.1.2` — Pluggable Secret Provider Abstraction (`ADR-0003`)
+**Goal:** Decouple the proxy core, `hosts.json` schema, and `sap doctor` from hardcoded 1Password (`op`) assumptions via a closed static provider registry and normalized `VaultItem` contract—shipping with `1password` as the sole built-in provider while preserving 100% of `ADR-0001`/`ADR-0002` security invariants.
+
+### Deliverables
+- [x] **Closed Static Provider Registry & `1password` Adapter (`src/proxy/providers/`):**
+  - Built-in `Object.create(null)` provider registry (`src/proxy/providers/index.mjs`) with zero dynamic `import()` or user-supplied shell commands.
+  - `src/proxy/providers/1password.mjs` implementing `validateProviderConfig`, `validateSecretConfig`, `doctorCheck`, `getLockKeys`, `fetchItem`, and `originRemediation`, preserving empty/missing `sap_allowed_origin` values for fail-closed handling and sanitizing CLI timeout/error messages so `vault`/`itemId`/`account` never leak in HTTP 502 responses.
+- [x] **Centralized `vault.mjs` Security Boundary & Clean-Break `hosts.json` Schema (`src/proxy/vault.mjs`, `src/proxy/router.mjs`):**
+  - Clean break to `providers.<id>` + per-binding `secret` (unambiguously defaulting when exactly 1 provider is configured; failing closed when `> 1` providers are configured; explicit `v0.1.1 -> v0.1.2` migration guards; strict unknown-key and `!== undefined` validation).
+  - Centralized `${providerId}\0` singleflight lock namespacing, centralized 45s `AbortController` timeout, `strictRoot` forwarding for `v0.5`, unconditional userinfo rejection in `parseCanonicalHttpsOrigin`, and fail-closed `ambiguous_field` on duplicate matching credential fields.
+- [x] **Provider-Aware Diagnostics & Adversarial Tests (`bin/sap`, `src/proxy/server.mjs`, `test/`):**
+  - `sap doctor` dynamically checks configured providers instead of hardcoding `op`; `GET /__health` and `sap doctor` report `{ id, origin, provider }` without leaking secret coordinates.
+  - Adversarial tests covering `v0.1.1 -> v0.1.2` migration guards, multi-provider ambiguity, `null ??` and prototype-key rejection, empty `sap_allowed_origin` / userinfo `urls[]` / duplicate-field rejection, cross-provider lock isolation, centralized timeout unwinding, and sanitized `op` errors.
+
+---
+
+## Phase 2: `v0.2` — Out-of-Band Write Confirmation & Vault Diagnostics (`ADR-0004`)
 **Goal:** Add human-in-the-loop native macOS write confirmation dialogs and deep vault-linting diagnostics.
 
 ### Deliverables
 - [ ] **Native Write Confirmation (`confirm: "dialog" | "notify"`):**
   - Out-of-band macOS confirmation dialog (`osascript`) displaying binding, HTTP method, and canonical path before forwarding state-changing requests, with short-lived per-template approval caching.
-  - Pre-prompt notification banner before cold 1Password biometric requests so users can correlate TouchID prompts with binding intent.
+  - Pre-prompt notification banner before cold interactive/biometric provider requests (`provider.mayPromptUser === true`) so users can correlate TouchID/unlock prompts with binding intent.
 - [ ] **Enhanced `sap doctor` & `sap unlock --all`:**
-  - Verifies 1Password items have valid `sap_allowed_origin` / `urls[]` entries matching `hosts.json`, checks directory/file permissions and ancestor symlinks, and optionally probes upstream readiness.
+  - Verifies vault items across configured providers have valid `sap_allowed_origin` / URL entries matching `hosts.json`, checks directory/file permissions and ancestor symlinks, and optionally probes upstream readiness.
 
 ---
 
-## Phase 3: `v0.3` — GraphQL Policy & Trusted Documents (`ADR-0004`)
+## Phase 3: `v0.3` — GraphQL Policy & Trusted Documents (`ADR-0005`)
 **Goal:** Safe read/write separation for GraphQL APIs (e.g., Linear, GitHub GraphQL) where all operations use `POST`.
 
 ### Deliverables
@@ -76,7 +92,7 @@ To keep the security core small, auditable, and empirically verified (< 900 LOC 
 
 ---
 
-## Phase 4: `v0.4` — Human-Initiated OAuth 2.1 + PKCE & Device Grant (`ADR-0005`)
+## Phase 4: `v0.4` — Human-Initiated OAuth 2.1 + PKCE & Device Grant (`ADR-0006`)
 **Goal:** Support OAuth-only services without ever popping open unexpected browser windows from background agent requests.
 
 ### Deliverables
@@ -85,11 +101,11 @@ To keep the security core small, auditable, and empirically verified (< 900 LOC 
   - Ephemeral/fixed loopback listener bound strictly to literal `127.0.0.1` (never `localhost`), 256-bit single-use `state`, `S256` PKCE, RFC 9207 `iss` validation, and 120s hard close timeout.
   - RFC 8628 Device Authorization Grant fallback for headless/SSH environments.
 - [ ] **Vault-Backed Refresh Token Persistence & Singleflight Rotation:**
-  - Persist rotated refresh tokens back to 1Password with per-binding singleflight refresh locking.
+  - Add optional `writeItem` capability to secret providers (failing closed at config load if an OAuth binding targets a read-only provider) and persist rotated refresh tokens with per-binding singleflight refresh locking.
 
 ---
 
-## Phase 5: `v0.5` — Hardened Profile Installer & Declarative Cookie Sessions (`ADR-0006`)
+## Phase 5: `v0.5` — Hardened Profile Installer & Declarative Cookie Sessions (`ADR-0007`)
 **Goal:** Root-owned deployment profile + OS sandbox templates for T2 prompt-injection resistance, plus declarative cookie-jar sessions for legacy internal endpoints.
 
 ### Deliverables

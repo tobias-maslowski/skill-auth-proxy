@@ -53,7 +53,7 @@ test('E2E subprocess: real daemon + hosts.example.json + policy enforcement + au
     // 1. Spawn real clean-env daemon via ensureProxy
     const health = await ensureProxy({ socketPath, configPath, auditLogPath });
     assert.equal(health.ok, true);
-    assert.deepEqual(health.bindings, [{ id: 'github-personal', origin: 'https://api.github.com' }]);
+    assert.deepEqual(health.bindings, [{ id: 'github-personal', origin: 'https://api.github.com', provider: '1password' }]);
 
     // 2. sap status over real UDS
     const st = await runAsync(process.execPath, [SAP_BIN, '--socket', socketPath, 'status']);
@@ -142,19 +142,17 @@ test('E2E full pipeline: bin/sap -> proxy -> real HTTP gzip upstream across basi
   const { port } = upstream.address();
 
   const state = validateHostsConfig({
-    op: { account: 'my.1password.com' },
+    providers: { '1password': { account: 'my.1password.com' } },
     bindings: {
       svcBasic: {
         origin: 'https://basic.example.test',
-        vault: 'Private',
-        itemId: 'BasicItem',
+        secret: { vault: 'Private', itemId: 'BasicItem' },
         auth: { type: 'basic', usernameField: 'username', passwordField: 'password' },
         policy: { allow: [{ methods: ['POST'], paths: ['/items/*'] }], allowHeaders: ['X-Custom'] },
       },
       svcHeader: {
         origin: 'https://header.example.test',
-        vault: 'Private',
-        itemId: 'HeaderItem',
+        secret: { vault: 'Private', itemId: 'HeaderItem' },
         auth: { type: 'header', headerName: 'X-API-Key', field: 'credential', prefix: 'Key ' },
         policy: { allow: [{ methods: ['GET'], paths: ['/ping'] }] },
       },
@@ -162,22 +160,24 @@ test('E2E full pipeline: bin/sap -> proxy -> real HTTP gzip upstream across basi
   });
 
   const vault = createVaultResolver({
-    opExecutor: async (args) => {
-      if (args.includes('BasicItem')) {
+    executors: {
+      '1password': async (args) => {
+        if (args.includes('BasicItem')) {
+          return {
+            fields: [
+              { label: 'sap_allowed_origin', value: 'https://basic.example.test' },
+              { label: 'username', value: basicUser },
+              { label: 'password', value: basicPass },
+            ],
+          };
+        }
         return {
           fields: [
-            { label: 'sap_allowed_origin', value: 'https://basic.example.test' },
-            { label: 'username', value: basicUser },
-            { label: 'password', value: basicPass },
+            { label: 'sap_allowed_origin', value: 'https://header.example.test' },
+            { label: 'credential', value: apiKey },
           ],
         };
-      }
-      return {
-        fields: [
-          { label: 'sap_allowed_origin', value: 'https://header.example.test' },
-          { label: 'credential', value: apiKey },
-        ],
-      };
+      },
     },
   });
 

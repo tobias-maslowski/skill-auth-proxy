@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { verifyPrivateFile } from '../shared/runtime.mjs';
+import { PROVIDERS, getProvider } from './providers/index.mjs';
 
 export const ALLOWED_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']);
 export const FORBIDDEN_HEADERS = new Set([
@@ -56,12 +57,6 @@ export function assertCanonicalHttpsOrigin(raw, label = 'origin') {
   return u.origin;
 }
 
-function assertSafeOpArg(val, label) {
-  if (typeof val !== 'string' || !val || val.startsWith('-') || CONTROL_RE.test(val)) {
-    throw new Error(`Invalid ${label}: must be non-empty and not start with '-'`);
-  }
-}
-
 function assertStringArray(val, label) {
   if (!Array.isArray(val) || val.some((x) => typeof x !== 'string' || !x)) {
     throw new Error(`${label} must be an array of non-empty strings`);
@@ -110,15 +105,48 @@ function validatePolicy(policy, label) {
   return policy;
 }
 
-export function validateHostsConfig(rawConfig) {
+export function validateHostsConfig(rawConfig, { providers: registry = PROVIDERS } = {}) {
   if (!rawConfig || typeof rawConfig !== 'object' || Array.isArray(rawConfig)) {
     throw new Error('hosts.json must be a JSON object');
   }
   if (rawConfig.routeSources !== undefined) {
     throw new Error('hosts.json routeSources was removed in v0.1.1; remove routeSources and configure access in bindings.<id>.policy');
   }
-  const defaultAccount = rawConfig.op?.account;
-  if (defaultAccount !== undefined) assertSafeOpArg(defaultAccount, 'op.account');
+  if (rawConfig.op !== undefined) {
+    throw new Error('hosts.json top-level "op" was replaced by "providers.1password" in v0.1.2');
+  }
+
+  if (rawConfig.providers === undefined) {
+    const hasLegacyBindingSecret =
+      rawConfig.bindings &&
+      typeof rawConfig.bindings === 'object' &&
+      !Array.isArray(rawConfig.bindings) &&
+      Object.values(rawConfig.bindings).some(
+        (b) => b && typeof b === 'object' && !Array.isArray(b) && (b.vault !== undefined || b.itemId !== undefined || b.account !== undefined),
+      );
+    if (hasLegacyBindingSecret) {
+      throw new Error('hosts.json requires "providers" (e.g. providers.1password) and per-binding "secret" in v0.1.2; move vault/itemId/account under bindings.<id>.secret');
+    }
+    throw new Error('hosts.json requires non-empty providers object');
+  }
+  if (!rawConfig.providers || typeof rawConfig.providers !== 'object' || Array.isArray(rawConfig.providers)) {
+    throw new Error('hosts.json providers must be a JSON object');
+  }
+  const rawProviderEntries = Object.entries(rawConfig.providers);
+  if (rawProviderEntries.length === 0) {
+    throw new Error('hosts.json providers must configure at least one provider');
+  }
+
+  const normalizedProviders = Object.create(null);
+  for (const [providerId, rawProviderCfg] of rawProviderEntries) {
+    const provider = getProvider(providerId, registry);
+    if (!provider) {
+      throw new Error(`Unknown secret provider "${providerId}" in hosts.json providers`);
+    }
+    normalizedProviders[providerId] = provider.validateProviderConfig(rawProviderCfg, `providers.${providerId}`);
+  }
+  const configuredProviderIds = Object.keys(normalizedProviders);
+
   if (!rawConfig.bindings || typeof rawConfig.bindings !== 'object' || Array.isArray(rawConfig.bindings)) {
     throw new Error('hosts.json requires bindings object');
   }
@@ -138,15 +166,19 @@ export function validateHostsConfig(rawConfig) {
     if (b.default !== undefined) {
       throw new Error(`bindings.${id}.default is not supported; pass -b <bindingId> when multiple bindings share an origin`);
     }
+    for (const legacyKey of ['vault', 'itemId', 'account']) {
+      if (b[legacyKey] !== undefined) {
+        throw new Error(`bindings.${id}.${legacyKey} moved under bindings.${id}.secret in v0.1.2`);
+      }
+    }
+    if (b.provider !== undefined) {
+      throw new Error(`bindings.${id}.provider must be configured under bindings.${id}.secret.provider`);
+    }
 
     const origin = assertCanonicalHttpsOrigin(b.origin, `bindings.${id}.origin`);
-    const account = b.account ?? defaultAccount;
-    assertSafeOpArg(account, `bindings.${id}.account`);
-    assertSafeOpArg(b.vault, `bindings.${id}.vault`);
-    assertSafeOpArg(b.itemId, `bindings.${id}.itemId`);
 
     const auth = b.auth;
-    if (!auth || typeof auth !== 'object') throw new Error(`bindings.${id}.auth required`);
+    if (!auth || typeof auth !== 'object' || Array.isArray(auth)) throw new Error(`bindings.${id}.auth required`);
     let normalizedAuth;
     if (auth.type === 'bearer') {
       if (typeof auth.field !== 'string' || !auth.field || CONTROL_RE.test(auth.field)) {
@@ -173,6 +205,37 @@ export function validateHostsConfig(rawConfig) {
       throw new Error(`bindings.${id}.auth.type unsupported: ${auth.type}`);
     }
 
+    if (!b.secret || typeof b.secret !== 'object' || Array.isArray(b.secret)) {
+      throw new Error(`bindings.${id}.secret must be an object`);
+    }
+    let providerId;
+    if (b.secret.provider !== undefined) {
+      if (typeof b.secret.provider !== 'string' || !b.secret.provider) {
+        throw new Error(`bindings.${id}.secret.provider must be a non-empty string`);
+      }
+      if (!getProvider(b.secret.provider, registry)) {
+        throw new Error(`Unknown secret provider "${b.secret.provider}" in bindings.${id}.secret.provider`);
+      }
+      if (!Object.hasOwn(normalizedProviders, b.secret.provider)) {
+        throw new Error(`Secret provider "${b.secret.provider}" referenced by bindings.${id} is not configured under providers`);
+      }
+      providerId = b.secret.provider;
+    } else if (configuredProviderIds.length === 1) {
+      providerId = configuredProviderIds[0];
+    } else {
+      throw new Error(
+        `Multiple providers configured (${configuredProviderIds.slice().sort().join(', ')}); specify bindings.${id}.secret.provider`,
+      );
+    }
+
+    const provider = getProvider(providerId, registry);
+    const secret = provider.validateSecretConfig(
+      b.secret,
+      normalizedProviders[providerId],
+      `bindings.${id}.secret`,
+      { auth: Object.freeze({ ...normalizedAuth }) },
+    );
+
     const posInt = (v, def, name) => {
       if (v === undefined) return def;
       if (!Number.isInteger(v) || v <= 0) throw new Error(`bindings.${id}.${name} must be a positive integer`);
@@ -180,7 +243,9 @@ export function validateHostsConfig(rawConfig) {
     };
 
     bindings[id] = {
-      id, origin, account, vault: b.vault, itemId: b.itemId,
+      id,
+      origin,
+      secret,
       secretTtlSeconds: posInt(b.secretTtlSeconds, 600, 'secretTtlSeconds'),
       maxRequestBodyBytes: posInt(b.maxRequestBodyBytes, 2 * 1024 * 1024, 'maxRequestBodyBytes'),
       maxResponseBodyBytes: posInt(b.maxResponseBodyBytes, 10 * 1024 * 1024, 'maxResponseBodyBytes'),
@@ -188,12 +253,12 @@ export function validateHostsConfig(rawConfig) {
       policy: validatePolicy(b.policy, `bindings.${id}.policy`),
     };
   }
-  return { op: { account: defaultAccount }, bindings };
+  return { providers: normalizedProviders, bindings };
 }
 
-export function loadRouterConfig(configPath, { verifyPermissions = true } = {}) {
+export function loadRouterConfig(configPath, { verifyPermissions = true, providers = PROVIDERS } = {}) {
   if (verifyPermissions) verifyPrivateFile(configPath);
-  return validateHostsConfig(JSON.parse(fs.readFileSync(configPath, 'utf8')));
+  return validateHostsConfig(JSON.parse(fs.readFileSync(configPath, 'utf8')), { providers });
 }
 
 const splitPattern = (p) => {

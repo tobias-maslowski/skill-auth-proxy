@@ -61,7 +61,11 @@ export function createProxyServer({
           ok: true,
           pid: process.pid,
           uptimeMs: Date.now() - startedAt,
-          bindings: Object.values(state.bindings).map((b) => ({ id: b.id, origin: b.origin })),
+          bindings: Object.values(state.bindings).map((b) => ({
+            id: b.id,
+            origin: b.origin,
+            provider: b.secret.provider,
+          })),
         });
       }
 

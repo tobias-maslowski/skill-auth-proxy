@@ -29,12 +29,11 @@ function setupFixture() {
   fs.writeFileSync(
     configPath,
     JSON.stringify({
-      op: { account: 'my.1password.com' },
+      providers: { '1password': { account: 'my.1password.com' } },
       bindings: {
         gh: {
           origin: 'https://api.github.com',
-          vault: 'Private',
-          itemId: 'GitHub-PAT',
+          secret: { vault: 'Private', itemId: 'GitHub-PAT' },
           auth: { type: 'bearer', field: 'token' },
           policy: { allow: [{ methods: ['GET'], paths: ['/user'] }] },
         },

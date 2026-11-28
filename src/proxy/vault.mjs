@@ -1,7 +1,9 @@
-import { execFile } from 'node:child_process';
-import { buildCleanEnv, resolveSystemBinary } from '../shared/runtime.mjs';
+import { PROVIDERS, getProvider } from './providers/index.mjs';
+import { VaultError } from './vault-error.mjs';
 
-const OP_TIMEOUT_MS = 45_000;
+export { VaultError };
+
+const FETCH_TIMEOUT_MS = 45_000;
 const NEGATIVE_CACHE_MS = 30_000;
 const EVICT_401_WINDOW_MS = 60_000;
 
@@ -11,20 +13,31 @@ export function parseCanonicalHttpsOrigin(raw, { allowPath = false } = {}) {
   if (!trimmed) return null;
   let u;
   try { u = new URL(trimmed); } catch { return null; }
-  if (u.protocol !== 'https:' || !u.hostname || u.hostname.endsWith('.')) return null;
-  if (!allowPath && (u.username || u.password || u.pathname !== '/' || u.search || u.hash)) return null;
+  if (u.protocol !== 'https:' || !u.hostname || u.hostname.endsWith('.') || u.username || u.password) return null;
+  if (!allowPath && (u.pathname !== '/' || u.search || u.hash)) return null;
   return u.origin;
 }
 
-export function verifyVaultItemOrigin(item, expectedOrigin) {
-  const fields = Array.isArray(item?.fields) ? item.fields : [];
-  const originFields = fields.filter((f) => f && f.label === 'sap_allowed_origin');
-
-  if (originFields.length > 1) {
-    return { ok: false, reason: 'Multiple sap_allowed_origin fields found on 1Password item' };
+export function verifyVaultItemOrigin(vaultItem, expectedOrigin) {
+  if (
+    !vaultItem ||
+    typeof vaultItem !== 'object' ||
+    !Array.isArray(vaultItem.explicitOriginValues) ||
+    !Array.isArray(vaultItem.fallbackUrls)
+  ) {
+    return { ok: false, reason: 'Malformed vault item metadata' };
   }
-  if (originFields.length === 1) {
-    const raw = typeof originFields[0].value === 'string' ? originFields[0].value.trim() : '';
+
+  const { explicitOriginValues, fallbackUrls } = vaultItem;
+
+  if (explicitOriginValues.length > 1) {
+    return { ok: false, reason: 'Multiple sap_allowed_origin fields found on vault item' };
+  }
+  if (explicitOriginValues.length === 1) {
+    if (typeof explicitOriginValues[0] !== 'string') {
+      return { ok: false, reason: 'sap_allowed_origin field is invalid' };
+    }
+    const raw = explicitOriginValues[0].trim();
     if (!raw) return { ok: false, reason: 'sap_allowed_origin field is present but empty' };
     const tokens = raw.split(/[\s,]+/).filter(Boolean);
     const canonical = [];
@@ -39,58 +52,51 @@ export function verifyVaultItemOrigin(item, expectedOrigin) {
     return { ok: true, source: 'sap_allowed_origin' };
   }
 
-  const urls = Array.isArray(item?.urls) ? item.urls : [];
-  if (!urls.some((u) => parseCanonicalHttpsOrigin(u?.href, { allowPath: true }) === expectedOrigin)) {
-    return { ok: false, reason: `1Password item urls[] do not match binding origin ${expectedOrigin}` };
+  if (!fallbackUrls.some((href) => typeof href === 'string' && parseCanonicalHttpsOrigin(href, { allowPath: true }) === expectedOrigin)) {
+    return { ok: false, reason: `Vault item URLs do not match binding origin ${expectedOrigin}` };
   }
   return { ok: true, source: 'urls' };
 }
 
-export class VaultError extends Error {
-  constructor(code, message, status = 502, remediation = 'Check 1Password item and run: sap doctor') {
-    super(message);
-    this.code = code;
-    this.status = status;
-    this.remediation = remediation;
+function extractFieldValue(vaultItem, fieldName) {
+  const fields = Array.isArray(vaultItem?.fields) ? vaultItem.fields : [];
+  const matches = fields.filter((f) => f && (f.label === fieldName || f.id === fieldName));
+  if (matches.length > 1) {
+    throw new VaultError('ambiguous_field', `Multiple fields match "${fieldName}" in vault item`, 502);
   }
-}
-
-function extractFieldValue(item, fieldName) {
-  const fields = Array.isArray(item?.fields) ? item.fields : [];
-  const match = fields.find((f) => f && (f.label === fieldName || f.id === fieldName));
-  const value = typeof match?.value === 'string' ? match.value : '';
+  const value = typeof matches[0]?.value === 'string' ? matches[0].value : '';
   if (!value || value === '[concealed]') {
-    throw new VaultError('secret_missing', `Field "${fieldName}" is missing or concealed in 1Password item`, 502);
+    throw new VaultError('secret_missing', `Field "${fieldName}" is missing or concealed in vault item`, 502);
   }
   return value;
 }
 
-function extractBindingCredentials(item, binding) {
-  const originCheck = verifyVaultItemOrigin(item, binding.origin);
+function extractBindingCredentials(vaultItem, binding, provider) {
+  const originCheck = verifyVaultItemOrigin(vaultItem, binding.origin);
   if (!originCheck.ok) {
-    throw new VaultError(
-      'origin_mismatch',
-      originCheck.reason,
-      403,
-      `Set custom field sap_allowed_origin="${binding.origin}" on the 1Password item.`,
-    );
+    const remediation =
+      provider?.originRemediation?.(binding) ||
+      `Configure allowed origin "${binding.origin}" on the ${binding.secret.provider} vault item.`;
+    throw new VaultError('origin_mismatch', originCheck.reason, 403, remediation);
   }
   const assertLen = (s, lbl) => {
-    if (Buffer.byteLength(s, 'utf8') < 8) throw new VaultError('secret_too_short', `Secret "${lbl}" must be >= 8 bytes`, 502);
+    if (Buffer.byteLength(s, 'utf8') < 8) {
+      throw new VaultError('secret_too_short', `Secret "${lbl}" must be >= 8 bytes`, 502);
+    }
   };
   if (binding.auth.type === 'bearer') {
-    const token = extractFieldValue(item, binding.auth.field);
+    const token = extractFieldValue(vaultItem, binding.auth.field);
     assertLen(token, binding.auth.field);
     return { headerName: 'authorization', headerValue: `Bearer ${token}`, secrets: [token] };
   }
   if (binding.auth.type === 'basic') {
-    const user = extractFieldValue(item, binding.auth.usernameField);
-    const pass = extractFieldValue(item, binding.auth.passwordField);
+    const user = extractFieldValue(vaultItem, binding.auth.usernameField);
+    const pass = extractFieldValue(vaultItem, binding.auth.passwordField);
     assertLen(pass, binding.auth.passwordField);
     const composite = Buffer.from(`${user}:${pass}`, 'utf8').toString('base64');
     return { headerName: 'authorization', headerValue: `Basic ${composite}`, secrets: [pass, composite] };
   }
-  const val = extractFieldValue(item, binding.auth.field);
+  const val = extractFieldValue(vaultItem, binding.auth.field);
   assertLen(val, binding.auth.field);
   return {
     headerName: binding.auth.headerName.toLowerCase(),
@@ -99,52 +105,80 @@ function extractBindingCredentials(item, binding) {
   };
 }
 
-function defaultOpExecutor(args) {
-  return new Promise((resolve, reject) => {
-    let opBin;
-    try { opBin = resolveSystemBinary('op'); } catch (err) {
-      return reject(new VaultError('op_not_found', err.message, 502, 'Install 1Password CLI (op) in /opt/homebrew/bin or /usr/local/bin.'));
-    }
-    execFile(opBin, args, { env: buildCleanEnv(), timeout: OP_TIMEOUT_MS, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
-      if (err) {
-        const msg = (stderr || err.message || 'op failed').trim().slice(0, 200);
-        return reject(new VaultError('op_failed', `1Password CLI failed: ${msg}`, 502, 'Unlock 1Password Desktop App and run: sap unlock'));
-      }
-      try { resolve(JSON.parse(stdout)); } catch { reject(new VaultError('op_invalid_json', '1Password CLI returned invalid JSON', 502)); }
-    });
-  });
-}
-
-export function createVaultResolver({ opExecutor = defaultOpExecutor, now = () => Date.now() } = {}) {
+export function createVaultResolver({
+  providers = PROVIDERS,
+  executors = {},
+  strictRoot = false,
+  timeoutMs = FETCH_TIMEOUT_MS,
+  now = () => Date.now(),
+} = {}) {
   const positiveCache = new Map();
   const negativeCache = new Map();
-  const accountLocks = new Map();
+  const authLocks = new Map();
   const rawItemLocks = new Map();
   const last401Evict = new Map();
   let pendingLocks = 0;
 
   function fetchRawItem(binding) {
-    const itemKey = `${binding.account}\0${binding.vault}\0${binding.itemId}`;
+    const providerId = binding?.secret?.provider;
+    const provider = getProvider(providerId, providers);
+    if (!provider) {
+      return Promise.reject(new VaultError('unknown_provider', `Unknown secret provider: ${providerId}`, 502));
+    }
+
+    let rawKeys;
+    try {
+      rawKeys = provider.getLockKeys(binding.secret);
+    } catch (err) {
+      return Promise.reject(err instanceof VaultError ? err : new VaultError('vault_error', err.message, 502));
+    }
+    if (
+      !rawKeys ||
+      typeof rawKeys.itemKey !== 'string' ||
+      !rawKeys.itemKey ||
+      (rawKeys.authKey !== null && (typeof rawKeys.authKey !== 'string' || !rawKeys.authKey))
+    ) {
+      return Promise.reject(new VaultError('vault_error', `Provider "${providerId}" returned invalid lock keys`, 502));
+    }
+
+    const itemKey = `${providerId}\0${rawKeys.itemKey}`;
+    const authKey = rawKeys.authKey === null ? null : `${providerId}\0${rawKeys.authKey}`;
+
     if (rawItemLocks.has(itemKey)) return rawItemLocks.get(itemKey);
 
-    const prevAccount = accountLocks.get(binding.account) ?? Promise.resolve();
+    const prevAuth = authKey !== null ? (authLocks.get(authKey) ?? Promise.resolve()) : Promise.resolve();
+    const executor = executors && Object.hasOwn(executors, providerId) ? executors[providerId] : undefined;
+
     pendingLocks++;
-    const p = prevAccount
+    const p = prevAuth
       .catch(() => {})
-      .then(() =>
-        opExecutor(
-          ['item', 'get', binding.itemId, '--vault', binding.vault, '--account', binding.account, '--format', 'json', '--reveal'],
-          binding,
-        ),
-      )
+      .then(() => {
+        const controller = new AbortController();
+        let timer;
+        const timeoutPromise = new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            controller.abort();
+            reject(new VaultError('vault_timeout', `Secret provider "${providerId}" timed out after ${timeoutMs}ms`, 502));
+          }, timeoutMs);
+          timer.unref?.();
+        });
+        const fetchPromise = Promise.resolve().then(() =>
+          provider.fetchItem(binding.secret, { executor, signal: controller.signal, strictRoot }),
+        );
+        // Prevent unhandled rejection if timeoutPromise settles first
+        fetchPromise.catch(() => {});
+        return Promise.race([fetchPromise, timeoutPromise]).finally(() => {
+          clearTimeout(timer);
+        });
+      })
       .finally(() => {
         pendingLocks--;
         rawItemLocks.delete(itemKey);
-        if (accountLocks.get(binding.account) === chain) accountLocks.delete(binding.account);
+        if (authKey !== null && authLocks.get(authKey) === chain) authLocks.delete(authKey);
       });
 
     const chain = p.catch(() => {});
-    accountLocks.set(binding.account, chain);
+    if (authKey !== null) authLocks.set(authKey, chain);
     rawItemLocks.set(itemKey, p);
     return p;
   }
@@ -165,9 +199,10 @@ export function createVaultResolver({ opExecutor = defaultOpExecutor, now = () =
       if (neg) negativeCache.delete(cacheKey);
     }
 
+    const provider = getProvider(binding?.secret?.provider, providers);
     try {
-      const item = await fetchRawItem(binding);
-      const cred = extractBindingCredentials(item, binding);
+      const vaultItem = await fetchRawItem(binding);
+      const cred = extractBindingCredentials(vaultItem, binding, provider);
       positiveCache.set(cacheKey, { value: cred, expiresAt: now() + binding.secretTtlSeconds * 1000 });
       return cred;
     } catch (err) {
