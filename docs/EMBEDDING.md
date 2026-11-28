@@ -11,7 +11,7 @@ From `skill-auth-proxy`:
 ```bash
 npm run build
 # Emits:
-#   dist/sap.mjs         (executable, unminified ESM, zero runtime deps, Node >= 22)
+#   dist/sap.mjs         (executable, unminified ESM, zero runtime deps, Node >= 22.14)
 #   dist/sap.mjs.sha256  (reproducible checksum)
 ```
 
@@ -31,29 +31,51 @@ Create an executable wrapper at `scripts/sap` inside your consumer plugin:
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
+unset NODE_OPTIONS
 
-# Resolve this wrapper's canonical path (immune to CDPATH and symlinks)
-SELF_REAL="$(node -e 'const fs=require("node:fs"); console.log(fs.realpathSync(process.argv[1]))' "$0")"
-SCRIPT_DIR="$(dirname -- "$SELF_REAL")"
-
-# 1. Always prefer root-owned Hardened Profile binary if installed (v0.5+)
-if [[ -x /usr/local/bin/sap ]]; then
-  exec /usr/local/bin/sap "$@"
-fi
-
-# 2. Prefer a globally installed sap binary on PATH (never functions/aliases, never inside $PWD, never self)
-if global_sap="$(type -P sap 2>/dev/null || true)" && [[ -n "$global_sap" ]]; then
-  real_pwd="$(pwd -P)"
-  real_pwd_prefix="${real_pwd%/}/"
-  global_abs="$(node -e 'const path=require("node:path"); console.log(path.resolve(process.argv[1]))' "$global_sap" 2>/dev/null || true)"
-  real_sap="$(node -e 'const fs=require("node:fs"); console.log(fs.realpathSync(process.argv[1]))' "$global_sap" 2>/dev/null || true)"
-  if [[ -n "$global_abs" && -n "$real_sap" && "$global_abs" != "$real_pwd_prefix"* && "$real_sap" != "$real_pwd_prefix"* && "$real_sap" != "$SELF_REAL" ]]; then
-    exec "$real_sap" "$@"
+# 1. Resolve system node from hardcoded system directories (never caller $PATH)
+SYSTEM_NODE=""
+for cand in /opt/homebrew/bin/node /usr/local/bin/node /usr/bin/node; do
+  if [[ -f "$cand" && -x "$cand" ]]; then
+    SYSTEM_NODE="$cand"
+    break
   fi
+done
+if [[ -z "$SYSTEM_NODE" ]]; then
+  echo '{"error":"node_not_found","reason":"Trusted system node (>=22.14) not found in /opt/homebrew/bin, /usr/local/bin, or /usr/bin"}' >&2
+  exit 2
 fi
 
-# 3. Fall back to this plugin's vendored single-file runtime (anchored to SELF_REAL, never $PWD)
-exec "$SCRIPT_DIR/../vendor/sap.mjs" "$@"
+# 2. Resolve wrapper path and check for root-owned Hardened Profile /usr/local/bin/sap (v0.5+)
+RESOLVED="$("$SYSTEM_NODE" -e '
+const fs = require("node:fs");
+const path = require("node:path");
+const isRootSafe = (st) => st.uid === 0 && (st.mode & 0o022) === 0;
+const selfReal = fs.realpathSync(process.argv[1]);
+let hardened = "";
+try {
+  const dirSt = fs.lstatSync("/usr/local/bin");
+  const binSt = fs.lstatSync("/usr/local/bin/sap");
+  const realBin = fs.realpathSync("/usr/local/bin/sap");
+  const realSt = fs.lstatSync(realBin);
+  const realDirSt = fs.lstatSync(path.dirname(realBin));
+  if (
+    dirSt.isDirectory() && isRootSafe(dirSt) &&
+    (binSt.isSymbolicLink() ? binSt.uid === 0 : binSt.isFile() && isRootSafe(binSt)) &&
+    realSt.isFile() && (realSt.mode & 0o111) !== 0 && isRootSafe(realSt) &&
+    realDirSt.isDirectory() && isRootSafe(realDirSt)
+  ) {
+    hardened = realBin;
+  }
+} catch {}
+process.stdout.write(hardened || path.resolve(path.dirname(selfReal), "../vendor/sap.mjs"));
+' "$0")"
+
+if [[ "$RESOLVED" == *.mjs ]]; then
+  exec "$SYSTEM_NODE" "$RESOLVED" "$@"
+else
+  exec "$RESOLVED" "$@"
+fi
 ```
 
 Make it executable (`chmod 0755 scripts/sap`). Your plugin's `SKILL.md` files then call:
@@ -70,8 +92,9 @@ Make it executable (`chmod 0755 scripts/sap`). Your plugin's `SKILL.md` files th
 
 All `sap` instances on a user's machine share `~/.skill-auth-proxy/proxy.sock` and `~/.config/skill-auth-proxy/hosts.json`.
 
-- **Zero thrashing:** If Plugin A vendors `sap v0.1.3` and Plugin B vendors `sap v0.2.0`, the newer CLI automatically performs a one-way upward upgrade of the daemon (under `proxy.lock`, waiting for in-flight requests/prompts to finish), and the older CLI then silently reuses the newer daemon.
+- **Zero thrashing:** If Plugin A vendors `sap v0.1.4` and Plugin B vendors `sap v0.2.0`, the newer CLI automatically performs a one-way upward upgrade of the daemon (under `proxy.lock`, waiting for in-flight requests/prompts to finish), and the older CLI then silently reuses the newer daemon. Prerelease CLIs (e.g., `0.2.0-dev`) never auto-upgrade a stable release daemon.
 - **Fail-closed safety:** If a daemon uses an incompatible UDS `protocolVersion` or a `hosts.json` contains unknown policy fields from a newer version, `sap` fails closed with structured JSON on `stderr` and `0` bytes on `stdout`.
+- **Trust assumption:** In Standard Profile (`v0.1.x`), all installed plugins execute under the same user UID and are mutually trusted; in Hardened Profile (`v0.5`), the root-owned daemon cannot be terminated (`EPERM`) or replaced by user-owned plugin binaries.
 
 ---
 
@@ -82,7 +105,7 @@ Include a short `AUTH.md` (or README section) in your consumer plugin so colleag
 ````markdown
 ## Authentication Setup
 
-This plugin uses `sap` (bundled in `vendor/sap.mjs`, Node >= 22 required) to authenticate API calls via 1Password without exposing tokens to the agent environment.
+This plugin uses `sap` (bundled in `vendor/sap.mjs`, system Node >= 22.14 required) to authenticate API calls via 1Password without exposing tokens to the agent environment.
 
 ### 1. Ensure `~/.config/skill-auth-proxy/hosts.json` exists with private permissions
 ```bash

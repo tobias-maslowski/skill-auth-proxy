@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { verifyPrivateFile } from '../shared/runtime.mjs';
+import { CONTROL_RE, QUERY_VALUE_CONTROL_RE, verifyPrivateFile } from '../shared/runtime.mjs';
 import { PROVIDERS, getProvider } from './providers/index.mjs';
 
 export const ALLOWED_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']);
@@ -18,9 +18,9 @@ export const BLOCKED_QUERY_KEYS = new Set([
   '_method', 'access_token', 'api_key', 'apikey', 'token', 'key', 'private_token', 'client_secret', 'auth',
 ]);
 
-const CONTROL_RE = /[\x00-\x1F\x7F-\x9F\u2028\u2029]/;
-const BAD_SEGMENT_RE = /[\/\\;%\x00-\x1F\x7F-\x9F\u2028\u2029]/;
-const BAD_POLICY_PATH_RE = /[?#\\;%\x00-\x1F\x7F-\x9F\u2028\u2029]/;
+const BAD_SEGMENT_RE = /[\/\\;%\x00-\x1F\x7F-\x9F\u2028\u2029\p{Cf}\p{Cs}]/u;
+const BAD_POLICY_PATH_RE = /[?#\\;%\x00-\x1F\x7F-\x9F\u2028\u2029\p{Cf}\p{Cs}]/u;
+const asciiLower = (s) => s.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
 const BINDING_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const PCHAR_NO_SEMI = new Set(
@@ -309,9 +309,14 @@ function matchSegments(pat, segs) {
 }
 
 export function matchesPolicy(policy, method, segments) {
+  const lowerSegs = segments.map(asciiLower);
   for (const d of policy.deny ?? []) {
-    if (typeof d === 'string' && matchSegments(splitPattern(d), segments)) return false;
-    if (typeof d === 'object' && (!d.methods || d.methods.includes(method)) && d.paths.some((p) => matchSegments(splitPattern(p), segments))) {
+    if (typeof d === 'string' && matchSegments(splitPattern(d).map(asciiLower), lowerSegs)) return false;
+    if (
+      typeof d === 'object' &&
+      (!d.methods || d.methods.includes(method)) &&
+      d.paths.some((p) => matchSegments(splitPattern(p).map(asciiLower), lowerSegs))
+    ) {
       return false;
     }
   }
@@ -440,9 +445,9 @@ export function routeRequest({ method, url, headers = {}, hasBody = false }, sta
   const queryKeys = [];
   const policyQ = binding.policy.allowQueryParams ? new Set(binding.policy.allowQueryParams) : null;
   if (rawQuery !== '') {
-    if (CONTROL_RE.test(rawQuery)) return errRes(400, 'invalid_query', 'Control character in query string', 'Remove control characters.', meta);
+    if (QUERY_VALUE_CONTROL_RE.test(rawQuery)) return errRes(400, 'invalid_query', 'Control character in query string', 'Remove control characters.', meta);
     for (const [k, v] of new URLSearchParams(rawQuery).entries()) {
-      if (CONTROL_RE.test(k) || CONTROL_RE.test(v)) return errRes(400, 'invalid_query', 'Control character in query parameter', 'Remove control characters.', meta);
+      if (CONTROL_RE.test(k) || QUERY_VALUE_CONTROL_RE.test(v)) return errRes(400, 'invalid_query', 'Control character in query parameter', 'Remove control characters.', meta);
       if (BLOCKED_QUERY_KEYS.has(k.toLowerCase())) return errRes(400, 'forbidden_query_param', `Query parameter "${k}" is forbidden`, 'Remove auth/override query parameters.', meta);
       if (policyQ && !policyQ.has(k)) return errRes(403, 'query_param_denied', `Query parameter "${k}" not allowed by binding policy`, 'Update policy.allowQueryParams if needed.', meta);
       queryKeys.push(k);

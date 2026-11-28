@@ -5,6 +5,7 @@ import {
   defaultPaths,
   probeHealth,
   udsRequest,
+  validateExistingSocketPath,
 } from '../src/shared/runtime.mjs';
 import {
   checkDaemonCompatibility,
@@ -69,8 +70,10 @@ async function readStdin() {
 }
 
 async function stopDaemon(socketPath) {
+  const sock = validateExistingSocketPath(socketPath);
+  if (!sock.exists) return { existed: false, stopped: true };
   const health = await probeHealth(socketPath);
-  if (!health?.ok || !Number.isInteger(health.pid)) return { existed: false, stopped: true };
+  if (!health?.ok || !Number.isInteger(health.pid) || health.pid <= 0) return { existed: false, stopped: true };
   try { process.kill(health.pid, 'SIGTERM'); } catch (err) {
     if (err.code === 'ESRCH') return { existed: false, stopped: true };
     throw err;
@@ -99,7 +102,8 @@ async function ensureRunning(socketPath, defaults) {
 }
 
 async function sendWithAutoStart(opts, defaults) {
-  const health = await probeHealth(opts.socketPath);
+  const sock = validateExistingSocketPath(opts.socketPath);
+  const health = sock.exists ? await probeHealth(opts.socketPath) : null;
   if (!health?.ok) {
     await ensureRunning(opts.socketPath, defaults);
   } else {
@@ -195,7 +199,8 @@ async function main() {
     }
     if (cmd === 'doctor') return runDoctor(socketPath, defaults.configPath);
     if (cmd === 'status') {
-      const health = await probeHealth(socketPath);
+      const sock = validateExistingSocketPath(socketPath);
+      const health = sock.exists ? await probeHealth(socketPath) : null;
       if (health?.ok) return writeAndExit(process.stdout, JSON.stringify(health, null, 2) + '\n', 0);
       return exitErr({ error: 'proxy_stopped', reason: 'Proxy daemon is not running', socketPath }, 1);
     }

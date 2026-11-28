@@ -12,6 +12,8 @@ export const ALLOWED_ENV_KEYS = new Set(
 
 export const SYSTEM_BIN_DIRS = ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin'];
 export const MAX_SOCKET_PATH_BYTES = 103;
+export const CONTROL_RE = /[\x00-\x1F\x7F-\x9F\u2028\u2029\p{Cf}\p{Cs}]/u;
+export const QUERY_VALUE_CONTROL_RE = /[\x00-\x1F\x7F-\x9F\u2028\u2029\p{Cs}]/u;
 const CF_ENCODING_RE = /^0x[0-9A-Fa-f]+:0x[0-9A-Fa-f]+:0x[0-9A-Fa-f]+$/;
 
 export const currentUid = () => os.userInfo().uid;
@@ -179,6 +181,22 @@ export function validateSocketPath(sockPath, { createParent = false } = {}) {
   }
   verifyPrivateDir(path.dirname(sockPath), { create: createParent });
   return sockPath;
+}
+
+export function validateExistingSocketPath(sockPath) {
+  if (!sockPath || !path.isAbsolute(sockPath)) throw new Error(`Socket path must be absolute: ${sockPath}`);
+  if (Buffer.byteLength(sockPath) > MAX_SOCKET_PATH_BYTES) {
+    throw new Error(`Socket path exceeds ${MAX_SOCKET_PATH_BYTES} bytes (${Buffer.byteLength(sockPath)}): ${sockPath}`);
+  }
+  const parentDir = path.dirname(sockPath);
+  try {
+    fs.lstatSync(parentDir);
+  } catch (err) {
+    if (err.code === 'ENOENT') return { exists: false, socketPath: sockPath };
+    throw err;
+  }
+  validateSocketPath(sockPath);
+  return { exists: true, socketPath: sockPath };
 }
 
 export function udsRequest({ socketPath, method = 'GET', reqPath, headers = {}, body = null, timeoutMs = 80_000 }) {

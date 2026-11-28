@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   buildCleanEnv,
+  currentUid,
   defaultPaths,
   probeHealth,
   resolveSystemBinary,
@@ -31,21 +32,62 @@ function isPidAlive(pid) {
   try { process.kill(pid, 0); return true; } catch (err) { return err.code !== 'ESRCH'; }
 }
 
-function tryAtomicBreakStaleLock(lockDir) {
+function inspectLockState(dirPath, { staleMs, noOwnerGraceMs }) {
+  const ownerFile = path.join(dirPath, 'owner.json');
+  try {
+    const owner = JSON.parse(fs.readFileSync(ownerFile, 'utf8'));
+    const stale = !isPidAlive(owner.pid) || Date.now() - owner.startedAtMs > staleMs;
+    return { exists: true, hasOwner: true, owner, stale };
+  } catch {
+    try {
+      const st = fs.lstatSync(dirPath);
+      return { exists: true, hasOwner: false, owner: null, stale: Date.now() - st.mtimeMs > noOwnerGraceMs };
+    } catch {
+      return { exists: false, hasOwner: false, owner: null, stale: false };
+    }
+  }
+}
+
+// Note: POSIX rename() can overwrite an empty destination directory, so a narrow window
+// remains if a peer has just called mkdirSync(lockDir) and not yet written owner.json.
+function tryAtomicBreakStaleLock(lockDir, expected, opts) {
+  const preCheck = inspectLockState(lockDir, opts);
+  if (!preCheck.exists || !preCheck.stale) return false;
+  if (expected.hasOwner && preCheck.hasOwner && (preCheck.owner.pid !== expected.owner.pid || preCheck.owner.token !== expected.owner.token)) {
+    return false;
+  }
+
   const stalePath = `${lockDir}.stale.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
   try {
     fs.renameSync(lockDir, stalePath);
   } catch {
     return false;
   }
-  try { fs.rmSync(stalePath, { recursive: true, force: true }); } catch {}
-  return true;
+
+  const moved = inspectLockState(stalePath, opts);
+  const matchesObserved = expected.hasOwner
+    ? moved.hasOwner && moved.owner.pid === expected.owner.pid && moved.owner.token === expected.owner.token
+    : !moved.hasOwner && moved.stale;
+
+  if (matchesObserved || moved.stale) {
+    try { fs.rmSync(stalePath, { recursive: true, force: true }); } catch {}
+    return true;
+  }
+
+  // Fresh live owner appeared between check and rename; restore if lockDir is free, otherwise clean up.
+  try {
+    fs.renameSync(stalePath, lockDir);
+  } catch {
+    try { fs.rmSync(stalePath, { recursive: true, force: true }); } catch {}
+  }
+  return false;
 }
 
 export async function acquireLock(lockDir, { timeoutMs = 25_000, staleMs = 20_000, noOwnerGraceMs = 2_000 } = {}) {
   const ownerFile = path.join(lockDir, 'owner.json');
   const token = crypto.randomBytes(8).toString('hex');
   const deadline = Date.now() + timeoutMs;
+  const staleOpts = { staleMs, noOwnerGraceMs };
 
   while (Date.now() < deadline) {
     try {
@@ -63,18 +105,9 @@ export async function acquireLock(lockDir, { timeoutMs = 25_000, staleMs = 20_00
       };
     } catch (err) {
       if (err.code !== 'EEXIST') throw err;
-      let isStale = false;
-      try {
-        const owner = JSON.parse(fs.readFileSync(ownerFile, 'utf8'));
-        if (!isPidAlive(owner.pid) || Date.now() - owner.startedAtMs > staleMs) isStale = true;
-      } catch {
-        try {
-          if (Date.now() - fs.lstatSync(lockDir).mtimeMs > noOwnerGraceMs) isStale = true;
-        } catch {
-          continue;
-        }
-      }
-      if (isStale && tryAtomicBreakStaleLock(lockDir)) continue;
+      const state = inspectLockState(lockDir, staleOpts);
+      if (!state.exists) continue;
+      if (state.stale && tryAtomicBreakStaleLock(lockDir, state, staleOpts)) continue;
       await sleep(50);
     }
   }
@@ -94,7 +127,7 @@ async function waitForIdleAndStop(socketPath, health, { maxBusyWaitMs = 2000, ma
       current = health;
     }
   }
-  if (!Number.isInteger(current?.pid)) return { stopped: false, eperm: false };
+  if (!Number.isInteger(current?.pid) || current.pid <= 0) return { stopped: false, eperm: false };
   try {
     process.kill(current.pid, 'SIGTERM');
   } catch (err) {
@@ -115,6 +148,28 @@ function makeProtocolMismatchError(compat) {
     code: 'protocol_mismatch',
     remediation: compat.remediation,
   });
+}
+
+const MAX_ERR_LOG_BYTES = 1024 * 1024;
+const MAX_ERR_READ_BYTES = 64 * 1024;
+
+function readAppendedErrLog(errLogPath, startOffset) {
+  let fd;
+  try {
+    fd = fs.openSync(errLogPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) return '';
+    const offset = st.size >= startOffset ? startOffset : 0;
+    const len = Math.min(st.size - offset, MAX_ERR_READ_BYTES);
+    if (len <= 0) return '';
+    const buf = Buffer.alloc(len);
+    const bytesRead = fs.readSync(fd, buf, 0, len, offset);
+    return buf.subarray(0, bytesRead).toString('utf8').trim();
+  } catch {
+    return '';
+  } finally {
+    if (fd !== undefined) try { fs.closeSync(fd); } catch {}
+  }
 }
 
 export async function ensureProxy({
@@ -165,11 +220,24 @@ export async function ensureProxy({
       ? ['--disable-sigusr1', trustedEntry, '__serve', '--socket', socketPath, '--config', configPath, '--audit-log', auditLogPath]
       : ['--disable-sigusr1', trustedEntry, '--socket', socketPath, '--config', configPath, '--audit-log', auditLogPath];
 
-    const errLog = path.join(path.dirname(socketPath), `startup.${process.pid}.err`);
-    const errFd = fs.openSync(errLog, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | fs.constants.O_NOFOLLOW, 0o600);
+    const errLog = path.join(path.dirname(socketPath), 'daemon.err.log');
+    const errFlags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW;
+    const errFd = fs.openSync(errLog, errFlags, 0o600);
+    let startOffset = 0;
     let exited = false;
     let exitCode = null;
     try {
+      const errStat = fs.fstatSync(errFd);
+      if (!errStat.isFile() || errStat.uid !== currentUid()) {
+        throw new Error(`Untrusted daemon stderr log: ${errLog}`);
+      }
+      if ((errStat.mode & 0o777) !== 0o600) fs.fchmodSync(errFd, 0o600);
+      if (errStat.size > MAX_ERR_LOG_BYTES) {
+        fs.ftruncateSync(errFd, 0);
+        startOffset = 0;
+      } else {
+        startOffset = errStat.size;
+      }
       const child = spawn(bin, spawnArgs, {
         detached: true,
         stdio: ['ignore', 'ignore', errFd],
@@ -182,22 +250,18 @@ export async function ensureProxy({
       fs.closeSync(errFd);
     }
 
-    try {
-      const deadline = Date.now() + 5000;
-      while (Date.now() < deadline) {
-        const health = await probeHealth(socketPath, 500);
-        if (health?.ok) return health;
-        if (exited) {
-          const detail = fs.readFileSync(errLog, 'utf8').trim();
-          throw new Error(`Proxy exited immediately (code ${exitCode}): ${detail || 'no stderr'}`);
-        }
-        await sleep(40);
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const health = await probeHealth(socketPath, 500);
+      if (health?.ok) return health;
+      if (exited) {
+        const detail = readAppendedErrLog(errLog, startOffset);
+        throw new Error(`Proxy exited immediately (code ${exitCode}): ${detail || 'no stderr'}`);
       }
-      const detail = fs.readFileSync(errLog, 'utf8').trim();
-      throw new Error(`Proxy failed to become healthy at ${socketPath}${detail ? `: ${detail}` : ''}`);
-    } finally {
-      try { fs.unlinkSync(errLog); } catch {}
+      await sleep(40);
     }
+    const detail = readAppendedErrLog(errLog, startOffset);
+    throw new Error(`Proxy failed to become healthy at ${socketPath}${detail ? `: ${detail}` : ''}`);
   } finally {
     release();
   }

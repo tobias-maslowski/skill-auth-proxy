@@ -59,7 +59,7 @@ It replaces fleets of stateful local `stdio` MCP servers and leaky `op run` shel
 
 | Tier | Adversary / Execution Environment | Standard Profile (Unconfined User Shell) | Workspace-Sandboxed Agent + User Daemon | Hardened Profile (Root Install + Agent Sandbox) |
 | :--- | :--- | :--- | :--- | :--- |
-| **T0: Accidental Leakage** | Secrets leaking into LLM transcripts, `env`, logs, screenshots, or shared sessions | **Full Protection** (Secrets never enter agent env/stdout; responses are byte-scrubbed) | **Full Protection** | **Full Protection** |
+| **T0: Accidental Leakage** | Secrets leaking into LLM transcripts, `env`, logs, screenshots, or shared sessions | **Strong Protection** (Secrets never enter agent env/stdout; best-effort exact-form response byte-scrubbing) | **Strong Protection** | **Strong Protection** |
 | **T1: Host / Config Misdirection** | Human `hosts.json` typo or workspace-confined prompt injection trying to send a secret to an attacker host | **Protected against config typos** (Unconditional 1Password vault origin check) | **Protected** (Workspace-confined agent cannot edit `~/.config/skill-auth-proxy` or plugin code) | **Full Protection** |
 | **T2: Deliberate Same-UID Escape** | Unconfined shell actively editing user-owned daemon code or running `op` directly | **Not Protected** (Unconfined same-UID shell can edit user files or call `op`) | **Protected if sandbox blocks writes outside `$PWD`** | **Full Protection** (Root-owned code/config + OS sandbox allowing only UDS egress) |
 | **T3: Co-Tenant Same-UID Processes** | Unrelated local process (e.g., malicious `npm postinstall`) hitting the warm proxy socket | **Mitigated Window** (10m secret TTL, 15m idle exit, audit log, `v0.2` write dialogs) | **Mitigated Window** | **Protected** (Sandbox-scoped socket + native write confirmation) |
@@ -70,21 +70,21 @@ It replaces fleets of stateful local `stdio` MCP servers and leaky `op run` shel
 
 ---
 
-## Key Security Controls (`v0.1.3` Core)
+## Key Security Controls (`v0.1.4` Core)
 
 1. **Pluggable Secret Providers & Unconditional Vault-Carried Origin Binding (`ADR-0003`):**
    - Secret backends live in a closed static provider registry (`src/proxy/providers/`, shipping with `1password` built-in). `hosts.json` configures `providers.<id>` and per-binding `secret` blocks (defaulting only when a single provider is configured; failing closed on multi-provider ambiguity).
-   - The `1password` provider fetches credentials via `op item get <itemId> --vault <vaultId> --account <accountId> --format json --reveal` under centralized singleflight locking and a 45s timeout.
+   - The `1password` provider fetches credentials via `op item get <itemId> --vault <vaultId> --account <accountId> --format json --reveal` under centralized singleflight locking and a 45s timeout, mapping `op` failures to static safe messages so secret coordinates never leak.
    - `vault.mjs` unconditionally inspects the normalized item's stored `sap_allowed_origin` metadata (failing closed if present and empty/malformed; falling back to stored URLs without userinfo only when absent) and requires an exact canonical `https:` origin match (`https://api.github.com`) before injecting credentials. There is no config boolean to disable this check.
 2. **Host-Direct Routing & Policy Enforcement (`ADR-0002`):**
-   - `~/.config/skill-auth-proxy/hosts.json` (`0600` in `0700` dir) defines each binding's single canonical `origin`, auth scheme (`bearer`, `basic`, `header`), and `policy` (`allow` & `deny` method + full upstream path rules).
+   - `~/.config/skill-auth-proxy/hosts.json` (`0600` in `0700` dir) defines each binding's single canonical `origin`, auth scheme (`bearer`, `basic`, `header`), and `policy` (`allow` & ASCII case-insensitive `deny` method + full upstream path rules). *(Note: in the unconfined Standard Profile, `hosts.json` policy is advisory under T2; hard enforcement requires an OS workspace sandbox or `v0.5` Hardened Profile.)*
    - Skills remain 100% standard `SKILL.md` files calling real `https://` URLs directly (zero `route.json` or proprietary frontmatter). When multiple bindings share an `origin`, `sap` fails closed with `409 ambiguous_binding` until `-b <bindingId>` is passed.
 3. **Construct-Don't-Filter RFC 3986 Segment Builder & Closed Allowlists:**
-   - Enforces origin-form targets, strips single leading `/`, rejects `//`, decodes each path segment once, rejects `.`, `..`, `/ \ ; %`, and ASCII/C1 control chars (`0x00`–`0x1F`, `0x7F`–`0x9F`), and re-encodes segments with an RFC 3986 `pchar` encoder (minus `;`) preserving `:` and `@`.
-   - Enforces a closed HTTP method set (`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`), rejects bodies on `GET`/`HEAD`, rebuilds query strings via `URLSearchParams` (blocking auth/override keys), and strips an immutable forbidden-header set (`Authorization`, `Cookie`, `Host`, `X-HTTP-Method-Override`, `X-Original-URL`, `X-Rewrite-URL`, `Forwarded`, `Proxy-*`).
+   - Enforces origin-form targets, strips single leading `/`, rejects `//`, decodes each path segment once, rejects `.`, `..`, `/ \ ; %`, ASCII/C1 control chars (`0x00`–`0x1F`, `0x7F`–`0x9F`), Unicode format/bidi characters (`\p{Cf}`), and lone surrogates (`\p{Cs}`), and re-encodes segments with an RFC 3986 `pchar` encoder (minus `;`) preserving `:` and `@`.
+   - Enforces a closed HTTP method set (`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`), rejects bodies on `GET`/`HEAD`, rebuilds query strings via `URLSearchParams` (blocking auth/override keys), and strips an immutable forbidden-header set (`Authorization`, `Cookie`, `Host`, `X-HTTP-Method-Override`, `X-Original-URL`, `X-Rewrite-URL`, `Forwarded`, `Proxy-*`, `X-SAP-*`).
 4. **Comprehensive Byte-Level Secret Scrubbing & Decompression Safety:**
    - Uses `redirect: "manual"` and streams decompressed response chunks up to `maxResponseBodyBytes` (preventing gzip bombs), strips `Content-Encoding`, `Transfer-Encoding`, `Set-Cookie`, and `Set-Cookie2`, and recomputes `Content-Length`.
-   - Scrubs raw, standard `base64`, unpadded `base64url`, `encodeURIComponent`, JSON-escaped (`\/`, `\"`, `\\`, `\u0026`), and—for `basic` auth—the **composite `base64(user + ":" + pass)` wire credential** (preventing 3-byte base64 quantum shift bypasses).
+   - Scrubs raw, standard `base64`, unpadded `base64url`, `encodeURIComponent`, JSON-escaped (`\/`, `\"`, `\\`, `\u0026`), and—for `basic` auth—the **composite `base64(user + ":" + pass)` wire credential** (preventing 3-byte base64 quantum shift bypasses). *(Best-effort finite-encoding scrubbing: does not catch truncated, hashed, hex-encoded, or split echoes.)*
 5. **OS-Verified Allowlist Launch & `node:http` `sap` Client:**
    - Launched with an exact environment allowlist (`HOME`, `USER`, `LOGNAME`, `TMPDIR`, `LANG`, plus validated Linux `XDG_RUNTIME_DIR`) derived from `os.userInfo()` and OS-verified `TMPDIR` (never caller `$HOME`, `$TMPDIR`, or `$PATH`), runtime paths passed via `--socket`/`--config` CLI args, hardcoded system binary paths verified for non-group/world-writable ownership (`uid === 0 || uid === user`; strict `uid === 0` in `v0.5` Hardened), `--disable-sigusr1`, and atomic `fs.mkdirSync` locking.
    - `bin/sap` uses built-in `node:http` (`{ socketPath }`) rather than `curl`: on HTTP `>= 300`, it emits **0 bytes to `stdout`** and prints structured JSON to `stderr` (`upstream_redirect` with scrubbed `Location` on `3xx`; error + remediation on `>= 400`), causing `sap get ... | jq -e ...` to fail deterministically (`jq` exit `4`) even without outer-shell `pipefail`.
@@ -92,6 +92,8 @@ It replaces fleets of stateful local `stdio` MCP servers and leaky `op run` shel
 ---
 
 ## Quickstart
+
+> **Prerequisite:** A system-installed Node.js `>= 22.14.0` (or `>= 23.7.0`) in `/opt/homebrew/bin`, `/usr/local/bin`, or `/usr/bin` (e.g., `brew install node`). Version-manager shims (`nvm`, `volta`, `fnm`) are intentionally not used by the daemon.
 
 ```bash
 # 1. Create the private config dir (0700) and copy the example config (0600)

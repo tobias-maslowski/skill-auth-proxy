@@ -116,6 +116,12 @@ test('resolveSystemBinary finds system node and concurrent ensureProxy recovers 
     assert.equal(sockStat.isSocket(), true);
     assert.equal(sockStat.mode & 0o777, 0o600);
 
+    // Persistent daemon.err.log exists with 0600 permissions after healthy startup
+    const errLogPath = path.join(fx.runDir, 'daemon.err.log');
+    const errStat = fs.lstatSync(errLogPath);
+    assert.equal(errStat.isFile(), true);
+    assert.equal(errStat.mode & 0o777, 0o600);
+
     // SIGUSR1 immunity (--disable-sigusr1)
     process.kill(pid, 'SIGUSR1');
     await new Promise((r) => setTimeout(r, 150));
@@ -139,9 +145,14 @@ test('resolveSystemBinary finds system node and concurrent ensureProxy recovers 
   }
 });
 
-test('ensureProxy fails fast with real stderr when config is invalid', async () => {
+test('ensureProxy fails fast with real stderr when config is invalid and truncates oversized daemon.err.log', async () => {
   const fx = setupFixture();
   try {
+    // Seed an oversized (> 1 MiB) daemon.err.log to verify post-truncation offset reading
+    const errLogPath = path.join(fx.runDir, 'daemon.err.log');
+    fs.writeFileSync(errLogPath, 'X'.repeat(1024 * 1024 + 128), { mode: 0o600 });
+    fs.chmodSync(errLogPath, 0o600);
+
     fs.chmodSync(fx.configPath, 0o644); // Invalid permissions
     const start = Date.now();
     await assert.rejects(
@@ -149,6 +160,7 @@ test('ensureProxy fails fast with real stderr when config is invalid', async () 
       /mode 0600/,
     );
     assert.ok(Date.now() - start < 2000, 'Expected fast failure, not 5s timeout');
+    assert.ok(fs.lstatSync(errLogPath).size < 1024 * 1024, 'Oversized daemon.err.log must be truncated');
   } finally {
     fx.cleanup();
   }

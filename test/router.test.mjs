@@ -54,6 +54,9 @@ test('rejects URL traversal, parser-differential, and control-char attacks', () 
     '/repos/a/%7f/c',
     '/repos/a/%C2%85/c',
     '/repos/a/%E2%80%A8/c',
+    '/repos/a/b/pulls/1/merge%E2%80%8B',
+    '/repos/a/b/%E2%80%AEegrem',
+    '/repos/a/%EF%BB%BFb',
     '/repos/a//b',
     '/user//',
     '//evil.com/user',
@@ -130,11 +133,22 @@ test('enforces deny rules independent of trailing slash and full-path matching',
     assert.equal(res.ok, false, `Expected deny for ${url}`);
     assert.equal(res.status, 403);
   }
-  for (const url of ['/repos/org/repo/secret', '/repos/org/repo/secret/']) {
+  for (const url of ['/repos/org/repo/secret', '/repos/org/repo/secret/', '/repos/org/repo/SECRET', '/repos/a/b/pulls/1/MERGE']) {
     const res = routeRequest({ method: 'GET', url, headers: GH_HDR }, state);
-    assert.equal(res.ok, false);
+    assert.equal(res.ok, false, `Expected deny for ${url}`);
     assert.equal(res.status, 403);
   }
+  // Policy allow remains exact-case
+  const upperAllow = routeRequest({ method: 'GET', url: '/USER', headers: GH_HDR }, state);
+  assert.equal(upperAllow.ok, false);
+  assert.equal(upperAllow.status, 403);
+
+  // Query keys reject \p{Cf} (zero-width/bidi), while query values allow ZWNJ/ZWJ
+  const badQKey = routeRequest({ method: 'GET', url: '/user?per%E2%80%8B_page=1', headers: GH_HDR }, state);
+  assert.equal(badQKey.ok, false);
+  assert.equal(badQKey.status, 400);
+  const okZwjVal = routeRequest({ method: 'GET', url: '/user?state=ok%E2%80%8D%E2%80%8C', headers: GH_HDR }, state);
+  assert.equal(okZwjVal.ok, true);
   const okV1 = routeRequest({ method: 'GET', url: '/v1/ping', headers: { 'x-sap-origin': 'https://api.example.com' } }, state);
   assert.equal(okV1.ok, true);
   assert.equal(okV1.upstreamUrl, 'https://api.example.com/v1/ping');

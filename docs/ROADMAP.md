@@ -1,6 +1,6 @@
 # `skill-auth-proxy` (`sap`) Roadmap
 
-To keep the security core small, auditable, and empirically verified (< 900 LOC for `v0.1`), implementation is split into focused phases. Each phase past `v0.1` gets its own dedicated ADR before code is written.
+To keep the security core small, auditable, and empirically verified (~2,300 LOC across runtime `bin/` + `src/` in `v0.1.4`, zero runtime dependencies), implementation is split into focused phases. Each phase past `v0.1` gets its own dedicated ADR before code is written.
 
 ---
 
@@ -17,8 +17,8 @@ To keep the security core small, auditable, and empirically verified (< 900 LOC 
   - `op item get <itemId> --vault <vault> --account <account> --format json --reveal` with CLI option-injection guards (no leading `-`).
   - Unconditional verification that the item's `sap_allowed_origin` custom field (failing closed if present and empty/malformed; falling back to `urls[].href` only when absent) canonicalizes to `binding.origin` with strict `https:` scheme.
   - Two-level singleflight mutex (`account` + `account:vault:itemId`) with 45s timeout decoupled from client socket disconnect, 30s negative-cache backoff, and at-most-once `401` eviction per 60s window.
-- [x] **Construct-Don't-Filter Router & Conjunctive Policy Engine (`src/proxy/router.mjs`):**
-  - Trusted `~/.config/skill-auth-proxy/hosts.json` bindings (`origin`, `basePath`, `auth`, `ceiling`) and untrusted `route.json` discovery with runtime conjunctive evaluation (`evalCeiling(req) && evalRoute(req)`) and colliding-prefix quarantine (surfaced in `sap doctor`).
+- [x] **Construct-Don't-Filter Router & Policy Engine (`src/proxy/router.mjs`):**
+  - Trusted `~/.config/skill-auth-proxy/hosts.json` bindings (`origin`, `auth`, `policy`; *initial `v0.1` `route.json`/`basePath`/`ceiling`/quarantine design was superseded by `ADR-0002` in `v0.1.1`*).
   - Closed HTTP method allowlist (`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`), `GET`/`HEAD` body rejection, single-decode segment validator (rejecting `.`, `..`, `/ \ ; %`, ASCII/C1 controls, `U+2028`/`U+2029`), and RFC 3986 `pchar` segment encoder (minus `;`) preserving `:` and `@`.
   - `URLSearchParams` query rebuilding (case-insensitive auth/override denylist + optional `allowQueryParams`) and immutable forbidden header stripping.
 - [x] **Decompression-Safe Forwarder & Multi-Encoding Byte Scrubber (`src/proxy/forward.mjs`):**
@@ -81,6 +81,20 @@ To keep the security core small, auditable, and empirically verified (< 900 LOC 
   - Probe `/__health` before dispatch in `sendWithAutoStart()` with fail-closed `protocol_mismatch` and one-way upward auto-restart inside `proxy.lock` (waiting on `busy`, `EPERM`-safe for `v0.5`).
 - [x] **Bundle & Distribution Adversarial Tests (`test/`):**
   - Parameterize `SAP_BIN` (`npm run test:bundle` runs full suite against `dist/sap.mjs`), plus tests for `__serve` env/arg hardening, symlink + untrusted-dir rejection, version-skew/protocol-mismatch handling, router unknown-key guards, and bundle integrity.
+
+---
+
+## Phase 1.4: `v0.1.4` — Pre-`v0.2` Hardening & Hygiene Patch
+**Goal:** Close security, correctness, and diagnostic gaps surfaced during the final `v0.1.3` Carbon review before starting `v0.2`.
+
+### Deliverables
+- [x] **UDS Validation & Unicode/Case Policy Hardening (`bin/sap`, `src/cli/doctor.mjs`, `src/proxy/router.mjs`, `src/proxy/providers/1password.mjs`):**
+  - Validate existing socket parent directory (`0700`, no symlinks) in `bin/sap` before `probeHealth()`/`udsRequest()` and catch dangling symlinks in `sap doctor`.
+  - Reject Unicode `\p{Cf}` (bidi/zero-width) and `\p{Cs}` (lone surrogates) with `/u` regexes across paths, policy patterns, query keys, headers, and provider args (preserving ZWNJ/ZWJ in query values), and evaluate `policy.deny` with ASCII-only case-insensitivity.
+- [x] **Node `>= 22.14` Alignment, Wrapper Hardening, & SemVer 2.0 Prerelease Ordering (`package.json`, `docs/EMBEDDING.md`, `src/shared/version.mjs`):**
+  - Align `engines.node` (`>=22.14.0 <23.0.0 || >=23.7.0`), `esbuild` target, and `sap doctor` runtime version check; remove `$PATH`/`NODE_OPTIONS` trust from the `docs/EMBEDDING.md` wrapper; enforce SemVer 2.0 prerelease ordering and never auto-upgrade stable daemons to prerelease CLIs.
+- [x] **Sanitized `op` Errors, Lock Recovery, Persistent Daemon Stderr, & Upstream Diagnostics (`src/proxy/providers/1password.mjs`, `src/cli/ensure-proxy.mjs`, `src/proxy/forward.mjs`, `scripts/build.mjs`):**
+  - Replace raw `op` stderr interpolation with static safe error classes (zero coordinate leakage); harden `acquireLock` stale-lock break against `ENOTEMPTY` and no-owner races; persist capped `daemon.err.log`; surface scrubbed `upstream_timeout` / `err.cause.code`; append `-dirty` to bundle banner when git tree is dirty.
 
 ---
 

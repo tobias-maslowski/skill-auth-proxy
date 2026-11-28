@@ -401,17 +401,43 @@ test('defaultOpExecutor sanitizes empty-stderr errors, timeouts, invalid JSON, m
     );
   }
 
-  // 3. Non-empty stderr -> trimmed & truncated to 200 chars
-  const longStderr = '  ' + 'E'.repeat(250) + '\n';
+  // 3. Realistic op stderr messages are classified into static safe errors with zero coordinate leakage
+  const stderrCases = [
+    ['[ERROR] "SecretItem" isn\'t an item in the "SecretVault" vault for secret.1password.com\n', /item not found/i],
+    ['[ERROR] "SecretVault" isn\'t a vault in secret.1password.com\n', /vault not found/i],
+    ['[ERROR] "secret.1password.com" isn\'t an account shorthand\n', /account not found/i],
+    ['[ERROR] You are not currently signed in to secret.1password.com.\n', /not signed in/i],
+    ['[ERROR] authorization denied by 1Password Desktop App\n', /authorization failed/i],
+    ['[ERROR] more than one item matches "SecretItem" in "SecretVault"\n', /multiple items/i],
+    ['  ' + 'E'.repeat(250) + ' SecretItem SecretVault secret.1password.com\n', /1Password CLI failed \(code 1\)/],
+  ];
+  for (const [rawStderr, expectedRe] of stderrCases) {
+    await assert.rejects(
+      () =>
+        defaultOpExecutor(opArgs, {
+          resolveBinaryImpl: () => '/usr/local/bin/op',
+          execFileImpl: (_bin, _args, _opts, cb) => cb(Object.assign(new Error('ignored'), { code: 1 }), '', rawStderr),
+        }),
+      (err) => {
+        assert.equal(err.code, 'op_failed');
+        assert.match(err.message, expectedRe);
+        assertNoArgLeak(err.message);
+        return true;
+      },
+    );
+  }
+  // Killed/timeout with partial stderr still classifies as timeout without leaking coordinates
   await assert.rejects(
     () =>
       defaultOpExecutor(opArgs, {
         resolveBinaryImpl: () => '/usr/local/bin/op',
-        execFileImpl: (_bin, _args, _opts, cb) => cb(Object.assign(new Error('ignored'), { code: 1 }), '', longStderr),
+        execFileImpl: (_bin, _args, _opts, cb) =>
+          cb(Object.assign(new Error('killed'), { killed: true, signal: 'SIGTERM' }), '', '"SecretItem" in "SecretVault"'),
       }),
     (err) => {
       assert.equal(err.code, 'op_failed');
-      assert.equal(err.message, `1Password CLI failed: ${'E'.repeat(200)}`);
+      assert.equal(err.message, '1Password CLI timed out');
+      assertNoArgLeak(err.message);
       return true;
     },
   );

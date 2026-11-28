@@ -387,6 +387,22 @@ test('bin/sap host-direct routing, zero-stdout error contract, jq -e pipeline, a
     const emptyH = await runAsync(process.execPath, [SAP_BIN, '--socket', socketPath, 'get', 'https://api.github.com/ok', '-H', '']);
     assert.equal(emptyH.status, 2);
     assert.equal(JSON.parse(emptyH.stderr).error, 'invalid_header');
+
+    // Untrusted socket parent directory (non-0700 or symlink) must fail closed before probing /__health
+    const laxDir = path.join(base, 'lax');
+    fs.mkdirSync(laxDir, { mode: 0o755 });
+    fs.chmodSync(laxDir, 0o755);
+    const laxSock = path.join(laxDir, 'proxy.sock');
+    for (const args of [
+      ['--socket', laxSock, 'status'],
+      ['--socket', laxSock, 'stop'],
+      ['--socket', laxSock, 'get', 'https://api.github.com/ok'],
+    ]) {
+      const r = await runAsync(process.execPath, [SAP_BIN, ...args]);
+      assert.notEqual(r.status, 0);
+      assert.equal(r.stdout, '');
+      assert.match(r.stderr, /mode 0700/);
+    }
   } finally {
     await proxy.close();
     fs.rmSync(base, { recursive: true, force: true });
@@ -447,6 +463,20 @@ test('runDoctorChecks validates configured providers dynamically, handles bad pe
     fs.chmodSync(configPath, 0o600);
     const okRes = await runDoctorChecks({ socketPath, configPath, providers: mockProviders });
     assert.equal(okRes.ok, true);
+    const nodeCheck = okRes.checks.find((c) => c.name === 'node_binary');
+    assert.equal(nodeCheck.ok, true);
+    assert.match(nodeCheck.detail.version, /^\d+\.\d+\.\d+/);
+
+    // Dangling symlink at socket parent dir must fail socket_path check (not report not_created_yet)
+    const danglingLink = path.join(base, 'dangling-run');
+    fs.symlinkSync(path.join(base, 'does-not-exist'), danglingLink);
+    const danglingRes = await runDoctorChecks({
+      socketPath: path.join(danglingLink, 'proxy.sock'),
+      configPath,
+      providers: mockProviders,
+    });
+    assert.equal(danglingRes.ok, false);
+    assert.equal(danglingRes.checks.find((c) => c.name === 'socket_path').ok, false);
     const serialized = JSON.stringify(okRes);
     assert.equal(serialized.includes('secret-account.example'), false);
     assert.equal(serialized.includes('SecretVault'), false);

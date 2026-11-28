@@ -172,3 +172,47 @@ test('204 No Content omits Content-Length and HEAD preserves upstream Content-Le
   assert.equal(rHead.status, 200);
   assert.equal(rHead.headers['content-length'], '42');
 });
+
+test('forwardUpstream classifies timeout as 504 upstream_timeout and surfaces scrubbed cause.code', async () => {
+  const secret = 'tok_fetchErrSecret999';
+  const baseArgs = {
+    routed: { method: 'GET', upstreamUrl: 'https://example.test/x', forwardHeaders: {}, binding: { maxResponseBodyBytes: 1024 } },
+    cred: { headerName: 'authorization', headerValue: `Bearer ${secret}`, secrets: [secret] },
+  };
+
+  await assert.rejects(
+    () =>
+      forwardUpstream({
+        ...baseArgs,
+        timeoutMs: 30,
+        fetchImpl: (_url, { signal }) =>
+          new Promise((_, reject) => {
+            signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+          }),
+      }),
+    (err) => {
+      assert.equal(err.status, 504);
+      assert.equal(err.code, 'upstream_timeout');
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    () =>
+      forwardUpstream({
+        ...baseArgs,
+        fetchImpl: async () => {
+          const cause = Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
+          throw Object.assign(new Error(`fetch failed with ${secret}`), { cause });
+        },
+      }),
+    (err) => {
+      assert.equal(err.status, 502);
+      assert.equal(err.code, 'upstream_error');
+      assert.match(err.message, /ECONNREFUSED/);
+      assert.equal(err.message.includes(secret), false);
+      assert.match(err.message, /\[REDACTED\]/);
+      return true;
+    },
+  );
+});

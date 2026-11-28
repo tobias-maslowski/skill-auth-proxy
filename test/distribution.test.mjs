@@ -14,7 +14,9 @@ import {
 import {
   checkDaemonCompatibility,
   compareSemver,
+  isNodeVersionSupported,
   normalizeDaemonVersion,
+  parseSemver,
   SAP_PROTOCOL_VERSION,
   SAP_VERSION,
 } from '../src/shared/version.mjs';
@@ -86,15 +88,32 @@ test('SAP_VERSION matches package.json, semver comparison is integer-based, and 
 
   assert.equal(compareSemver('0.10.0', '0.2.0'), 1);
   assert.equal(compareSemver('0.2.0', '0.10.0'), -1);
-  assert.equal(compareSemver('0.1.3', '0.1.3'), 0);
+  assert.equal(compareSemver('0.1.4', '0.1.4'), 0);
+  // SemVer 2.0 prerelease ordering
+  assert.equal(compareSemver('0.2.0-dev', '0.2.0'), -1);
+  assert.equal(compareSemver('0.2.0', '0.2.0-dev'), 1);
+  assert.equal(compareSemver('0.2.0-rc.2', '0.2.0-rc.10'), -1);
+  assert.equal(compareSemver('0.2.0-1', '0.2.0-alpha'), -1);
+  assert.equal(compareSemver('0.2.0-alpha', '0.2.0-alpha.1'), -1);
+  assert.equal(parseSemver('0.2.0-'), null);
+  assert.equal(parseSemver('0.2.0-a..b'), null);
+
+  // Node version support floor (>=22.14.0 <23.0.0 || >=23.7.0)
+  assert.equal(isNodeVersionSupported('22.13.9'), false);
+  assert.equal(isNodeVersionSupported('22.14.0'), true);
+  assert.equal(isNodeVersionSupported('23.6.9'), false);
+  assert.equal(isNodeVersionSupported('23.7.0'), true);
+  assert.equal(isNodeVersionSupported('24.0.0'), true);
 
   assert.deepEqual(normalizeDaemonVersion({ ok: true }), { version: '0.1.2', protocolVersion: 1, invalidVersion: false });
-  assert.equal(checkDaemonCompatibility({ ok: true }, { cliVersion: '0.1.3' }).action, 'upgrade');
-  assert.equal(checkDaemonCompatibility({ version: '0.2.0', protocolVersion: 1 }, { cliVersion: '0.1.3' }).action, 'reuse');
-  assert.equal(checkDaemonCompatibility({ version: '0.2.0-rc.1', protocolVersion: 1 }, { cliVersion: '0.1.3' }).action, 'reuse');
-  assert.equal(checkDaemonCompatibility({ version: 'not-a-semver', protocolVersion: 1 }, { cliVersion: '0.1.3' }).action, 'protocol_mismatch');
-  assert.equal(checkDaemonCompatibility({ version: '0.1.3', protocolVersion: 2 }, { cliVersion: '0.1.3', cliProtocolVersion: 1 }).action, 'protocol_mismatch');
-  assert.equal(checkDaemonCompatibility({ version: '0.1.3', protocolVersion: 1 }, { cliVersion: '0.2.0', cliProtocolVersion: 2 }).action, 'protocol_mismatch');
+  assert.equal(checkDaemonCompatibility({ ok: true }, { cliVersion: '0.1.4' }).action, 'upgrade');
+  assert.equal(checkDaemonCompatibility({ version: '0.2.0', protocolVersion: 1 }, { cliVersion: '0.1.4' }).action, 'reuse');
+  assert.equal(checkDaemonCompatibility({ version: '0.2.0-rc.1', protocolVersion: 1 }, { cliVersion: '0.1.4' }).action, 'reuse');
+  // Prerelease CLI must never auto-upgrade a stable release daemon
+  assert.equal(checkDaemonCompatibility({ version: '0.1.4', protocolVersion: 1 }, { cliVersion: '0.2.0-dev' }).action, 'reuse');
+  assert.equal(checkDaemonCompatibility({ version: 'not-a-semver', protocolVersion: 1 }, { cliVersion: '0.1.4' }).action, 'protocol_mismatch');
+  assert.equal(checkDaemonCompatibility({ version: '0.1.4', protocolVersion: 2 }, { cliVersion: '0.1.4', cliProtocolVersion: 1 }).action, 'protocol_mismatch');
+  assert.equal(checkDaemonCompatibility({ version: '0.1.4', protocolVersion: 1 }, { cliVersion: '0.2.0', cliProtocolVersion: 2 }).action, 'protocol_mismatch');
 
   for (const args of [['--version'], ['-V'], ['version']]) {
     const r = await runAsync(process.execPath, [SAP_BIN, ...args]);
@@ -569,10 +588,14 @@ test('SAP_BIN subprocess sendWithAutoStart upgrades legacy v0.1.2 daemon and sap
   }
 });
 
-test('dist/sap.mjs bundle integrity (byte-0 shebang, sha256 match, no dynamic imports or CJS shims)', () => {
+test('dist/sap.mjs bundle integrity (byte-0 shebang, sha256 match, no dynamic imports or CJS shims)', (t) => {
   const bundlePath = path.join(ROOT, 'dist/sap.mjs');
   const shaPath = path.join(ROOT, 'dist/sap.mjs.sha256');
-  if (!fs.existsSync(bundlePath)) return;
+  if (!fs.existsSync(bundlePath)) {
+    if (process.env.SAP_BIN) assert.fail(`Expected built bundle at ${bundlePath} when SAP_BIN is set`);
+    t.skip('dist/sap.mjs not built; run npm run test:bundle');
+    return;
+  }
 
   const content = fs.readFileSync(bundlePath, 'utf8');
   assert.ok(content.startsWith('#!/usr/bin/env node\n'), 'Bundle must start with #!/usr/bin/env node\\n at byte 0');

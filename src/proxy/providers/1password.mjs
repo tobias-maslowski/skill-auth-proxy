@@ -1,12 +1,61 @@
 import { execFile } from 'node:child_process';
-import { buildCleanEnv, resolveSystemBinary } from '../../shared/runtime.mjs';
+import { buildCleanEnv, CONTROL_RE, resolveSystemBinary } from '../../shared/runtime.mjs';
 import { VaultError } from '../vault-error.mjs';
 
 const OP_BIN = 'op';
 const OP_TIMEOUT_MS = 45_000;
-const CONTROL_RE = /[\x00-\x1F\x7F-\x9F\u2028\u2029]/;
 const ALLOWED_PROVIDER_KEYS = new Set(['account']);
 const ALLOWED_SECRET_KEYS = new Set(['provider', 'account', 'vault', 'itemId']);
+
+function classifyOpError(err, stderr) {
+  if (err.code === 'ABORT_ERR' || err.killed || err.signal === 'SIGTERM') {
+    return {
+      message: '1Password CLI timed out',
+      remediation: 'Unlock 1Password Desktop App and run: sap unlock',
+    };
+  }
+  const lower = typeof stderr === 'string' ? stderr.toLowerCase() : '';
+  if (/more than one item|multiple items/.test(lower)) {
+    return {
+      message: '1Password CLI matched multiple items for the configured identifier',
+      remediation: 'Use the unique 1Password item UUID in hosts.json.',
+    };
+  }
+  if (/isn't an item|item .*not found/.test(lower)) {
+    return {
+      message: '1Password item not found in configured vault',
+      remediation: 'Verify the configured 1Password itemId and vault in hosts.json.',
+    };
+  }
+  if (/isn't a vault|vault .*not found/.test(lower)) {
+    return {
+      message: '1Password vault not found',
+      remediation: 'Verify the configured 1Password vault in hosts.json.',
+    };
+  }
+  if (/isn't an account|account .*not found|no account|shorthand/.test(lower)) {
+    return {
+      message: '1Password account not found',
+      remediation: 'Verify the configured 1Password account in hosts.json.',
+    };
+  }
+  if (/not (?:currently )?signed in|sign in|no active session|session expired|account is not signed in/.test(lower)) {
+    return {
+      message: '1Password CLI is not signed in',
+      remediation: 'Unlock 1Password Desktop App or sign in, then run: sap unlock',
+    };
+  }
+  if (/desktop app|could not connect|biometric|authorization|cancelled|canceled|denied|touch id/.test(lower)) {
+    return {
+      message: '1Password Desktop App authorization failed or was cancelled',
+      remediation: 'Unlock 1Password Desktop App and approve the prompt, then run: sap unlock',
+    };
+  }
+  return {
+    message: `1Password CLI failed (code ${err.code ?? 'unknown'})`,
+    remediation: 'Unlock 1Password Desktop App and run: sap unlock',
+  };
+}
 
 function assertPlainObject(val, label) {
   if (!val || typeof val !== 'object' || Array.isArray(val)) {
@@ -53,15 +102,8 @@ export function defaultOpExecutor(
       { env: buildCleanEnv(), timeout: OP_TIMEOUT_MS, maxBuffer: 1024 * 1024, signal },
       (err, stdout, stderr) => {
         if (err) {
-          const stderrMsg = typeof stderr === 'string' ? stderr.trim().slice(0, 200) : '';
-          const message = stderrMsg
-            ? `1Password CLI failed: ${stderrMsg}`
-            : err.code === 'ABORT_ERR' || err.killed
-              ? '1Password CLI timed out'
-              : `1Password CLI failed (code ${err.code ?? 'unknown'})`;
-          return reject(
-            new VaultError('op_failed', message, 502, 'Unlock 1Password Desktop App and run: sap unlock'),
-          );
+          const { message, remediation } = classifyOpError(err, stderr);
+          return reject(new VaultError('op_failed', message, 502, remediation));
         }
         try {
           resolve(JSON.parse(stdout));

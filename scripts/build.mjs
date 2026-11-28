@@ -15,7 +15,9 @@ if (pkg.version !== SAP_VERSION) {
 
 let gitSha = 'unknown';
 try {
-  gitSha = execFileSync('git', ['rev-parse', '--short=12', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).trim();
+  const sha = execFileSync('git', ['rev-parse', '--short=12', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).trim();
+  const dirty = execFileSync('git', ['status', '--porcelain'], { cwd: ROOT, encoding: 'utf8' }).trim();
+  if (sha) gitSha = dirty ? `${sha}-dirty` : sha;
 } catch {}
 
 const result = await esbuild.build({
@@ -23,7 +25,7 @@ const result = await esbuild.build({
   bundle: true,
   platform: 'node',
   format: 'esm',
-  target: 'node22',
+  target: 'node22.14',
   minify: false,
   write: false,
   define: {
@@ -44,7 +46,7 @@ if (!code.startsWith(shebang)) {
 const banner = [
   '// skill-auth-proxy (sap) — Single-file self-contained Node.js ESM bundle',
   `// Version: ${SAP_VERSION} (protocol v${SAP_PROTOCOL_VERSION}, source: ${gitSha})`,
-  '// Zero runtime dependencies; Node >= 22 built-ins only; intentionally unminified for security auditability.',
+  '// Zero runtime dependencies; Node >= 22.14 built-ins only; intentionally unminified for security auditability.',
   '',
 ].join('\n');
 

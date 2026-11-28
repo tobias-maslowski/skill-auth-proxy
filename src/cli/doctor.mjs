@@ -1,12 +1,16 @@
-import fs from 'node:fs';
-import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import {
   probeHealth,
   resolveSystemBinary,
-  validateSocketPath,
+  validateExistingSocketPath,
   verifyPrivateFile,
 } from '../shared/runtime.mjs';
-import { checkDaemonCompatibility, SAP_PROTOCOL_VERSION, SAP_VERSION } from '../shared/version.mjs';
+import {
+  checkDaemonCompatibility,
+  isNodeVersionSupported,
+  SAP_PROTOCOL_VERSION,
+  SAP_VERSION,
+} from '../shared/version.mjs';
 import { loadRouterConfig } from '../proxy/router.mjs';
 import { PROVIDERS, getProvider } from '../proxy/providers/index.mjs';
 
@@ -22,14 +26,26 @@ export async function runDoctorChecks({ socketPath, configPath, providers = PROV
     }
   };
 
-  check('node_binary', () => resolveSystemBinary('node'));
-  check('socket_path', () => {
-    if (!socketPath || !path.isAbsolute(socketPath)) throw new Error(`Socket path must be absolute: ${socketPath}`);
-    if (Buffer.byteLength(socketPath) > 103) {
-      throw new Error(`Socket path exceeds 103 bytes (${Buffer.byteLength(socketPath)}): ${socketPath}`);
+  check('node_binary', () => {
+    const binary = resolveSystemBinary('node');
+    const version = execFileSync(binary, ['-p', 'process.versions.node'], {
+      env: {},
+      encoding: 'utf8',
+      timeout: 2000,
+    }).trim();
+    if (!isNodeVersionSupported(version)) {
+      throw new Error(
+        `System node ${binary} is v${version}; requires >=22.14.0 (<23.0.0) or >=23.7.0 for --disable-sigusr1 (upgrade system Homebrew/pkg node; nvm/fnm shims are not used by the daemon)`,
+      );
     }
-    if (!fs.existsSync(path.dirname(socketPath))) return { status: 'not_created_yet', path: socketPath };
-    return validateSocketPath(socketPath);
+    return { binary, version };
+  });
+  let socketPathSafe = false;
+  check('socket_path', () => {
+    const sock = validateExistingSocketPath(socketPath);
+    socketPathSafe = sock.exists;
+    if (!sock.exists) return { status: 'not_created_yet', path: socketPath };
+    return sock.socketPath;
   });
   check('hosts_permissions', () => verifyPrivateFile(configPath));
 
@@ -53,7 +69,7 @@ export async function runDoctorChecks({ socketPath, configPath, providers = PROV
     }
   }
 
-  const health = await probeHealth(socketPath);
+  const health = socketPathSafe ? await probeHealth(socketPath) : null;
   if (!health?.ok) {
     checks.push({ name: 'daemon', ok: false, detail: 'stopped' });
   } else {

@@ -97,8 +97,13 @@ async function readResponseBodyCapped(res, maxBytes, controller) {
 
 export async function forwardUpstream({ routed, cred, activeSecrets = [], reqBody = Buffer.alloc(0), fetchImpl = fetch, timeoutMs = 30_000 }) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
   const headers = { ...routed.forwardHeaders, [cred.headerName]: cred.headerValue };
+  const patterns = buildRedactionPatterns([...cred.secrets, ...activeSecrets]);
 
   try {
     const res = await fetchImpl(routed.upstreamUrl, {
@@ -114,7 +119,6 @@ export async function forwardUpstream({ routed, cred, activeSecrets = [], reqBod
     const rawBody = isNoBodyStatus || isHead ? Buffer.alloc(0) : await readResponseBodyCapped(res, routed.binding.maxResponseBodyBytes, controller);
     if ((isNoBodyStatus || isHead) && res.body) await res.body.cancel().catch(() => {});
 
-    const patterns = buildRedactionPatterns([...cred.secrets, ...activeSecrets]);
     const scrubbedBody = isNoBodyStatus || isHead ? Buffer.alloc(0) : scrubBuffer(rawBody, patterns.buffers);
 
     const outHeaders = Object.create(null);
@@ -134,6 +138,23 @@ export async function forwardUpstream({ routed, cred, activeSecrets = [], reqBod
     }
 
     return { status: res.status, headers: outHeaders, body: scrubbedBody };
+  } catch (err) {
+    if (err?.code === 'response_too_large') throw err;
+    if (timedOut) {
+      throw Object.assign(new Error(`Upstream request timed out after ${timeoutMs}ms`), {
+        status: 504,
+        code: 'upstream_timeout',
+      });
+    }
+    const rawCauseCode = err?.cause?.code || err?.cause?.errors?.[0]?.code;
+    const baseMsg = scrubString(err?.message || 'Upstream fetch failed', patterns.strings);
+    const msg = rawCauseCode
+      ? `${baseMsg} (${scrubString(String(rawCauseCode), patterns.strings)})`
+      : baseMsg;
+    throw Object.assign(new Error(msg), {
+      status: err?.status || 502,
+      code: err?.code || 'upstream_error',
+    });
   } finally {
     clearTimeout(timer);
   }
