@@ -1064,8 +1064,19 @@ test('9. ensureProxy hardened reuse guard, hardened_daemon_not_running, sap stop
     const state = validateHostsConfig(sampleHostsConfig());
 
     // 1. ensureProxy with newer CLI version (9.9.9) MUST reuse health.hardened === true daemon without SIGTERM
-    proxy = createProxyServer({ state, version: '0.1.4', protocolVersion: 1, hardened: true, idleTimeoutMs: 0 });
+    //    AND hardened: true must suppress idle process shutdown even if idleTimeoutMs / onIdle are supplied
+    let idleCalled = false;
+    proxy = createProxyServer({
+      state,
+      version: '0.1.4',
+      protocolVersion: 1,
+      hardened: true,
+      idleTimeoutMs: 30,
+      onIdle: () => { idleCalled = true; },
+    });
     await proxy.listen(fx.socketPath);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(idleCalled, false, 'Hardened daemon must suppress idle process exit (ADR-0008 §A.3.3 step 6)');
 
     const h = await probeHealth(fx.socketPath);
     assert.equal(h?.hardened, true);
@@ -1358,6 +1369,7 @@ test('11. Empirical macOS XNU Seatbelt (agent-sandbox.sb) verification via /usr/
         resolveCredentials: async () => ({
           headerName: 'authorization',
           headerValue: 'Bearer ghp_seatbeltTestToken123456',
+          secrets: ['ghp_seatbeltTestToken123456'],
           originSource: 'sap_allowed_origin',
         }),
         getAllActiveSecrets: () => ['ghp_seatbeltTestToken123456'],
