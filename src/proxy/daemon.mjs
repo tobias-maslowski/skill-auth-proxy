@@ -2,7 +2,6 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import {
   currentUid,
   defaultPaths,
@@ -644,7 +643,10 @@ function openHardenedErrLog(runtimeDir, uid = currentUid()) {
   }
 }
 
-export async function runProxyDaemon(argv, { expectedRootUid = 0, currentUidImpl = currentUid } = {}) {
+export async function runProxyDaemon(
+  argv,
+  { expectedRootUid = 0, currentUidImpl = currentUid, scriptPath = process.argv[1] } = {},
+) {
   const unexpected = findUnexpectedEnvKeys(process.env);
   if (unexpected.length > 0) {
     process.stderr.write(JSON.stringify({ error: 'unsafe_environment', reason: `Unexpected environment variables: ${unexpected.join(', ')}` }) + '\n');
@@ -667,8 +669,6 @@ export async function runProxyDaemon(argv, { expectedRootUid = 0, currentUidImpl
 
     if (hardened) {
       verifyTrustedExecutablePath(process.execPath, { strictRoot: true, expectedRootUid });
-      const isEval = process.execArgv.includes('-e') || process.execArgv.includes('--eval');
-      const scriptPath = isEval ? fileURLToPath(import.meta.url) : process.argv[1];
       verifyTrustedScriptPath(scriptPath, { strictRoot: true, expectedRootUid });
     }
 

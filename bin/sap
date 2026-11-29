@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  currentUid,
   defaultPaths,
   probeHealth,
   udsRequest,
@@ -82,8 +83,8 @@ async function readStdin() {
   return Buffer.concat(chunks);
 }
 
-async function stopDaemon(socketPath) {
-  const sock = validateExistingSocketPath(socketPath);
+async function stopDaemon(socketPath, socketOpts = {}) {
+  const sock = validateExistingSocketPath(socketPath, socketOpts);
   if (!sock.exists) return { existed: false, stopped: true };
   const health = await probeHealth(socketPath);
   if (!health?.ok || !Number.isInteger(health.pid) || health.pid <= 0) return { existed: false, stopped: true };
@@ -132,7 +133,8 @@ async function ensureRunning(socketPath, defaults) {
 }
 
 async function sendWithAutoStart(opts, defaults) {
-  const sock = validateExistingSocketPath(opts.socketPath);
+  const socketOpts = defaults.expectedOwnerUid !== undefined ? { expectedOwnerUid: defaults.expectedOwnerUid } : {};
+  const sock = validateExistingSocketPath(opts.socketPath, socketOpts);
   const health = sock.exists ? await probeHealth(opts.socketPath) : null;
   if (!health?.ok) {
     await ensureRunning(opts.socketPath, defaults);
@@ -168,6 +170,8 @@ async function main() {
     env: process.env,
     defaults: baseDefaults,
   });
+  const expectedOwnerUid = hardenedMeta && currentUid() === 0 ? hardenedMeta.targetUid : undefined;
+  const socketOwnerOpts = expectedOwnerUid !== undefined ? { expectedOwnerUid } : {};
   const defaults = {
     ...baseDefaults,
     socketPath: cliRuntime.socketPath,
@@ -175,6 +179,7 @@ async function main() {
     auditLogPath: cliRuntime.auditLogPath,
     hardened: cliRuntime.hardened,
     prefix: cliRuntime.prefix,
+    expectedOwnerUid,
   };
   let socketPath = defaults.socketPath;
   let binding = null;
@@ -379,13 +384,13 @@ async function main() {
       });
     }
     if (cmd === 'status') {
-      const sock = validateExistingSocketPath(socketPath);
+      const sock = validateExistingSocketPath(socketPath, socketOwnerOpts);
       const health = sock.exists ? await probeHealth(socketPath) : null;
       if (health?.ok) return writeAndExit(process.stdout, JSON.stringify(health, null, 2) + '\n', 0);
       return exitErr({ error: 'proxy_stopped', reason: 'Proxy daemon is not running', socketPath }, 1);
     }
     if (cmd === 'stop') {
-      const res = await stopDaemon(socketPath);
+      const res = await stopDaemon(socketPath, socketOwnerOpts);
       if (res.hardened) {
         return exitErr({
           error: 'hardened_daemon_managed',
@@ -397,13 +402,14 @@ async function main() {
       return writeAndExit(process.stdout, JSON.stringify({ ok: true, stopped: res.existed }) + '\n', 0);
     }
     if (cmd === 'restart') {
-      const sock = validateExistingSocketPath(socketPath);
+      const sock = validateExistingSocketPath(socketPath, socketOwnerOpts);
       const preHealth = sock.exists ? await probeHealth(socketPath) : null;
       if (preHealth?.hardened === true || defaults.hardened) {
-        const health = await restartHardenedDaemon({ socketPath });
+        const restartUid = expectedOwnerUid ?? currentUid();
+        const health = await restartHardenedDaemon({ socketPath, uid: restartUid });
         return writeAndExit(process.stdout, JSON.stringify({ ok: true, restarted: true, pid: health.pid, version: health.version, hardened: true }) + '\n', 0);
       }
-      const res = await stopDaemon(socketPath);
+      const res = await stopDaemon(socketPath, socketOwnerOpts);
       if (res.hardened) {
         return exitErr({
           error: 'hardened_daemon_managed',

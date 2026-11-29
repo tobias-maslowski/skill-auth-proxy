@@ -435,6 +435,26 @@ function readSourceConfigNoFollow(configPath) {
 
 const DARWIN_OS_SYMLINKS = new Set(['/tmp', '/var', '/etc']);
 
+function fchownChmodDirNoFollow(dirPath, { mode, uid, gid, applyChown }) {
+  const flags = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
+  let fd;
+  try {
+    fd = fs.openSync(dirPath, flags);
+    const st = fs.fstatSync(fd);
+    if (!st.isDirectory()) {
+      throw makeCodedError('not_a_directory', `Expected directory at ${dirPath}`);
+    }
+    if (applyChown) {
+      fs.fchownSync(fd, uid, gid);
+    }
+    fs.fchmodSync(fd, mode);
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
 function ensureRootDir(dirPath, { expectedRootUid, applyChown, platform = process.platform }) {
   const resolved = path.resolve(dirPath);
   const parts = resolved.split(path.sep).filter(Boolean);
@@ -459,14 +479,7 @@ function ensureRootDir(dirPath, { expectedRootUid, applyChown, platform = proces
       throw makeCodedError('not_a_directory', `Expected directory at ${cur}`);
     }
   }
-  const finalStat = fs.lstatSync(resolved);
-  if (finalStat.isSymbolicLink() || !finalStat.isDirectory()) {
-    throw makeCodedError('symlink_detected', `Refusing symlink or non-directory at ${resolved}`);
-  }
-  if (applyChown) {
-    fs.chownSync(resolved, expectedRootUid, 0);
-  }
-  fs.chmodSync(resolved, 0o755);
+  fchownChmodDirNoFollow(resolved, { mode: 0o755, uid: expectedRootUid, gid: 0, applyChown });
 }
 
 function atomicWriteRootFile(destPath, content, { mode, expectedRootUid, applyChown }) {
@@ -893,13 +906,10 @@ export async function installHardened({
   // 7. Atomic <prefix>/bin/sap relative symlink
   atomicReplaceSymlink(destSymlinkPath, relativeBinTarget, { expectedRootUid, applyChown });
 
-  // 8. Prepare per-user runtime directory (0700)
+  // 8. Prepare per-user runtime directory (0700) using O_DIRECTORY | O_NOFOLLOW + fchown/fchmod
   if (!runtimeDirExists) {
     fs.mkdirSync(runtimeDir, { mode: 0o700 });
-    fs.chmodSync(runtimeDir, 0o700);
-    if (applyChown) {
-      fs.chownSync(runtimeDir, target.uid, target.gid);
-    }
+    fchownChmodDirNoFollow(runtimeDir, { mode: 0o700, uid: target.uid, gid: target.gid, applyChown });
   }
 
   // 9. launchctl activation
@@ -980,11 +990,9 @@ export async function uninstallHardened({
   if (!target) {
     try {
       const markerPath = path.join(destLibDir, 'hardened.json');
-      if (fs.existsSync(markerPath)) {
-        const meta = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
-        if (meta && typeof meta.targetUser === 'string' && Number.isInteger(meta.targetUid) && meta.targetUid > 0) {
-          target = { username: meta.targetUser, uid: meta.targetUid, gid: 0, homedir: path.dirname(path.dirname(meta.socketPath || '/Users/unknown/.skill-auth-proxy/proxy.sock')) };
-        }
+      const meta = JSON.parse(readSourceConfigNoFollow(markerPath));
+      if (meta && typeof meta.targetUser === 'string' && Number.isInteger(meta.targetUid) && meta.targetUid > 0) {
+        target = { username: meta.targetUser, uid: meta.targetUid, gid: 0, homedir: path.dirname(path.dirname(meta.socketPath || '/Users/unknown/.skill-auth-proxy/proxy.sock')) };
       }
     } catch {}
   }
@@ -1029,7 +1037,16 @@ export async function uninstallHardened({
   for (const p of [destPlistPath, destSbPath]) {
     try { fs.unlinkSync(p); } catch (err) { if (err.code !== 'ENOENT') throw err; }
   }
-  fs.rmSync(destLibDir, { recursive: true, force: true });
+  try {
+    const libSt = fs.lstatSync(destLibDir);
+    if (libSt.isSymbolicLink()) {
+      fs.unlinkSync(destLibDir);
+    } else {
+      fs.rmSync(destLibDir, { recursive: true, force: true });
+    }
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
   if (purgeConfig) {
     try { fs.unlinkSync(destHostsPath); } catch (err) { if (err.code !== 'ENOENT') throw err; }
   }

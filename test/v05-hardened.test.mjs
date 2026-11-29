@@ -948,7 +948,7 @@ test('8. Hardened daemon startup order, --target-uid multi-user guard, __CF_USER
         '--input-type=module',
         '-e',
         `import { runProxyDaemon } from ${JSON.stringify(daemonModPath)};
-         await runProxyDaemon(process.argv.slice(1), { expectedRootUid: ${myUid} });`,
+         await runProxyDaemon(process.argv.slice(1), { expectedRootUid: ${myUid}, scriptPath: ${JSON.stringify(daemonModPath)} });`,
         '--',
         '--hardened',
         '--target-uid',
@@ -974,7 +974,7 @@ test('8. Hardened daemon startup order, --target-uid multi-user guard, __CF_USER
           '--input-type=module',
           '-e',
           `import { runProxyDaemon } from ${JSON.stringify(daemonModPath)};
-           await runProxyDaemon(process.argv.slice(1), { expectedRootUid: ${myUid} });`,
+           await runProxyDaemon(process.argv.slice(1), { expectedRootUid: ${myUid}, scriptPath: ${JSON.stringify(daemonModPath)} });`,
           '--',
           '--hardened',
           '--target-uid',
@@ -1026,7 +1026,7 @@ test('8. Hardened daemon startup order, --target-uid multi-user guard, __CF_USER
         '--input-type=module',
         '-e',
         `import { runProxyDaemon } from ${JSON.stringify(daemonModPath)};
-         await runProxyDaemon(process.argv.slice(1), { expectedRootUid: ${myUid} });`,
+         await runProxyDaemon(process.argv.slice(1), { expectedRootUid: ${myUid}, scriptPath: ${JSON.stringify(daemonModPath)} });`,
         '--',
         '--hardened',
         '--target-uid',
