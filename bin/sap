@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  currentUid,
   defaultPaths,
   probeHealth,
   udsRequest,
@@ -15,12 +17,23 @@ import {
 import { runProxyDaemon } from '../src/proxy/daemon.mjs';
 import { runDoctorChecks } from '../src/cli/doctor.mjs';
 import { ensureProxy } from '../src/cli/ensure-proxy.mjs';
+import {
+  assertSafeHardenedPath,
+  DEFAULT_HARDENED_PREFIX,
+  DEFAULT_PLIST_DIR,
+  installHardened,
+  resolveHardenedCliConfig,
+  resolveHardenedMarker,
+  restartHardenedDaemon,
+  uninstallHardened,
+} from '../src/cli/install.mjs';
 import { runLogin } from '../src/cli/login.mjs';
 
 const HTTP_VERBS = new Set(['get', 'head', 'post', 'put', 'patch', 'delete']);
 const CONTROL_COMMANDS = new Set(['doctor', 'status', 'stop', 'restart', 'unlock', 'version']);
 const PRINTABLE_ASCII_RE = /^[\x21-\x7E]+$/;
 const BINDING_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const USERNAME_RE = /^[A-Za-z_][A-Za-z0-9._-]{0,63}$/;
 
 process.stdout.on('error', (err) => { if (err.code === 'EPIPE') process.exit(0); });
 const writeAndExit = (stream, data, code) =>
@@ -70,13 +83,17 @@ async function readStdin() {
   return Buffer.concat(chunks);
 }
 
-async function stopDaemon(socketPath) {
-  const sock = validateExistingSocketPath(socketPath);
+async function stopDaemon(socketPath, socketOpts = {}) {
+  const sock = validateExistingSocketPath(socketPath, socketOpts);
   if (!sock.exists) return { existed: false, stopped: true };
   const health = await probeHealth(socketPath);
   if (!health?.ok || !Number.isInteger(health.pid) || health.pid <= 0) return { existed: false, stopped: true };
+  if (health.hardened === true) {
+    return { existed: true, stopped: false, hardened: true, pid: health.pid };
+  }
   try { process.kill(health.pid, 'SIGTERM'); } catch (err) {
     if (err.code === 'ESRCH') return { existed: false, stopped: true };
+    if (err.code === 'EPERM') return { existed: true, stopped: false, hardened: true, pid: health.pid };
     throw err;
   }
   const deadline = Date.now() + 3000;
@@ -87,13 +104,18 @@ async function stopDaemon(socketPath) {
   return { existed: true, stopped: false, pid: health.pid };
 }
 
-async function runDoctor(socketPath, defaults, { vault = false, probe = false, bindings = [] } = {}) {
+async function runDoctor(socketPath, defaults, { vault = false, probe = false, bindings = [], hardened = false, prefix = DEFAULT_HARDENED_PREFIX } = {}) {
+  const effectiveConfigPath = hardened && defaults.hardened !== true && defaults.configPath === defaultPaths().configPath
+    ? path.join(prefix, 'etc/skill-auth-proxy/hosts.json')
+    : defaults.configPath;
   const result = await runDoctorChecks({
     socketPath,
-    configPath: defaults.configPath,
+    configPath: effectiveConfigPath,
     vault,
     probe,
     bindings,
+    hardened,
+    prefix,
     ensureDaemon: () => ensureRunning(socketPath, defaults),
   });
   return writeAndExit(process.stdout, JSON.stringify(result, null, 2) + '\n', result.ok ? 0 : 1);
@@ -106,11 +128,13 @@ async function ensureRunning(socketPath, defaults) {
     auditLogPath: defaults.auditLogPath,
     serverEntry: fs.realpathSync(fileURLToPath(import.meta.url)),
     useServeSubcommand: true,
+    hardenedMode: Boolean(defaults.hardened),
   });
 }
 
 async function sendWithAutoStart(opts, defaults) {
-  const sock = validateExistingSocketPath(opts.socketPath);
+  const socketOpts = defaults.expectedOwnerUid !== undefined ? { expectedOwnerUid: defaults.expectedOwnerUid } : {};
+  const sock = validateExistingSocketPath(opts.socketPath, socketOpts);
   const health = sock.exists ? await probeHealth(opts.socketPath) : null;
   if (!health?.ok) {
     await ensureRunning(opts.socketPath, defaults);
@@ -136,11 +160,31 @@ async function sendWithAutoStart(opts, defaults) {
 }
 
 async function main() {
-  const defaults = defaultPaths();
-  let socketPath = process.env.SKILL_AUTH_PROXY_SOCK || defaults.socketPath;
-  let binding = null;
-
+  const selfRealPath = fs.realpathSync(fileURLToPath(import.meta.url));
+  const hardenedMeta = resolveHardenedMarker(selfRealPath, { expectedRootUid: 0 });
+  const baseDefaults = defaultPaths();
   const argv = process.argv.slice(2);
+  const cliRuntime = resolveHardenedCliConfig({
+    hardenedMeta,
+    argv,
+    env: process.env,
+    defaults: baseDefaults,
+  });
+  const expectedOwnerUid = hardenedMeta && currentUid() === 0 ? hardenedMeta.targetUid : undefined;
+  const socketOwnerOpts = expectedOwnerUid !== undefined ? { expectedOwnerUid } : {};
+  const defaults = {
+    ...baseDefaults,
+    socketPath: cliRuntime.socketPath,
+    configPath: cliRuntime.configPath,
+    auditLogPath: cliRuntime.auditLogPath,
+    hardened: cliRuntime.hardened,
+    prefix: cliRuntime.prefix,
+    expectedOwnerUid,
+  };
+  let socketPath = defaults.socketPath;
+  let binding = null;
+  let hadLeadingSocket = false;
+
   let i = 0;
 
   // Phase 1: parse leading options before subcommand (--socket, -b/--binding)
@@ -149,6 +193,7 @@ async function main() {
     if (a === '--socket') {
       if (i + 1 >= argv.length || !argv[i + 1]) return exitErr({ error: 'invalid_argument', reason: '--socket requires a non-empty path' }, 2);
       socketPath = argv[i + 1];
+      hadLeadingSocket = true;
       i += 2;
     } else if (a === '-b' || a === '--binding') {
       if (i + 1 >= argv.length) return exitErr({ error: 'invalid_binding', reason: `${a} requires a binding ID` }, 2);
@@ -168,7 +213,9 @@ async function main() {
     process.stderr.write(
       'Usage: sap [--socket <path>] [-b <binding>] <get|head|post|put|patch|delete> <https://host/path> [-H "Key: Val"] [-d <body|@->] [--json <json>]\n' +
         '       sap [--socket <path>] login [--device | --no-browser] <binding>\n' +
-        '       sap [--socket <path>] <unlock [--all | binding...]|doctor [--vault] [--probe] [binding...]|status|stop|restart|version>\n',
+        '       sap install --hardened [--config <path>] [--prefix <absPath>] [--plist-dir <absPath>] [--seatbelt-out <path>] [--user <username>] [--dry-run]\n' +
+        '       sap uninstall --hardened [--prefix <absPath>] [--plist-dir <absPath>] [--user <username>] [--purge-config] [--dry-run]\n' +
+        '       sap [--socket <path>] <unlock [--all | binding...]|doctor [--hardened] [--prefix <absPath>] [--vault] [--probe] [binding...]|status|stop|restart|version>\n',
     );
     process.exit(rawCmd ? 0 : 2);
   }
@@ -180,6 +227,84 @@ async function main() {
   }
   i++;
 
+  if (cmd === 'install' || cmd === 'uninstall') {
+    if (binding !== null || hadLeadingSocket) {
+      return exitErr({ error: 'invalid_argument', reason: `-b/--binding and --socket are not valid for "${cmd}"` }, 2);
+    }
+    let hardenedFlag = false;
+    let dryRun = false;
+    let purgeConfig = false;
+    let prefix = DEFAULT_HARDENED_PREFIX;
+    let plistDir = DEFAULT_PLIST_DIR;
+    let configSourcePath = null;
+    let seatbeltOut = null;
+    let user = null;
+    const seen = new Set();
+
+    while (i < argv.length) {
+      const a = argv[i];
+      if (a === '--hardened') {
+        if (seen.has(a)) return exitErr({ error: 'invalid_argument', reason: 'Duplicate --hardened flag' }, 2);
+        seen.add(a);
+        hardenedFlag = true;
+        i++;
+      } else if (a === '--dry-run') {
+        if (seen.has(a)) return exitErr({ error: 'invalid_argument', reason: 'Duplicate --dry-run flag' }, 2);
+        seen.add(a);
+        dryRun = true;
+        i++;
+      } else if (cmd === 'uninstall' && a === '--purge-config') {
+        if (seen.has(a)) return exitErr({ error: 'invalid_argument', reason: 'Duplicate --purge-config flag' }, 2);
+        seen.add(a);
+        purgeConfig = true;
+        i++;
+      } else if (a === '--prefix' || a === '--plist-dir' || a === '--user' || (cmd === 'install' && (a === '--config' || a === '--seatbelt-out'))) {
+        if (seen.has(a)) return exitErr({ error: 'invalid_argument', reason: `Duplicate ${a} flag` }, 2);
+        if (i + 1 >= argv.length || !argv[i + 1]) {
+          return exitErr({ error: 'invalid_argument', reason: `${a} requires a non-empty value` }, 2);
+        }
+        seen.add(a);
+        const val = argv[i + 1];
+        if (a === '--prefix') prefix = assertSafeHardenedPath(val, '--prefix');
+        else if (a === '--plist-dir') plistDir = assertSafeHardenedPath(val, '--plist-dir');
+        else if (a === '--seatbelt-out') seatbeltOut = assertSafeHardenedPath(val, '--seatbelt-out');
+        else if (a === '--config') configSourcePath = val;
+        else if (a === '--user') {
+          if (!USERNAME_RE.test(val) || val === 'root') {
+            return exitErr({ error: 'invalid_argument', reason: `Invalid --user value: ${val}` }, 2);
+          }
+          user = val;
+        }
+        i += 2;
+      } else {
+        return exitErr({ error: 'invalid_argument', reason: `Unexpected argument for ${cmd}: ${a}` }, 2);
+      }
+    }
+
+    if (!hardenedFlag) {
+      return exitErr({ error: 'invalid_argument', reason: `${cmd} requires --hardened` }, 2);
+    }
+
+    const result = cmd === 'install'
+      ? await installHardened({
+          prefix,
+          plistDir,
+          configSourcePath,
+          seatbeltOut,
+          user,
+          dryRun,
+          sourceEntryPath: selfRealPath,
+        })
+      : await uninstallHardened({
+          prefix,
+          plistDir,
+          user,
+          purgeConfig,
+          dryRun,
+        });
+    return writeAndExit(process.stdout, JSON.stringify(result, null, 2) + '\n', 0);
+  }
+
   if (CONTROL_COMMANDS.has(cmd)) {
     if (binding !== null) {
       return exitErr({ error: 'invalid_argument', reason: `-b/--binding is not valid for "${cmd}"` }, 2);
@@ -188,6 +313,9 @@ async function main() {
     let unlockAll = false;
     let doctorVault = false;
     let doctorProbe = false;
+    let doctorHardened = Boolean(defaults.hardened);
+    let doctorPrefix = defaults.prefix || DEFAULT_HARDENED_PREFIX;
+    let seenDoctorPrefix = false;
     while (i < argv.length) {
       const a = argv[i];
       if (a === '--socket') {
@@ -206,6 +334,15 @@ async function main() {
       } else if (cmd === 'doctor' && a === '--probe') {
         doctorProbe = true;
         i++;
+      } else if (cmd === 'doctor' && a === '--hardened') {
+        doctorHardened = true;
+        i++;
+      } else if (cmd === 'doctor' && a === '--prefix') {
+        if (seenDoctorPrefix) return exitErr({ error: 'invalid_argument', reason: 'Duplicate --prefix flag' }, 2);
+        if (i + 1 >= argv.length || !argv[i + 1]) return exitErr({ error: 'invalid_argument', reason: '--prefix requires a non-empty path' }, 2);
+        doctorPrefix = assertSafeHardenedPath(argv[i + 1], '--prefix');
+        seenDoctorPrefix = true;
+        i += 2;
       } else if (a.startsWith('-')) {
         return exitErr({ error: 'invalid_argument', reason: `Unexpected argument: ${a}` }, 2);
       } else {
@@ -237,20 +374,49 @@ async function main() {
     if (cmd === 'version') {
       return writeAndExit(process.stdout, JSON.stringify({ version: SAP_VERSION, protocolVersion: SAP_PROTOCOL_VERSION }) + '\n', 0);
     }
-    if (cmd === 'doctor') return runDoctor(socketPath, defaults, { vault: doctorVault, probe: doctorProbe, bindings: restArgs });
+    if (cmd === 'doctor') {
+      return runDoctor(socketPath, defaults, {
+        vault: doctorVault,
+        probe: doctorProbe,
+        bindings: restArgs,
+        hardened: doctorHardened,
+        prefix: doctorPrefix,
+      });
+    }
     if (cmd === 'status') {
-      const sock = validateExistingSocketPath(socketPath);
+      const sock = validateExistingSocketPath(socketPath, socketOwnerOpts);
       const health = sock.exists ? await probeHealth(socketPath) : null;
       if (health?.ok) return writeAndExit(process.stdout, JSON.stringify(health, null, 2) + '\n', 0);
       return exitErr({ error: 'proxy_stopped', reason: 'Proxy daemon is not running', socketPath }, 1);
     }
     if (cmd === 'stop') {
-      const res = await stopDaemon(socketPath);
+      const res = await stopDaemon(socketPath, socketOwnerOpts);
+      if (res.hardened) {
+        return exitErr({
+          error: 'hardened_daemon_managed',
+          reason: 'Hardened daemon is managed by launchd and cannot be stopped via sap stop',
+          remediation: 'Run: sudo sap uninstall --hardened',
+        }, 1);
+      }
       if (!res.stopped) return exitErr({ error: 'stop_timeout', reason: `Daemon PID ${res.pid} did not exit within 3s` }, 1);
       return writeAndExit(process.stdout, JSON.stringify({ ok: true, stopped: res.existed }) + '\n', 0);
     }
     if (cmd === 'restart') {
-      const res = await stopDaemon(socketPath);
+      const sock = validateExistingSocketPath(socketPath, socketOwnerOpts);
+      const preHealth = sock.exists ? await probeHealth(socketPath) : null;
+      if (preHealth?.hardened === true || defaults.hardened) {
+        const restartUid = expectedOwnerUid ?? currentUid();
+        const health = await restartHardenedDaemon({ socketPath, uid: restartUid });
+        return writeAndExit(process.stdout, JSON.stringify({ ok: true, restarted: true, pid: health.pid, version: health.version, hardened: true }) + '\n', 0);
+      }
+      const res = await stopDaemon(socketPath, socketOwnerOpts);
+      if (res.hardened) {
+        return exitErr({
+          error: 'hardened_daemon_managed',
+          reason: 'Hardened daemon is managed by launchd and cannot be restarted directly',
+          remediation: 'Run outside the sandbox: launchctl kickstart -k gui/$(id -u)/com.skill-auth-proxy.daemon',
+        }, 1);
+      }
       if (!res.stopped) return exitErr({ error: 'stop_timeout', reason: `Daemon PID ${res.pid} did not exit within 3s` }, 1);
       const health = await ensureRunning(socketPath, defaults);
       return writeAndExit(process.stdout, JSON.stringify({ ok: true, restarted: true, pid: health.pid, version: health.version }) + '\n', 0);
@@ -414,6 +580,16 @@ if (process.argv[2] === '__serve') {
   main().catch((err) => {
     if (err?.code === 'protocol_mismatch') {
       return exitErr({ error: 'protocol_mismatch', reason: err.message, remediation: err.remediation || 'Run: sap restart' }, 1);
+    }
+    if (typeof err?.code === 'string' && err.code !== 'ENOENT' && err.code !== 'EACCES' && err.code !== 'EPERM') {
+      return exitErr(
+        {
+          error: err.code,
+          reason: err.message,
+          ...(err.remediation ? { remediation: err.remediation } : {}),
+        },
+        err.exitCode || 1,
+      );
     }
     return exitErr({ error: 'client_error', reason: err.message, remediation: 'Run: sap doctor' }, 2);
   });

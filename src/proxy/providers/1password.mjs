@@ -209,10 +209,11 @@ export const onePasswordProvider = Object.freeze({
     const {
       requiresWrite = false,
       strictRoot = false,
+      expectedRootUid = 0,
       resolveBinaryImpl = resolveSystemBinary,
       execFileSyncImpl = execFileSync,
     } = opts;
-    const binary = resolveBinaryImpl(OP_BIN, { strictRoot });
+    const binary = resolveBinaryImpl(OP_BIN, { strictRoot, expectedRootUid });
     if (!requiresWrite) return { binary };
 
     const rawOutput = execFileSyncImpl(binary, ['--version'], {

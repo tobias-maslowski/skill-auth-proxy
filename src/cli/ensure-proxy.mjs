@@ -172,6 +172,13 @@ function readAppendedErrLog(errLogPath, startOffset) {
   }
 }
 
+function makeHardenedNotRunningError(reason = 'Hardened proxy daemon is not running') {
+  return Object.assign(new Error(reason), {
+    code: 'hardened_daemon_not_running',
+    remediation: 'Start the LaunchAgent outside the sandbox: launchctl kickstart -k gui/$(id -u)/com.skill-auth-proxy.daemon',
+  });
+}
+
 export async function ensureProxy({
   socketPath = defaultPaths().socketPath,
   configPath = defaultPaths().configPath,
@@ -180,26 +187,41 @@ export async function ensureProxy({
   useServeSubcommand = IS_BUNDLED,
   nodeBin = null,
   strictRoot = false,
+  hardenedMode = false,
   cliVersion = SAP_VERSION,
   cliProtocolVersion = SAP_PROTOCOL_VERSION,
 } = {}) {
-  validateSocketPath(socketPath, { createParent: true });
+  validateSocketPath(socketPath, { createParent: !hardenedMode });
 
   const existing = await probeHealth(socketPath);
   if (existing?.ok) {
     const compat = checkDaemonCompatibility(existing, { cliVersion, cliProtocolVersion });
     if (compat.action === 'reuse') return existing;
     if (compat.action === 'protocol_mismatch') throw makeProtocolMismatchError(compat);
+    if (existing.hardened === true && compat.action === 'upgrade') return existing;
+  }
+
+  if (hardenedMode) {
+    throw makeHardenedNotRunningError();
   }
 
   const lockDir = path.join(path.dirname(socketPath), 'proxy.lock');
-  const release = await acquireLock(lockDir);
+  let release;
+  try {
+    release = await acquireLock(lockDir);
+  } catch (err) {
+    if (err.code === 'EPERM' || err.code === 'EACCES') {
+      throw makeHardenedNotRunningError(`Cannot acquire proxy lock (${err.code})`);
+    }
+    throw err;
+  }
   try {
     const recheck = await probeHealth(socketPath);
     if (recheck?.ok) {
       const compat = checkDaemonCompatibility(recheck, { cliVersion, cliProtocolVersion });
       if (compat.action === 'reuse') return recheck;
       if (compat.action === 'protocol_mismatch') throw makeProtocolMismatchError(compat);
+      if (recheck.hardened === true && compat.action === 'upgrade') return recheck;
       const stopRes = await waitForIdleAndStop(socketPath, recheck);
       if (stopRes.eperm) return recheck;
       if (!stopRes.stopped) {

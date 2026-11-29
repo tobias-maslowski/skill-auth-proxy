@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { CONTROL_RE, QUERY_VALUE_CONTROL_RE, verifyPrivateFile } from '../shared/runtime.mjs';
+import { CONTROL_RE, QUERY_VALUE_CONTROL_RE, verifyHardenedConfigFile, verifyPrivateFile } from '../shared/runtime.mjs';
 import { DEFAULT_CONFIRM_TTL_SECONDS, MAX_CONFIRM_TTL_SECONDS } from './confirm.mjs';
 import {
   ALLOWED_GRAPHQL_OPERATIONS,
@@ -642,9 +642,21 @@ export function validateHostsConfig(rawConfig, { providers: registry = PROVIDERS
   return { providers: normalizedProviders, bindings, notifications };
 }
 
-export function loadRouterConfig(configPath, { verifyPermissions = true, providers = PROVIDERS } = {}) {
-  if (verifyPermissions) verifyPrivateFile(configPath);
-  const rawBytes = fs.readFileSync(configPath);
+export function loadRouterConfig(
+  configPath,
+  { verifyPermissions = true, hardened = false, expectedRootUid = 0, providers = PROVIDERS } = {},
+) {
+  let rawBytes;
+  if (hardened) {
+    if (verifyPermissions) {
+      rawBytes = verifyHardenedConfigFile(configPath, { expectedRootUid }).rawBytes;
+    } else {
+      rawBytes = fs.readFileSync(configPath);
+    }
+  } else {
+    if (verifyPermissions) verifyPrivateFile(configPath);
+    rawBytes = fs.readFileSync(configPath);
+  }
   const configHash = crypto.createHash('sha256').update(rawBytes).digest('hex');
   return { ...validateHostsConfig(JSON.parse(rawBytes.toString('utf8')), { providers }), configHash };
 }
