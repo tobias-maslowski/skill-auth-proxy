@@ -67,6 +67,9 @@ export function createProxyServer({
         })
       : null,
   });
+  if (vault && auditLogPath) {
+    vaultResolver.setAuditIfUnset?.(audit);
+  }
   const oauthManager = createOAuthManager({
     state,
     vaultResolver,
@@ -250,7 +253,12 @@ export function createProxyServer({
           const b = state.bindings[id];
           try {
             const cred = await vaultResolver.resolveCredentials(b, { force: true });
-            results[id] = { ok: true, provider: b.secret.provider, originSource: cred.originSource ?? null };
+            results[id] = {
+              ok: true,
+              provider: b.secret.provider,
+              originSource: cred.originSource ?? null,
+              ...(b.auth.type === 'cookie' ? { cookieCount: cred.cookieCount ?? 0 } : {}),
+            };
           } catch (err) {
             results[id] = {
               ok: false,
@@ -288,6 +296,17 @@ export function createProxyServer({
               };
               if (verified.originSource === 'urls') {
                 entry.warning = `Origin matched via fallback URLs; set explicit sap_allowed_origin="${getRequiredOriginsForBinding(b).join(', ')}" custom field for stricter pinning.`;
+              }
+              results[id] = entry;
+            } else if (b.auth.type === 'cookie') {
+              const verified = await vaultResolver.verifyCookieBinding(b);
+              const entry = {
+                ok: true,
+                provider: b.secret.provider,
+                originSource: verified.originSource ?? null,
+              };
+              if (verified.originSource === 'urls') {
+                entry.warning = `Origin matched via fallback URLs; set explicit sap_allowed_origin="${b.origin}" custom field for stricter pinning.`;
               }
               results[id] = entry;
             } else {
@@ -416,13 +435,20 @@ export function createProxyServer({
         return sendProxyError(res, status, code, err.message, err.remediation || 'Run: sap unlock');
       }
 
+      const forwardOpts = {
+        routed,
+        reqBody,
+        fetchImpl,
+        confirmationManager: mgr,
+      };
+
       let upstream;
       try {
-        upstream = await forwardUpstream({ routed, cred, activeSecrets: vaultResolver.getAllActiveSecrets(), reqBody, fetchImpl });
+        upstream = await forwardUpstream({ ...forwardOpts, cred, activeSecrets: vaultResolver.getAllActiveSecrets() });
       } catch (err) {
         const status = err.status || 502;
         const code = err.code || 'upstream_error';
-        audit({ ...baseAudit, ...confirmAudit, status, decision: 'error', errorCode: code });
+        audit({ ...baseAudit, ...confirmAudit, status, decision: status < 500 ? 'deny' : 'error', errorCode: code });
         return sendProxyError(res, status, code, err.message, 'Retry or check upstream availability.');
       }
 
@@ -444,16 +470,14 @@ export function createProxyServer({
             if (refreshed && refreshed.accessToken !== cred.accessToken) {
               try {
                 upstream = await forwardUpstream({
-                  routed,
+                  ...forwardOpts,
                   cred: refreshed,
                   activeSecrets: vaultResolver.getAllActiveSecrets(),
-                  reqBody,
-                  fetchImpl,
                 });
               } catch (err) {
                 const status = err.status || 502;
                 const code = err.code || 'upstream_error';
-                audit({ ...baseAudit, ...confirmAudit, status, decision: 'error', errorCode: code });
+                audit({ ...baseAudit, ...confirmAudit, status, decision: status < 500 ? 'deny' : 'error', errorCode: code });
                 return sendProxyError(res, status, code, err.message, 'Retry or check upstream availability.');
               }
               if (upstream.status === 401) {
@@ -461,11 +485,47 @@ export function createProxyServer({
               }
             }
           }
+        } else if (routed.binding.auth.type === 'cookie') {
+          vaultResolver.evictCookiePartition?.(routed.binding.id, routed.binding.origin);
+          if (vaultResolver.claimCookie401Retry?.(routed.binding.id)) {
+            let relogged;
+            try {
+              relogged = await vaultResolver.resolveCredentials(routed.binding, { force: true });
+            } catch (err) {
+              const status = err instanceof VaultError ? err.status : 502;
+              const code = err instanceof VaultError ? err.code : 'vault_error';
+              audit({ ...baseAudit, ...confirmAudit, status, decision: 'deny', errorCode: code });
+              return sendProxyError(res, status, code, err.message, err.remediation || 'Run: sap unlock');
+            }
+            try {
+              upstream = await forwardUpstream({
+                ...forwardOpts,
+                cred: relogged,
+                activeSecrets: vaultResolver.getAllActiveSecrets(),
+              });
+            } catch (err) {
+              const status = err.status || 502;
+              const code = err.code || 'upstream_error';
+              audit({ ...baseAudit, ...confirmAudit, status, decision: status < 500 ? 'deny' : 'error', errorCode: code });
+              return sendProxyError(res, status, code, err.message, 'Retry or check upstream availability.');
+            }
+            if (upstream.status === 401) {
+              vaultResolver.evictCookiePartition?.(routed.binding.id, routed.binding.origin);
+            }
+          }
         } else {
           vaultResolver.evictOn401(routed.binding.id);
         }
       }
-      audit({ ...baseAudit, ...confirmAudit, status: upstream.status, decision: 'allow' });
+      audit({
+        ...baseAudit,
+        pathname: upstream.finalPathname ?? baseAudit.pathname,
+        queryKeys: upstream.finalQueryKeys ?? baseAudit.queryKeys,
+        ...(upstream.redirectCount > 0 ? { redirectCount: upstream.redirectCount } : {}),
+        ...confirmAudit,
+        status: upstream.status,
+        decision: 'allow',
+      });
       res.writeHead(upstream.status, upstream.headers);
       res.end(method === 'HEAD' || upstream.body.length === 0 ? undefined : upstream.body);
     } catch (err) {
