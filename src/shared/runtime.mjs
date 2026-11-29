@@ -11,10 +11,12 @@ export const ALLOWED_ENV_KEYS = new Set(
 );
 
 export const SYSTEM_BIN_DIRS = ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin'];
+export const ROOT_BIN_DIRS = ['/usr/local/bin', '/usr/bin'];
 export const MAX_SOCKET_PATH_BYTES = 103;
 export const CONTROL_RE = /[\x00-\x1F\x7F-\x9F\u2028\u2029\p{Cf}\p{Cs}]/u;
 export const QUERY_VALUE_CONTROL_RE = /[\x00-\x1F\x7F-\x9F\u2028\u2029\p{Cs}]/u;
-const CF_ENCODING_RE = /^0x[0-9A-Fa-f]+:0x[0-9A-Fa-f]+:0x[0-9A-Fa-f]+$/;
+const CF_ENCODING_RE = /^0x[0-9A-Fa-f]{1,8}:(?:0x[0-9A-Fa-f]{1,8}|\d{1,10}):(?:0x[0-9A-Fa-f]{1,8}|\d{1,10})$/;
+const DARWIN_OS_ROOT_SYMLINKS = new Set(['/tmp', '/var', '/etc']);
 
 export const currentUid = () => os.userInfo().uid;
 
@@ -40,8 +42,8 @@ export function defaultPaths() {
   };
 }
 
-export function isTrustedModeAndOwner(st, { myUid, myGid, strictRoot }) {
-  if (strictRoot) return st.uid === 0 && (st.mode & 0o022) === 0;
+export function isTrustedModeAndOwner(st, { myUid, myGid, strictRoot, expectedRootUid = 0 }) {
+  if (strictRoot) return st.uid === expectedRootUid && (st.mode & 0o022) === 0;
   if (st.uid !== 0 && st.uid !== myUid) return false;
   if ((st.mode & 0o002) !== 0) return false; // Never allow world-writable
   if ((st.mode & 0o020) !== 0) {
@@ -52,12 +54,20 @@ export function isTrustedModeAndOwner(st, { myUid, myGid, strictRoot }) {
   return true;
 }
 
-export function verifyTrustedScriptPath(scriptPath, { strictRoot = false } = {}) {
+function isTrustedSymlinkOwner(linkStat, { myUid, strictRoot, expectedRootUid = 0 }) {
+  return strictRoot ? linkStat.uid === expectedRootUid : (linkStat.uid === 0 || linkStat.uid === myUid);
+}
+
+export function verifyTrustedScriptPath(scriptPath, { strictRoot = false, expectedRootUid = 0 } = {}) {
   if (typeof scriptPath !== 'string' || !scriptPath) {
     throw new Error('Server entrypoint path must be a non-empty string');
   }
   const info = os.userInfo();
-  const opts = { myUid: info.uid, myGid: info.gid, strictRoot };
+  const opts = { myUid: info.uid, myGid: info.gid, strictRoot, expectedRootUid };
+  const linkStat = fs.lstatSync(scriptPath);
+  if (linkStat.isSymbolicLink() && !isTrustedSymlinkOwner(linkStat, opts)) {
+    throw new Error(`Untrusted server entrypoint symlink: ${scriptPath}`);
+  }
   const real = fs.realpathSync(scriptPath);
   const fileStat = fs.lstatSync(real);
   if (!fileStat.isFile() || !isTrustedModeAndOwner(fileStat, opts)) {
@@ -71,32 +81,60 @@ export function verifyTrustedScriptPath(scriptPath, { strictRoot = false } = {})
   return real;
 }
 
-export function resolveSystemBinary(name, { dirs = SYSTEM_BIN_DIRS, strictRoot = false } = {}) {
+export function verifyTrustedExecutablePath(binPath, { strictRoot = false, expectedRootUid = 0 } = {}) {
+  if (typeof binPath !== 'string' || !binPath) {
+    throw new Error('Executable path must be a non-empty string');
+  }
+  const info = os.userInfo();
+  const opts = { myUid: info.uid, myGid: info.gid, strictRoot, expectedRootUid };
+  const linkStat = fs.lstatSync(binPath);
+  if (linkStat.isSymbolicLink() && !isTrustedSymlinkOwner(linkStat, opts)) {
+    throw new Error(`Untrusted executable symlink: ${binPath}`);
+  }
+  const real = fs.realpathSync(binPath);
+  const fileStat = fs.lstatSync(real);
+  if (!fileStat.isFile() || (fileStat.mode & 0o111) === 0 || !isTrustedModeAndOwner(fileStat, opts)) {
+    throw new Error(`Untrusted executable file: ${real}`);
+  }
+  const parentDir = path.dirname(real);
+  const parentStat = fs.lstatSync(parentDir);
+  if (!parentStat.isDirectory() || !isTrustedModeAndOwner(parentStat, opts)) {
+    throw new Error(`Untrusted executable parent directory: ${parentDir}`);
+  }
+  return real;
+}
+
+export function resolveSystemBinary(name, { dirs = SYSTEM_BIN_DIRS, strictRoot = false, expectedRootUid = 0 } = {}) {
   if (!name || name.includes('/') || name.includes('..')) {
     throw new Error(`Invalid binary name: ${name}`);
   }
   const info = os.userInfo();
-  const opts = { myUid: info.uid, myGid: info.gid, strictRoot };
+  const opts = { myUid: info.uid, myGid: info.gid, strictRoot, expectedRootUid };
 
   for (const dir of dirs) {
-    let dirStat;
+    let dirLinkStat;
+    let realDirStat;
     try {
-      dirStat = fs.statSync(dir);
+      dirLinkStat = fs.lstatSync(dir);
+      if (dirLinkStat.isSymbolicLink() && !isTrustedSymlinkOwner(dirLinkStat, opts)) continue;
+      realDirStat = fs.lstatSync(fs.realpathSync(dir));
     } catch {
       continue;
     }
-    if (!dirStat.isDirectory() || !isTrustedModeAndOwner(dirStat, opts)) continue;
+    if (!realDirStat.isDirectory() || !isTrustedModeAndOwner(realDirStat, opts)) continue;
 
     const candidate = path.join(dir, name);
-    let binStat;
     try {
-      binStat = fs.statSync(candidate);
-      const realStat = fs.lstatSync(fs.realpathSync(candidate));
-      if (!realStat.isFile() || !isTrustedModeAndOwner(realStat, opts)) continue;
+      const linkStat = fs.lstatSync(candidate);
+      if (linkStat.isSymbolicLink() && !isTrustedSymlinkOwner(linkStat, opts)) continue;
+      const realPath = fs.realpathSync(candidate);
+      const realStat = fs.lstatSync(realPath);
+      if (!realStat.isFile() || (realStat.mode & 0o111) === 0 || !isTrustedModeAndOwner(realStat, opts)) continue;
+      const realParentStat = fs.lstatSync(path.dirname(realPath));
+      if (!realParentStat.isDirectory() || !isTrustedModeAndOwner(realParentStat, opts)) continue;
     } catch {
       continue;
     }
-    if (!binStat.isFile() || (binStat.mode & 0o111) === 0 || !isTrustedModeAndOwner(binStat, opts)) continue;
     return candidate;
   }
   throw new Error(`Trusted system binary not found: ${name}`);
@@ -142,17 +180,107 @@ export function buildCleanEnv() {
   return env;
 }
 
-export function findUnexpectedEnvKeys(env = process.env) {
+export function findUnexpectedEnvKeys(env = process.env, { platform = process.platform } = {}) {
+  const allowed = platform === 'linux'
+    ? new Set(['HOME', 'USER', 'LOGNAME', 'TMPDIR', 'LANG', 'XDG_RUNTIME_DIR'])
+    : new Set(['HOME', 'USER', 'LOGNAME', 'TMPDIR', 'LANG']);
   return Object.keys(env).filter((k) => {
-    if (ALLOWED_ENV_KEYS.has(k)) return false;
-    if (process.platform === 'darwin' && k === '__CF_USER_TEXT_ENCODING' && CF_ENCODING_RE.test(String(env[k] ?? ''))) {
+    if (allowed.has(k)) return false;
+    if (platform === 'darwin' && k === '__CF_USER_TEXT_ENCODING' && CF_ENCODING_RE.test(String(env[k] ?? ''))) {
       return false;
     }
     return true;
   });
 }
 
-export function verifyPrivateDir(dirPath, { create = false } = {}) {
+function normalizeDarwinOsPrefix(p, platform) {
+  if (platform !== 'darwin') return p;
+  for (const sym of DARWIN_OS_ROOT_SYMLINKS) {
+    if (p === sym || p.startsWith(sym + '/')) {
+      return '/private' + p;
+    }
+  }
+  return p;
+}
+
+export function assertSafeAncestors(targetPath, { platform = process.platform } = {}) {
+  let cur = path.dirname(path.resolve(targetPath));
+  const visited = new Set();
+  while (cur && !visited.has(cur)) {
+    visited.add(cur);
+    let st;
+    try {
+      st = fs.lstatSync(cur);
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      if (!(platform === 'darwin' && st.uid === 0 && DARWIN_OS_ROOT_SYMLINKS.has(cur))) {
+        throw new Error(`Ancestor symlink detected: ${cur}`);
+      }
+    } else if (st.isDirectory()) {
+      const worldWritable = (st.mode & 0o002) !== 0;
+      const sticky = (st.mode & 0o1000) !== 0;
+      if (worldWritable && !sticky) {
+        throw new Error(`World-writable non-sticky ancestor directory: ${cur}`);
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+}
+
+export function verifyHardenedConfigFile(configPath, { expectedRootUid = 0, platform = process.platform } = {}) {
+  const resolved = path.resolve(configPath);
+  const dir = path.dirname(resolved);
+  assertSafeAncestors(resolved, { platform });
+
+  const dirStat = fs.lstatSync(dir);
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new Error(`Hardened config directory must be a real non-symlink directory: ${dir}`);
+  }
+  if (dirStat.uid !== expectedRootUid) {
+    throw new Error(`Hardened config directory must be owned by uid ${expectedRootUid} (got ${dirStat.uid}): ${dir}`);
+  }
+  if ((dirStat.mode & 0o022) !== 0) {
+    throw new Error(`Hardened config directory must not be group/world-writable (got 0${(dirStat.mode & 0o777).toString(8)}): ${dir}`);
+  }
+  const expectedRealDir = normalizeDarwinOsPrefix(dir, platform);
+  if (fs.realpathSync(dir) !== expectedRealDir) {
+    throw new Error(`Hardened config directory path contains symlink: ${dir}`);
+  }
+
+  let fd;
+  try {
+    fd = fs.openSync(resolved, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error(`Hardened config path is not a regular file: ${resolved}`);
+    }
+    if (st.uid !== expectedRootUid) {
+      throw new Error(`Hardened config file must be owned by uid ${expectedRootUid} (got ${st.uid}): ${resolved}`);
+    }
+    if ((st.mode & 0o022) !== 0) {
+      throw new Error(`Hardened config file must not be group/world-writable (got 0${(st.mode & 0o777).toString(8)}): ${resolved}`);
+    }
+    if ((st.mode & 0o111) !== 0) {
+      throw new Error(`Hardened config file must not be executable (got 0${(st.mode & 0o777).toString(8)}): ${resolved}`);
+    }
+    const rawBytes = fs.readFileSync(fd);
+    return { path: resolved, rawBytes, stat: st };
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+export function verifyPrivateDir(dirPath, { create = false, expectedOwnerUid = currentUid() } = {}) {
   const resolved = path.resolve(dirPath);
   if (create && !fs.existsSync(resolved)) {
     fs.mkdirSync(resolved, { recursive: true, mode: 0o700 });
@@ -160,7 +288,7 @@ export function verifyPrivateDir(dirPath, { create = false } = {}) {
   }
   const st = fs.lstatSync(resolved);
   if (!st.isDirectory()) throw new Error(`Path is not a directory: ${resolved}`);
-  if (st.uid !== currentUid()) throw new Error(`Directory not owned by current user: ${resolved}`);
+  if (st.uid !== expectedOwnerUid) throw new Error(`Directory not owned by expected user (${expectedOwnerUid}): ${resolved}`);
   if ((st.mode & 0o777) !== 0o700) {
     throw new Error(`Directory must have mode 0700 (got 0${(st.mode & 0o777).toString(8)}): ${resolved}`);
   }
@@ -168,12 +296,12 @@ export function verifyPrivateDir(dirPath, { create = false } = {}) {
   return resolved;
 }
 
-export function verifyPrivateFile(filePath) {
+export function verifyPrivateFile(filePath, { expectedOwnerUid = currentUid() } = {}) {
   const resolved = path.resolve(filePath);
-  verifyPrivateDir(path.dirname(resolved));
+  verifyPrivateDir(path.dirname(resolved), { expectedOwnerUid });
   const st = fs.lstatSync(resolved);
   if (!st.isFile()) throw new Error(`Path is not a regular file: ${resolved}`);
-  if (st.uid !== currentUid()) throw new Error(`File not owned by current user: ${resolved}`);
+  if (st.uid !== expectedOwnerUid) throw new Error(`File not owned by expected user (${expectedOwnerUid}): ${resolved}`);
   if ((st.mode & 0o777) !== 0o600) {
     throw new Error(`File must have mode 0600 (got 0${(st.mode & 0o777).toString(8)}): ${resolved}`);
   }
@@ -181,16 +309,16 @@ export function verifyPrivateFile(filePath) {
   return resolved;
 }
 
-export function validateSocketPath(sockPath, { createParent = false } = {}) {
+export function validateSocketPath(sockPath, { createParent = false, expectedOwnerUid = currentUid() } = {}) {
   if (!sockPath || !path.isAbsolute(sockPath)) throw new Error(`Socket path must be absolute: ${sockPath}`);
   if (Buffer.byteLength(sockPath) > MAX_SOCKET_PATH_BYTES) {
     throw new Error(`Socket path exceeds ${MAX_SOCKET_PATH_BYTES} bytes (${Buffer.byteLength(sockPath)}): ${sockPath}`);
   }
-  verifyPrivateDir(path.dirname(sockPath), { create: createParent });
+  verifyPrivateDir(path.dirname(sockPath), { create: createParent, expectedOwnerUid });
   return sockPath;
 }
 
-export function validateExistingSocketPath(sockPath) {
+export function validateExistingSocketPath(sockPath, { expectedOwnerUid = currentUid() } = {}) {
   if (!sockPath || !path.isAbsolute(sockPath)) throw new Error(`Socket path must be absolute: ${sockPath}`);
   if (Buffer.byteLength(sockPath) > MAX_SOCKET_PATH_BYTES) {
     throw new Error(`Socket path exceeds ${MAX_SOCKET_PATH_BYTES} bytes (${Buffer.byteLength(sockPath)}): ${sockPath}`);
@@ -202,7 +330,7 @@ export function validateExistingSocketPath(sockPath) {
     if (err.code === 'ENOENT') return { exists: false, socketPath: sockPath };
     throw err;
   }
-  validateSocketPath(sockPath);
+  validateSocketPath(sockPath, { expectedOwnerUid });
   return { exists: true, socketPath: sockPath };
 }
 

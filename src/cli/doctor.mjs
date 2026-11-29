@@ -3,13 +3,21 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import {
   currentUid,
+  defaultPaths,
   probeHealth,
   resolveSystemBinary,
+  ROOT_BIN_DIRS,
   udsRequest,
   validateExistingSocketPath,
+  verifyHardenedConfigFile,
   verifyPrivateDir,
   verifyPrivateFile,
 } from '../shared/runtime.mjs';
+import {
+  DEFAULT_HARDENED_PREFIX,
+  DEFAULT_PLIST_DIR,
+  verifyHardenedInstallation,
+} from './install.mjs';
 import {
   checkDaemonCompatibility,
   compareSemver,
@@ -21,7 +29,7 @@ import {
 import { evaluatePolicy, loadRouterConfig } from '../proxy/router.mjs';
 import { PROVIDERS, getProvider } from '../proxy/providers/index.mjs';
 
-const OS_ROOT_SYMLINKS = new Set(['/var', '/tmp']);
+const OS_ROOT_SYMLINKS = new Set(['/var', '/tmp', '/etc']);
 
 function checkAncestors(targetPath, platform) {
   const issues = [];
@@ -60,7 +68,7 @@ function checkAncestors(targetPath, platform) {
   return { issues, notes };
 }
 
-function checkOptionalPrivateFile(filePath) {
+function checkOptionalPrivateFile(filePath, { expectedOwnerUid = currentUid() } = {}) {
   let st;
   try {
     st = fs.lstatSync(filePath);
@@ -70,14 +78,14 @@ function checkOptionalPrivateFile(filePath) {
   }
   if (st.isSymbolicLink()) throw new Error(`Runtime file must not be a symlink: ${filePath}`);
   if (!st.isFile()) throw new Error(`Runtime path is not a regular file: ${filePath}`);
-  if (st.uid !== currentUid()) throw new Error(`Runtime file not owned by current user: ${filePath}`);
+  if (st.uid !== expectedOwnerUid) throw new Error(`Runtime file not owned by expected user (${expectedOwnerUid}): ${filePath}`);
   if ((st.mode & 0o777) !== 0o600) {
     throw new Error(`Runtime file must have mode 0600 (got 0${(st.mode & 0o777).toString(8)}): ${filePath}`);
   }
   return { status: 'ok', mode: '0600' };
 }
 
-function checkPathHygiene(socketPath, configPath, platform) {
+function checkPathHygiene(socketPath, configPath, platform, { expectedOwnerUid = currentUid() } = {}) {
   const issues = [];
   const ancestorNotes = [];
   const runtimeDir = path.dirname(path.resolve(socketPath));
@@ -98,23 +106,23 @@ function checkPathHygiene(socketPath, configPath, platform) {
 
   if (runtimeDirExists) {
     try {
-      verifyPrivateDir(runtimeDir);
+      verifyPrivateDir(runtimeDir, { expectedOwnerUid });
       detail.runtimeDir = 'ok';
     } catch (err) {
       issues.push(err.message);
     }
     try {
-      detail.auditLog = checkOptionalPrivateFile(path.join(runtimeDir, 'audit.jsonl')).status;
+      detail.auditLog = checkOptionalPrivateFile(path.join(runtimeDir, 'audit.jsonl'), { expectedOwnerUid }).status;
     } catch (err) {
       issues.push(err.message);
     }
     try {
-      detail.daemonErrLog = checkOptionalPrivateFile(path.join(runtimeDir, 'daemon.err.log')).status;
+      detail.daemonErrLog = checkOptionalPrivateFile(path.join(runtimeDir, 'daemon.err.log'), { expectedOwnerUid }).status;
     } catch (err) {
       issues.push(err.message);
     }
     try {
-      detail.loginToken = checkOptionalPrivateFile(path.join(runtimeDir, 'login.token')).status;
+      detail.loginToken = checkOptionalPrivateFile(path.join(runtimeDir, 'login.token'), { expectedOwnerUid }).status;
     } catch (err) {
       issues.push(err.message);
     }
@@ -223,6 +231,12 @@ export async function runDoctorChecks({
   probeTimeoutMs = 5_000,
   platform = process.platform,
   resolveBinaryImpl = resolveSystemBinary,
+  hardened = false,
+  prefix = DEFAULT_HARDENED_PREFIX,
+  plistDir = DEFAULT_PLIST_DIR,
+  expectedRootUid = 0,
+  runtimeOwnerUid = undefined,
+  currentUidImpl = currentUid,
 }) {
   const checks = [];
   let ok = true;
@@ -237,8 +251,41 @@ export async function runDoctorChecks({
     }
   };
 
+  let hardenedMeta = null;
+  if (hardened) {
+    check('hardened_install', () => {
+      const info = verifyHardenedInstallation({ prefix, plistDir, expectedRootUid, platform });
+      hardenedMeta = info.meta;
+      return {
+        prefix: info.prefix,
+        entryPath: info.entryPath,
+        markerPath: info.markerPath,
+        seatbeltPath: info.seatbeltPath,
+        ...(info.plistPath ? { plistPath: info.plistPath } : {}),
+        targetUid: info.targetUid,
+      };
+    });
+  }
+
+  let effectiveOwnerUid = runtimeOwnerUid;
+  let effectiveSocketPath = socketPath;
+  const curUid = currentUidImpl();
+  if (hardened && curUid === expectedRootUid && hardenedMeta) {
+    if (effectiveOwnerUid === undefined && Number.isInteger(hardenedMeta.targetUid)) {
+      effectiveOwnerUid = hardenedMeta.targetUid;
+    }
+    if (hardenedMeta.socketPath && (!effectiveSocketPath || effectiveSocketPath === defaultPaths().socketPath)) {
+      effectiveSocketPath = hardenedMeta.socketPath;
+    }
+  }
+  if (effectiveOwnerUid === undefined) {
+    effectiveOwnerUid = curUid;
+  }
+
   const nodeOk = check('node_binary', () => {
-    const binary = resolveBinaryImpl('node');
+    const binary = hardened
+      ? resolveBinaryImpl('node', { dirs: ROOT_BIN_DIRS, strictRoot: true, expectedRootUid })
+      : resolveBinaryImpl('node');
     const version = execFileSync(binary, ['-p', 'process.versions.node'], {
       env: {},
       encoding: 'utf8',
@@ -254,13 +301,17 @@ export async function runDoctorChecks({
 
   let socketPathSafe = false;
   const sockOk = check('socket_path', () => {
-    const sock = validateExistingSocketPath(socketPath);
+    const sock = validateExistingSocketPath(effectiveSocketPath, { expectedOwnerUid: effectiveOwnerUid });
     socketPathSafe = sock.exists;
-    if (!sock.exists) return { status: 'not_created_yet', path: socketPath };
+    if (!sock.exists) return { status: 'not_created_yet', path: effectiveSocketPath };
     return sock.socketPath;
   });
-  const permsOk = check('hosts_permissions', () => verifyPrivateFile(configPath));
-  check('path_hygiene', () => checkPathHygiene(socketPath, configPath, platform));
+  const permsOk = check('hosts_permissions', () =>
+    hardened
+      ? verifyHardenedConfigFile(configPath, { expectedRootUid, platform }).path
+      : verifyPrivateFile(configPath, { expectedOwnerUid: effectiveOwnerUid }),
+  );
+  check('path_hygiene', () => checkPathHygiene(effectiveSocketPath, configPath, platform, { expectedOwnerUid: effectiveOwnerUid }));
 
   let loadedState = null;
   const schemaOk = check('config_schema', () => {
@@ -288,7 +339,13 @@ export async function runDoctorChecks({
       const requiresWrite = Object.values(loadedState.bindings).some(
         (b) => b.secret.provider === providerId && b.auth?.type === 'oauth',
       );
-      check(`provider_${providerId}`, () => provider.doctorCheck(providerCfg, { requiresWrite }));
+      check(`provider_${providerId}`, () =>
+        provider.doctorCheck(providerCfg, {
+          requiresWrite,
+          strictRoot: hardened,
+          expectedRootUid,
+        }),
+      );
     }
 
     const { hasDialog, hasNotify } = detectConfirmUsage(loadedState);
@@ -310,7 +367,11 @@ export async function runDoctorChecks({
         }
       } else {
         try {
-          const binary = resolveBinaryImpl('osascript', { dirs: ['/usr/bin'] });
+          const binary = resolveBinaryImpl('osascript', {
+            dirs: ['/usr/bin'],
+            strictRoot: hardened,
+            expectedRootUid: hardened ? 0 : expectedRootUid,
+          });
           checks.push({ name: 'confirm_dialog', ok: true, detail: { binary } });
         } catch (err) {
           if (hasDialog) {
@@ -338,9 +399,19 @@ export async function runDoctorChecks({
     }
   }
 
-  let health = socketPathSafe ? await probeHealth(socketPath) : null;
+  let health = socketPathSafe ? await probeHealth(effectiveSocketPath) : null;
   if (!health?.ok) {
+    if (hardened) ok = false;
     checks.push({ name: 'daemon', ok: false, detail: 'stopped' });
+  } else if (hardened && health.hardened !== true) {
+    ok = false;
+    checks.push({
+      name: 'daemon',
+      ok: false,
+      error: 'Running daemon is not in Hardened Profile mode (health.hardened !== true)',
+      remediation: 'Run: sudo sap install --hardened',
+      detail: health,
+    });
   } else {
     const compat = checkDaemonCompatibility(health);
     const warnings = [];
@@ -408,7 +479,7 @@ export async function runDoctorChecks({
             });
           } else {
             const verifyRes = await udsRequest({
-              socketPath,
+              socketPath: effectiveSocketPath,
               method: 'POST',
               reqPath: '/__verify',
               headers: { 'content-type': 'application/json' },

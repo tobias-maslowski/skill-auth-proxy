@@ -2,7 +2,17 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { currentUid, defaultPaths, findUnexpectedEnvKeys, validateSocketPath } from '../shared/runtime.mjs';
+import { fileURLToPath } from 'node:url';
+import {
+  currentUid,
+  defaultPaths,
+  findUnexpectedEnvKeys,
+  probeHealth,
+  validateSocketPath,
+  verifyTrustedExecutablePath,
+  verifyTrustedScriptPath,
+} from '../shared/runtime.mjs';
+import { acquireLock } from '../cli/ensure-proxy.mjs';
 import { SAP_PROTOCOL_VERSION, SAP_VERSION } from '../shared/version.mjs';
 import { createConfirmationManager, mergeConfirmConfigs } from './confirm.mjs';
 import { evaluateGraphqlRequest, GraphqlPolicyError } from './graphql.mjs';
@@ -31,6 +41,7 @@ export function createProxyServer({
   confirmImpl,
   notifyImpl,
   strictRoot = false,
+  hardened = false,
   auditLogPath = null,
   fetchImpl = fetch,
   idleTimeoutMs = 15 * 60_000,
@@ -38,6 +49,9 @@ export function createProxyServer({
   version = SAP_VERSION,
   protocolVersion = SAP_PROTOCOL_VERSION,
 }) {
+  const isHardened = Boolean(hardened);
+  const effectiveIdleTimeoutMs = isHardened ? 0 : idleTimeoutMs;
+  const effectiveOnIdle = isHardened ? null : onIdle;
   const audit = (entry) => appendAuditLog(auditLogPath, entry);
   const mgr = confirmationManager ?? createConfirmationManager({ confirmImpl, notifyImpl, strictRoot });
   const vaultResolver = vault ?? createVaultResolver({
@@ -79,7 +93,7 @@ export function createProxyServer({
   let evictTimer = null;
 
   function resetIdleTimer() {
-    if (!idleTimeoutMs || idleTimeoutMs <= 0) return;
+    if (!effectiveIdleTimeoutMs || effectiveIdleTimeoutMs <= 0) return;
     if (idleTimer) clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
       if (
@@ -88,11 +102,11 @@ export function createProxyServer({
         mgr.getPendingCount() === 0 &&
         oauthManager.getPendingCount() === 0
       ) {
-        onIdle?.();
+        effectiveOnIdle?.();
       } else {
         resetIdleTimer();
       }
-    }, idleTimeoutMs);
+    }, effectiveIdleTimeoutMs);
     idleTimer.unref();
   }
 
@@ -143,6 +157,7 @@ export function createProxyServer({
           pid: process.pid,
           version,
           protocolVersion,
+          hardened: isHardened,
           configHash: state.configHash ?? null,
           busy:
             inFlightRequests > 1 ||
@@ -568,11 +583,30 @@ export function parseServeArgs(argv) {
   let socketPath = defaults.socketPath;
   let configPath = defaults.configPath;
   let auditLogPath = defaults.auditLogPath;
+  let hardened = false;
+  let targetUid = null;
   const seen = new Set();
 
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
-    if (flag === '--socket' || flag === '--config' || flag === '--audit-log') {
+    if (flag === '--hardened') {
+      if (seen.has(flag)) throw new Error('Duplicate argument: --hardened');
+      seen.add(flag);
+      hardened = true;
+    } else if (flag === '--target-uid') {
+      if (seen.has(flag)) throw new Error('Duplicate argument: --target-uid');
+      const val = argv[i + 1];
+      if (typeof val !== 'string' || !/^\d+$/.test(val)) {
+        throw new Error(`Invalid --target-uid value: ${val}`);
+      }
+      const parsedUid = Number(val);
+      if (!Number.isInteger(parsedUid) || parsedUid < 1 || parsedUid > 2147483647) {
+        throw new Error(`--target-uid must be an integer between 1 and 2147483647 (got ${val})`);
+      }
+      seen.add(flag);
+      targetUid = parsedUid;
+      i++;
+    } else if (flag === '--socket' || flag === '--config' || flag === '--audit-log') {
       if (seen.has(flag)) throw new Error(`Duplicate argument: ${flag}`);
       const val = argv[i + 1];
       if (typeof val !== 'string' || val.length === 0) throw new Error(`Argument ${flag} requires a non-empty value`);
@@ -585,32 +619,123 @@ export function parseServeArgs(argv) {
       throw new Error(`Unknown or incomplete argument: ${flag}`);
     }
   }
-  return { socketPath, configPath, auditLogPath };
+  return { socketPath, configPath, auditLogPath, hardened, targetUid };
 }
 
-export async function runProxyDaemon(argv) {
+const MAX_HARDENED_ERR_LOG_BYTES = 1024 * 1024;
+
+function openHardenedErrLog(runtimeDir, uid = currentUid()) {
+  const errLogPath = path.join(runtimeDir, 'daemon.err.log');
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW;
+  const fd = fs.openSync(errLogPath, flags, 0o600);
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.uid !== uid) {
+      throw new Error(`Untrusted daemon.err.log: ${errLogPath}`);
+    }
+    if ((st.mode & 0o777) !== 0o600) fs.fchmodSync(fd, 0o600);
+    if (st.size > MAX_HARDENED_ERR_LOG_BYTES) {
+      fs.ftruncateSync(fd, 0);
+    }
+    return fd;
+  } catch (err) {
+    try { fs.closeSync(fd); } catch {}
+    throw err;
+  }
+}
+
+export async function runProxyDaemon(argv, { expectedRootUid = 0, currentUidImpl = currentUid } = {}) {
   const unexpected = findUnexpectedEnvKeys(process.env);
   if (unexpected.length > 0) {
     process.stderr.write(JSON.stringify({ error: 'unsafe_environment', reason: `Unexpected environment variables: ${unexpected.join(', ')}` }) + '\n');
     process.exit(78);
   }
+  let errLogFd = null;
+  const writeDaemonErr = (line) => {
+    process.stderr.write(line);
+    if (errLogFd !== null) {
+      try { fs.writeSync(errLogFd, line, undefined, 'utf8'); } catch {}
+    }
+  };
   try {
-    const { socketPath, configPath, auditLogPath } = parseServeArgs(argv);
-    const state = loadRouterConfig(configPath);
+    const { socketPath, configPath, auditLogPath, hardened, targetUid } = parseServeArgs(argv);
+
+    // Multi-user LaunchAgent guard: clean exit 0 without touching target user's files
+    if (targetUid !== null && currentUidImpl() !== targetUid) {
+      process.exit(0);
+    }
+
+    if (hardened) {
+      verifyTrustedExecutablePath(process.execPath, { strictRoot: true, expectedRootUid });
+      const isEval = process.execArgv.includes('-e') || process.execArgv.includes('--eval');
+      const scriptPath = isEval ? fileURLToPath(import.meta.url) : process.argv[1];
+      verifyTrustedScriptPath(scriptPath, { strictRoot: true, expectedRootUid });
+    }
+
+    // Load & validate config and construct server BEFORE touching socketPath or proxy.lock
+    const state = loadRouterConfig(configPath, { hardened, expectedRootUid });
     let proxy;
     let shuttingDown = false;
     const shutdown = () => {
       if (shuttingDown) return;
       shuttingDown = true;
-      if (!proxy) process.exit(0);
-      proxy.close().finally(() => process.exit(0));
+      const done = () => {
+        if (errLogFd !== null) {
+          try { fs.closeSync(errLogFd); } catch {}
+          errLogFd = null;
+        }
+        process.exit(0);
+      };
+      if (!proxy) return done();
+      proxy.close().finally(done);
     };
-    proxy = createProxyServer({ state, auditLogPath, onIdle: shutdown });
+    proxy = createProxyServer({
+      state,
+      auditLogPath,
+      strictRoot: hardened,
+      hardened,
+      idleTimeoutMs: hardened ? 0 : undefined,
+      onIdle: hardened ? null : shutdown,
+    });
     process.on('SIGTERM', shutdown);
     process.on('SIGINT', shutdown);
-    await proxy.listen(socketPath);
+
+    if (hardened) {
+      validateSocketPath(socketPath, { createParent: true });
+      const runtimeDir = path.dirname(path.resolve(socketPath));
+      errLogFd = openHardenedErrLog(runtimeDir, currentUidImpl());
+      const lockDir = path.join(runtimeDir, 'proxy.lock');
+      const release = await acquireLock(lockDir);
+      try {
+        const existing = await probeHealth(socketPath, 500);
+        if (existing?.ok) {
+          release();
+          if (errLogFd !== null) {
+            try { fs.closeSync(errLogFd); } catch {}
+            errLogFd = null;
+          }
+          process.exit(0);
+        }
+        try {
+          const st = fs.lstatSync(socketPath);
+          if (!st.isSocket()) throw new Error(`Refusing to unlink non-socket path: ${socketPath}`);
+          fs.unlinkSync(socketPath);
+        } catch (err) {
+          if (err.code !== 'ENOENT') throw err;
+        }
+        await proxy.listen(socketPath);
+      } finally {
+        release();
+      }
+    } else {
+      await proxy.listen(socketPath);
+    }
   } catch (err) {
-    process.stderr.write(JSON.stringify({ error: 'startup_failed', reason: err.message }) + '\n');
+    writeDaemonErr(JSON.stringify({ error: 'startup_failed', reason: err.message }) + '\n');
+    if (errLogFd !== null) {
+      try { fs.closeSync(errLogFd); } catch {}
+      errLogFd = null;
+    }
     process.exit(1);
   }
 }

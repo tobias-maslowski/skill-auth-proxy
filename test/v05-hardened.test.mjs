@@ -429,7 +429,7 @@ test('5. installHardened & uninstallHardened work in both bundled and unbundled 
     // --- A. Unbundled source layout ---
     const unbundledPrefix = path.join(fx.base, 'unbundled-prefix');
     const unbundledPlistDir = path.join(fx.base, 'unbundled-plists');
-    const fakeHomeA = path.join(fx.base, 'home-a');
+    const fakeHomeA = path.join(fx.base, 'a');
     fs.mkdirSync(fakeHomeA, { mode: 0o755 });
 
     const launchctlCalls = [];
@@ -511,7 +511,7 @@ test('5. installHardened & uninstallHardened work in both bundled and unbundled 
     fs.writeFileSync(bundledSrc, '#!/usr/bin/env node\nconsole.log("bundled-sap");\n', { mode: 0o755 });
     const bundledPrefix = path.join(fx.base, 'bundled-prefix');
     const bundledPlistDir = path.join(fx.base, 'bundled-plists');
-    const fakeHomeB = path.join(fx.base, 'home-b');
+    const fakeHomeB = path.join(fx.base, 'b');
     fs.mkdirSync(fakeHomeB, { mode: 0o755 });
 
     const resBundled = await installHardened({
@@ -592,7 +592,7 @@ test('6. Installer symlink & TOCTOU adversarial corpus (atomic replace without v
   try {
     const prefix = path.join(fx.base, 'pfx');
     const plistDir = path.join(fx.base, 'plists');
-    const fakeHome = path.join(fx.base, 'home');
+    const fakeHome = path.join(fx.base, 'h');
     fs.mkdirSync(path.join(prefix, 'etc/skill-auth-proxy'), { recursive: true, mode: 0o755 });
     fs.mkdirSync(path.join(prefix, 'bin'), { recursive: true, mode: 0o755 });
     fs.mkdirSync(fakeHome, { mode: 0o755 });
@@ -662,7 +662,7 @@ test('6. Installer symlink & TOCTOU adversarial corpus (atomic replace without v
     );
 
     // Pre-planted symlink at <targetHome>/.skill-auth-proxy must fail closed
-    const symHome = path.join(fx.base, 'home-sym');
+    const symHome = path.join(fx.base, 's');
     fs.mkdirSync(symHome, { mode: 0o755 });
     const victimDir = path.join(fx.base, 'victim-dir');
     fs.mkdirSync(victimDir, { mode: 0o755 });
@@ -945,9 +945,11 @@ test('8. Hardened daemon startup order, --target-uid multi-user guard, __CF_USER
     const mismatchRes = spawnSync(
       process.execPath,
       [
+        '--input-type=module',
         '-e',
         `import { runProxyDaemon } from ${JSON.stringify(daemonModPath)};
          await runProxyDaemon(process.argv.slice(1), { expectedRootUid: ${myUid} });`,
+        '--',
         '--hardened',
         '--target-uid',
         String(myUid + 1),
@@ -969,9 +971,11 @@ test('8. Hardened daemon startup order, --target-uid multi-user guard, __CF_USER
       const badCfgRes = spawnSync(
         process.execPath,
         [
+          '--input-type=module',
           '-e',
           `import { runProxyDaemon } from ${JSON.stringify(daemonModPath)};
            await runProxyDaemon(process.argv.slice(1), { expectedRootUid: ${myUid} });`,
+          '--',
           '--hardened',
           '--target-uid',
           String(myUid),
@@ -998,6 +1002,7 @@ test('8. Hardened daemon startup order, --target-uid multi-user guard, __CF_USER
     const doomed = spawn(
       process.execPath,
       [
+        '--input-type=module',
         '-e',
         `import net from 'node:net';
          const s = net.createServer();
@@ -1018,9 +1023,11 @@ test('8. Hardened daemon startup order, --target-uid multi-user guard, __CF_USER
       process.execPath,
       [
         '--disable-sigusr1',
+        '--input-type=module',
         '-e',
         `import { runProxyDaemon } from ${JSON.stringify(daemonModPath)};
          await runProxyDaemon(process.argv.slice(1), { expectedRootUid: ${myUid} });`,
+        '--',
         '--hardened',
         '--target-uid',
         String(myUid),
@@ -1175,10 +1182,10 @@ test('10. sap doctor --hardened (console user, simulated sudo cross-UID, non-har
     assert.equal(badDocCli.stdout, '');
 
     // Install a valid hardened tree using expectedRootUid = myUid
+    // Use fx.base as fakeHome so <fakeHome>/.skill-auth-proxy/proxy.sock stays <= 103 bytes on macOS
     const prefix = path.join(fx.base, 'doc-pfx');
     const plistDir = path.join(fx.base, 'doc-plists');
-    const fakeHome = path.join(fx.base, 'doc-home');
-    fs.mkdirSync(fakeHome, { mode: 0o755 });
+    const fakeHome = fx.base;
 
     await installHardened({
       prefix,
