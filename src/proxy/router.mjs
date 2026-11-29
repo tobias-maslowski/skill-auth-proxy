@@ -16,6 +16,7 @@ import {
   validateGraphqlTransportHeaders,
 } from './graphql.mjs';
 import { PROVIDERS, getProvider } from './providers/index.mjs';
+import { COOKIE_NAME_RE } from './cookies.mjs';
 
 export const ALLOWED_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']);
 export const FORBIDDEN_HEADERS = new Set([
@@ -145,7 +146,13 @@ const ALLOWED_TOP_LEVEL_KEYS = new Set(['providers', 'bindings', 'notifications'
 const ALLOWED_BINDING_KEYS = new Set([
   'origin', 'secret', 'secretTtlSeconds', 'maxRequestBodyBytes', 'maxResponseBodyBytes', 'auth', 'policy',
 ]);
-const ALLOWED_POLICY_KEYS = new Set(['allow', 'deny', 'allowHeaders', 'allowQueryParams', 'graphql']);
+const ALLOWED_POLICY_KEYS = new Set(['allow', 'deny', 'allowHeaders', 'allowQueryParams', 'graphql', 'redirects']);
+const ALLOWED_REDIRECTS_KEYS = new Set(['mode', 'maxHops']);
+const ALLOWED_COOKIE_LOGIN_KEYS = new Set([
+  'url', 'method', 'format', 'fields', 'extraParams', 'headers', 'successStatuses', 'requiredCookies',
+]);
+const ALLOWED_COOKIE_SUCCESS_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const ALLOWED_GRAPHQL_POLICY_KEYS = new Set([
   'paths', 'allowOperations', 'allowMutations', 'denyMutations', 'allowIntrospection',
   'confirmMutations', 'confirmTtlSeconds', 'maxQueryBytes', 'maxTokens', 'maxDepth', 'trustedDocuments',
@@ -157,6 +164,7 @@ const ALLOWED_AUTH_KEYS = {
   bearer: new Set(['type', 'field']),
   basic: new Set(['type', 'usernameField', 'passwordField']),
   header: new Set(['type', 'headerName', 'field', 'prefix']),
+  cookie: new Set(['type', 'login']),
   oauth: new Set([
     'type',
     'clientId',
@@ -300,6 +308,197 @@ function validateOAuthConfig(auth, label) {
   };
 }
 
+function validateCookieAuthConfig(auth, origin, label) {
+  assertNoUnknownKeys(auth, ALLOWED_AUTH_KEYS.cookie, label);
+  const login = auth.login;
+  if (!login || typeof login !== 'object' || Array.isArray(login)) {
+    throw new Error(`${label}.login must be a JSON object`);
+  }
+  assertNoUnknownKeys(login, ALLOWED_COOKIE_LOGIN_KEYS, `${label}.login`);
+
+  const url = assertCanonicalHttpsEndpointUrl(login.url, `${label}.login.url`);
+  if (new URL(url).origin !== origin) {
+    throw new Error(`${label}.login.url origin must match binding origin ${origin}`);
+  }
+
+  const method = login.method !== undefined ? login.method : 'POST';
+  if (method !== 'POST') {
+    throw new Error(`${label}.login.method must be "POST"`);
+  }
+
+  const format = login.format !== undefined ? login.format : 'json';
+  if (format !== 'json' && format !== 'form') {
+    throw new Error(`${label}.login.format must be "json" or "form"`);
+  }
+
+  if (!login.fields || typeof login.fields !== 'object' || Array.isArray(login.fields)) {
+    throw new Error(`${label}.login.fields must be a non-empty JSON object`);
+  }
+  const fieldEntries = Object.entries(login.fields);
+  if (fieldEntries.length < 1 || fieldEntries.length > 8) {
+    throw new Error(`${label}.login.fields must contain between 1 and 8 entries`);
+  }
+  const fields = {};
+  for (const [k, v] of fieldEntries) {
+    if (
+      typeof k !== 'string' ||
+      !k ||
+      k.length > 128 ||
+      CONTROL_RE.test(k) ||
+      FORBIDDEN_OBJECT_KEYS.has(k)
+    ) {
+      throw new Error(`${label}.login.fields contains invalid payload key "${k}"`);
+    }
+    if (
+      typeof v !== 'string' ||
+      !v ||
+      v.length > 128 ||
+      CONTROL_RE.test(v) ||
+      v === 'sap_allowed_origin'
+    ) {
+      throw new Error(`${label}.login.fields.${k} must be a valid vault field name (not "sap_allowed_origin")`);
+    }
+    fields[k] = v;
+  }
+
+  const extraParams = {};
+  if (login.extraParams !== undefined) {
+    if (!login.extraParams || typeof login.extraParams !== 'object' || Array.isArray(login.extraParams)) {
+      throw new Error(`${label}.login.extraParams must be a JSON object`);
+    }
+    const extraEntries = Object.entries(login.extraParams);
+    if (extraEntries.length > 16) {
+      throw new Error(`${label}.login.extraParams must contain at most 16 entries`);
+    }
+    for (const [k, v] of extraEntries) {
+      if (
+        typeof k !== 'string' ||
+        !k ||
+        k.length > 128 ||
+        CONTROL_RE.test(k) ||
+        FORBIDDEN_OBJECT_KEYS.has(k)
+      ) {
+        throw new Error(`${label}.login.extraParams contains invalid key "${k}"`);
+      }
+      if (Object.hasOwn(fields, k)) {
+        throw new Error(`${label}.login.extraParams key "${k}" collides with login.fields`);
+      }
+      const validPrimitive =
+        (typeof v === 'string' && v.length <= 512 && !CONTROL_RE.test(v)) ||
+        (typeof v === 'number' && Number.isFinite(v)) ||
+        typeof v === 'boolean';
+      if (!validPrimitive) {
+        throw new Error(`${label}.login.extraParams.${k} must be a string (<=512 chars), finite number, or boolean`);
+      }
+      extraParams[k] = v;
+    }
+  }
+
+  const headers = {};
+  if (login.headers !== undefined) {
+    if (!login.headers || typeof login.headers !== 'object' || Array.isArray(login.headers)) {
+      throw new Error(`${label}.login.headers must be a JSON object`);
+    }
+    const hdrEntries = Object.entries(login.headers);
+    if (hdrEntries.length > 16) {
+      throw new Error(`${label}.login.headers must contain at most 16 entries`);
+    }
+    for (const [k, v] of hdrEntries) {
+      if (typeof k !== 'string' || !k || !HEADER_NAME_RE.test(k) || FORBIDDEN_OBJECT_KEYS.has(k)) {
+        throw new Error(`${label}.login.headers contains invalid header name "${k}"`);
+      }
+      const lower = asciiLower(k);
+      if (lower === 'content-type' || isForbiddenHeader(lower)) {
+        throw new Error(`${label}.login.headers forbids header "${k}"`);
+      }
+      if (Object.hasOwn(headers, lower)) {
+        throw new Error(`${label}.login.headers contains duplicate header "${lower}"`);
+      }
+      if (typeof v !== 'string' || v.length > 1024 || CONTROL_RE.test(v)) {
+        throw new Error(`${label}.login.headers.${k} must be a string (<=1024 chars) without control characters`);
+      }
+      headers[lower] = v;
+    }
+  }
+
+  let successStatuses = [200, 201, 204, 302, 303];
+  if (login.successStatuses !== undefined) {
+    if (!Array.isArray(login.successStatuses) || login.successStatuses.length < 1 || login.successStatuses.length > 16) {
+      throw new Error(`${label}.login.successStatuses must be a non-empty array of 1..16 status codes`);
+    }
+    const seen = new Set();
+    const deduped = [];
+    for (const st of login.successStatuses) {
+      const okStatus =
+        Number.isInteger(st) &&
+        ((st >= 200 && st <= 299) || ALLOWED_COOKIE_SUCCESS_REDIRECT_STATUSES.has(st));
+      if (!okStatus) {
+        throw new Error(`${label}.login.successStatuses contains invalid status code: ${st}`);
+      }
+      if (!seen.has(st)) {
+        seen.add(st);
+        deduped.push(st);
+      }
+    }
+    successStatuses = deduped;
+  }
+
+  let requiredCookies = [];
+  if (login.requiredCookies !== undefined) {
+    if (!Array.isArray(login.requiredCookies) || login.requiredCookies.length > 16) {
+      throw new Error(`${label}.login.requiredCookies must be an array of at most 16 cookie names`);
+    }
+    const seen = new Set();
+    const deduped = [];
+    for (const c of login.requiredCookies) {
+      if (typeof c !== 'string' || !COOKIE_NAME_RE.test(c)) {
+        throw new Error(`${label}.login.requiredCookies contains invalid cookie name "${c}"`);
+      }
+      if (!seen.has(c)) {
+        seen.add(c);
+        deduped.push(c);
+      }
+    }
+    requiredCookies = deduped;
+  }
+
+  return {
+    type: 'cookie',
+    login: {
+      url,
+      method,
+      format,
+      fields,
+      extraParams,
+      headers,
+      successStatuses,
+      requiredCookies,
+    },
+  };
+}
+
+function validateRedirectsPolicy(rawRedirects, label) {
+  if (rawRedirects === undefined) return null;
+  if (!rawRedirects || typeof rawRedirects !== 'object' || Array.isArray(rawRedirects)) {
+    throw new Error(`${label} must be a JSON object`);
+  }
+  assertNoUnknownKeys(rawRedirects, ALLOWED_REDIRECTS_KEYS, label);
+  if (rawRedirects.mode === 'off') {
+    if (rawRedirects.maxHops !== undefined && rawRedirects.maxHops !== 0) {
+      throw new Error(`${label}.maxHops must be omitted or 0 when mode is "off"`);
+    }
+    return null;
+  }
+  if (rawRedirects.mode === 'same-origin') {
+    const maxHops = rawRedirects.maxHops !== undefined ? rawRedirects.maxHops : 3;
+    if (!Number.isInteger(maxHops) || maxHops < 1 || maxHops > 5) {
+      throw new Error(`${label}.maxHops must be an integer between 1 and 5`);
+    }
+    return { mode: 'same-origin', maxHops };
+  }
+  throw new Error(`${label}.mode must be "off" or "same-origin"`);
+}
+
 function assertNoUnknownKeys(obj, allowed, label) {
   for (const key of Object.keys(obj)) {
     if (!allowed.has(key)) {
@@ -359,7 +558,12 @@ function validatePolicy(policy, label) {
   if (policy.graphql !== undefined) {
     normalizedGraphql = validateGraphqlPolicy(policy.graphql, `${label}.graphql`);
   }
-  return normalizedGraphql ? { ...policy, graphql: normalizedGraphql } : policy;
+  const normalizedRedirects = validateRedirectsPolicy(policy.redirects, `${label}.redirects`);
+  return {
+    ...policy,
+    ...(normalizedGraphql ? { graphql: normalizedGraphql } : {}),
+    redirects: normalizedRedirects,
+  };
 }
 
 function validateGraphqlPolicy(gql, label) {
@@ -582,6 +786,8 @@ export function validateHostsConfig(rawConfig, { providers: registry = PROVIDERS
       normalizedAuth = { type: 'header', headerName: hLower, field: auth.field, prefix };
     } else if (auth.type === 'oauth') {
       normalizedAuth = validateOAuthConfig(auth, `bindings.${id}.auth`);
+    } else if (auth.type === 'cookie') {
+      normalizedAuth = validateCookieAuthConfig(auth, origin, `bindings.${id}.auth`);
     } else {
       throw new Error(`bindings.${id}.auth.type unsupported: ${auth.type}`);
     }
@@ -932,6 +1138,101 @@ export function routeRequest({ method, url, headers = {}, rawHeaders = null, has
     queryKeys, forwardHeaders,
     confirm: policyEval.confirm,
     isGraphql,
+    upstreamUrl: `${binding.origin}${fullPath}${qs ? '?' + qs : ''}`,
+  };
+}
+
+/**
+ * Full per-hop Construct-Don't-Filter RFC 3986 + policy re-validation for same-origin redirects.
+ */
+export function validateRedirectHopTarget(binding, method, rawTarget) {
+  if (!ALLOWED_METHODS.has(method)) {
+    return { ok: false, status: 403, code: 'redirect_policy_denied', reason: `Method ${method} is not allowed on redirect` };
+  }
+  if (typeof rawTarget !== 'string' || !rawTarget.startsWith('/') || rawTarget.startsWith('//') || rawTarget.includes('#')) {
+    return { ok: false, status: 502, code: 'invalid_redirect_location', reason: 'Redirect target must be origin-form starting with a single /' };
+  }
+
+  const qIdx = rawTarget.indexOf('?');
+  const rawPath = qIdx === -1 ? rawTarget : rawTarget.slice(0, qIdx);
+  const rawQuery = qIdx === -1 ? '' : rawTarget.slice(qIdx + 1);
+
+  const rest = rawPath.slice(1);
+  if (rest.includes('//') || rawPath.endsWith('//')) {
+    return { ok: false, status: 502, code: 'invalid_redirect_location', reason: 'Empty or duplicate path segments in redirect Location' };
+  }
+  const hasTrailingSlash = rest.length > 0 && rest.endsWith('/');
+  const trimmedRest = hasTrailingSlash ? rest.slice(0, -1) : rest;
+
+  const segments = [];
+  for (const rawSeg of trimmedRest === '' ? [] : trimmedRest.split('/')) {
+    if (!rawSeg) {
+      return { ok: false, status: 502, code: 'invalid_redirect_location', reason: 'Empty path segment in redirect Location' };
+    }
+    let decoded;
+    try {
+      decoded = decodeURIComponent(rawSeg);
+    } catch {
+      return { ok: false, status: 502, code: 'invalid_redirect_location', reason: 'Malformed percent-encoding in redirect Location' };
+    }
+    if (!decoded || decoded === '.' || decoded === '..' || BAD_SEGMENT_RE.test(decoded)) {
+      return { ok: false, status: 502, code: 'invalid_redirect_location', reason: 'Forbidden path segment or control character in redirect Location' };
+    }
+    segments.push(decoded);
+  }
+
+  if (binding.policy.graphql && matchesGraphqlPath(binding.policy.graphql, segments)) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'redirect_graphql_forbidden',
+      reason: `Redirect target ${method} /${segments.join('/')} lands on a GraphQL endpoint`,
+    };
+  }
+
+  const policyEval = evaluatePolicy(binding.policy, method, segments);
+  if (!policyEval.allowed) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'redirect_policy_denied',
+      reason: `Redirect target ${method} /${segments.join('/')} denied by binding "${binding.id}" policy`,
+    };
+  }
+
+  const rebuiltParams = new URLSearchParams();
+  const queryKeys = [];
+  const policyQ = binding.policy.allowQueryParams ? new Set(binding.policy.allowQueryParams) : null;
+  if (rawQuery !== '') {
+    if (QUERY_VALUE_CONTROL_RE.test(rawQuery)) {
+      return { ok: false, status: 502, code: 'invalid_redirect_location', reason: 'Control character in redirect query string' };
+    }
+    for (const [k, v] of new URLSearchParams(rawQuery).entries()) {
+      if (CONTROL_RE.test(k) || QUERY_VALUE_CONTROL_RE.test(v)) {
+        return { ok: false, status: 502, code: 'invalid_redirect_location', reason: 'Control character in redirect query parameter' };
+      }
+      if (BLOCKED_QUERY_KEYS.has(k.toLowerCase())) {
+        return { ok: false, status: 400, code: 'forbidden_query_param', reason: `Redirect query parameter "${k}" is forbidden` };
+      }
+      if (policyQ && !policyQ.has(k)) {
+        return { ok: false, status: 403, code: 'redirect_query_param_denied', reason: `Redirect query parameter "${k}" not allowed by binding policy` };
+      }
+      queryKeys.push(k);
+      rebuiltParams.append(k, v);
+    }
+  }
+
+  const encodedPath = segments.map(encodePcharSegment).join('/');
+  let fullPath = '/' + encodedPath;
+  if (hasTrailingSlash && !fullPath.endsWith('/')) fullPath += '/';
+  const qs = rebuiltParams.toString();
+
+  return {
+    ok: true,
+    segments,
+    pathname: '/' + segments.join('/'),
+    queryKeys,
+    confirm: policyEval.confirm,
     upstreamUrl: `${binding.origin}${fullPath}${qs ? '?' + qs : ''}`,
   };
 }

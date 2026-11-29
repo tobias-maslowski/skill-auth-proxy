@@ -639,6 +639,7 @@ export function createConfirmationManager({
 
   return {
     confirmRequest,
+    isCacheApproved,
     sendNotification,
     evictExpired,
     shutdown,

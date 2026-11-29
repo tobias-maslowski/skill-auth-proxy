@@ -1,11 +1,32 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { currentUid, formUrlEncodeComponent, verifyPrivateDir } from '../shared/runtime.mjs';
+import { extractRawSetCookieSecrets } from './cookies.mjs';
+import { validateRedirectHopTarget } from './router.mjs';
 
 const REDACTED_STR = '[REDACTED]';
 const REDACTED_BUF = Buffer.from(REDACTED_STR, 'utf8');
 const STRIPPED_RESPONSE_HEADERS = new Set([
   'content-encoding', 'transfer-encoding', 'set-cookie', 'set-cookie2', 'content-length', 'x-skill-proxy-error',
+]);
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_LOCATION_BYTES = 8192;
+const PRINTABLE_NON_SPACE_ASCII_RE = /^[\x21-\x7E]+$/;
+const SCHEME_PREFIX_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
+const ABS_SCHEME_URL_RE = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^/?#\\]*)([/?].*)?$/;
+const PROTO_REL_URL_RE = /^\/\/([^/?#\\]*)([/?].*)?$/;
+const REL_FORBIDDEN_ENC_RE = /%2e|%2f|%5c/i;
+const PRESERVED_FORWARD_ERROR_CODES = new Set([
+  'response_too_large',
+  'cookie_header_too_large',
+  'invalid_redirect_location',
+  'redirect_loop_detected',
+  'too_many_redirects',
+  'redirect_policy_denied',
+  'redirect_graphql_forbidden',
+  'redirect_query_param_denied',
+  'forbidden_query_param',
+  'redirect_confirmation_required',
 ]);
 
 export function buildRedactionPatterns(secrets) {
@@ -113,51 +134,324 @@ async function readResponseBodyCapped(res, maxBytes, controller) {
   return total === 0 ? Buffer.alloc(0) : Buffer.concat(chunks, total);
 }
 
-export async function forwardUpstream({ routed, cred, activeSecrets = [], reqBody = Buffer.alloc(0), fetchImpl = fetch, timeoutMs = 30_000 }) {
+function validateAuthorityOrigin(rawScheme, rawAuthority) {
+  if (!rawAuthority || rawAuthority.includes('@')) return null;
+  let u;
+  try {
+    u = new URL(`${rawScheme}://${rawAuthority}`);
+  } catch {
+    return null;
+  }
+  if (
+    u.username ||
+    u.password ||
+    u.pathname !== '/' ||
+    u.search ||
+    u.hash ||
+    !u.hostname ||
+    u.hostname.endsWith('.')
+  ) {
+    return null;
+  }
+  const normAuth = rawAuthority.toLowerCase().replace(rawScheme === 'https' ? /:443$/ : /:80$/, '');
+  if (normAuth !== u.host) return null;
+  return u.origin;
+}
+
+function resolveRedirectLocation(rawLocation, bindingOrigin, currentUrl) {
+  if (
+    typeof rawLocation !== 'string' ||
+    !rawLocation ||
+    Buffer.byteLength(rawLocation, 'utf8') > MAX_LOCATION_BYTES ||
+    !PRINTABLE_NON_SPACE_ASCII_RE.test(rawLocation) ||
+    rawLocation.includes('\\')
+  ) {
+    return { action: 'invalid', reason: 'Malformed or unsafe redirect Location header' };
+  }
+
+  const noFrag = rawLocation.split('#')[0];
+  if (noFrag === '') {
+    return { action: 'invalid', reason: 'Redirect Location cannot be an empty or fragment-only reference' };
+  }
+
+  // Case 1: Scheme-prefixed URL
+  if (SCHEME_PREFIX_RE.test(noFrag)) {
+    const m = noFrag.match(ABS_SCHEME_URL_RE);
+    if (!m) {
+      return { action: 'invalid', reason: 'Relative-with-scheme or malformed absolute redirect Location' };
+    }
+    const rawScheme = m[1].toLowerCase();
+    const rawAuthority = m[2];
+    const rest = m[3] ?? '';
+    const origin = validateAuthorityOrigin(rawScheme, rawAuthority);
+    if (!origin) {
+      return { action: 'invalid', reason: 'Invalid authority in redirect Location' };
+    }
+    if (origin !== bindingOrigin) {
+      return { action: 'cross_origin' };
+    }
+    const rawTarget = rest === '' ? '/' : rest.startsWith('?') ? '/' + rest : rest;
+    return { action: 'follow', rawTarget };
+  }
+
+  // Case 2: Protocol-relative URL (//host/...)
+  if (noFrag.startsWith('//')) {
+    const m = noFrag.match(PROTO_REL_URL_RE);
+    if (!m || !m[1]) {
+      return { action: 'invalid', reason: 'Invalid protocol-relative redirect Location' };
+    }
+    const origin = validateAuthorityOrigin('https', m[1]);
+    if (!origin) {
+      return { action: 'invalid', reason: 'Invalid authority in protocol-relative redirect Location' };
+    }
+    if (origin !== bindingOrigin) {
+      return { action: 'cross_origin' };
+    }
+    const rest = m[2] ?? '';
+    const rawTarget = rest === '' ? '/' : rest.startsWith('?') ? '/' + rest : rest;
+    return { action: 'follow', rawTarget };
+  }
+
+  // Case 3: Origin-form (/...)
+  if (noFrag.startsWith('/')) {
+    return { action: 'follow', rawTarget: noFrag };
+  }
+
+  // Case 4: Relative-path or query-only reference
+  const curPath = new URL(currentUrl).pathname;
+  const qIdx = noFrag.indexOf('?');
+  const relPath = qIdx === -1 ? noFrag : noFrag.slice(0, qIdx);
+  const relQuery = qIdx === -1 ? '' : noFrag.slice(qIdx + 1);
+
+  if (relPath === '') {
+    return { action: 'follow', rawTarget: `${curPath}?${relQuery}` };
+  }
+  if (
+    relPath.includes('//') ||
+    relPath.includes(';') ||
+    REL_FORBIDDEN_ENC_RE.test(relPath) ||
+    relPath.split('/').some((s) => s === '.' || s === '..')
+  ) {
+    return { action: 'invalid', reason: 'Forbidden traversal or separator in relative redirect Location' };
+  }
+  const lastSlash = curPath.lastIndexOf('/');
+  const dirPrefix = lastSlash === -1 ? '/' : curPath.slice(0, lastSlash + 1);
+  const joined = `${dirPrefix}${relPath}`;
+  return { action: 'follow', rawTarget: relQuery !== '' ? `${joined}?${relQuery}` : joined };
+}
+
+export async function forwardUpstream({
+  routed,
+  cred,
+  activeSecrets = [],
+  reqBody = Buffer.alloc(0),
+  fetchImpl = fetch,
+  timeoutMs = 30_000,
+  confirmationManager = null,
+  onRetireSecrets = null,
+}) {
   const controller = new AbortController();
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
     controller.abort();
   }, timeoutMs);
-  const headers = { ...routed.forwardHeaders, [cred.headerName]: cred.headerValue };
-  const patterns = buildRedactionPatterns([...cred.secrets, ...activeSecrets]);
+
+  const redirectPolicy = routed.binding?.policy?.redirects?.mode === 'same-origin'
+    ? routed.binding.policy.redirects
+    : null;
+  const maxHops = redirectPolicy ? redirectPolicy.maxHops : 0;
+
+  let currentMethod = routed.method;
+  let currentUrl = routed.upstreamUrl;
+  let currentPathname = routed.pathname ?? new URL(routed.upstreamUrl).pathname;
+  let currentQueryKeys = routed.queryKeys ?? [];
+  let currentHeaders = { ...routed.forwardHeaders };
+  let currentBody = reqBody;
+  const visitedSet = new Set([`${currentMethod} ${currentUrl}`]);
+  const dynamicSecrets = [...(cred?.secrets ?? []), ...activeSecrets];
 
   try {
-    const res = await fetchImpl(routed.upstreamUrl, {
-      method: routed.method,
-      headers,
-      body: reqBody.length > 0 ? new Uint8Array(reqBody) : undefined,
-      redirect: 'manual',
-      signal: controller.signal,
-    });
-
-    const isNoBodyStatus = res.status === 204 || res.status === 304 || (res.status >= 100 && res.status < 200);
-    const isHead = routed.method === 'HEAD';
-    const rawBody = isNoBodyStatus || isHead ? Buffer.alloc(0) : await readResponseBodyCapped(res, routed.binding.maxResponseBodyBytes, controller);
-    if ((isNoBodyStatus || isHead) && res.body) await res.body.cancel().catch(() => {});
-
-    const scrubbedBody = isNoBodyStatus || isHead ? Buffer.alloc(0) : scrubBuffer(rawBody, patterns.buffers);
-
-    const outHeaders = Object.create(null);
-    for (const [k, v] of res.headers.entries()) {
-      const lower = k.toLowerCase();
-      if (STRIPPED_RESPONSE_HEADERS.has(lower)) continue;
-      outHeaders[lower] = scrubString(v, patterns.strings);
-    }
-
-    if (isHead) {
-      const upstreamLen = res.headers.get('content-length');
-      if (upstreamLen && /^\d+$/.test(upstreamLen) && !res.headers.get('content-encoding')) {
-        outHeaders['content-length'] = upstreamLen;
+    for (let hops = 0; ; hops++) {
+      const reqHeaders = { ...currentHeaders };
+      if (cred?.type === 'cookie') {
+        const cookieHdr = cred.cookieJar.getCookieHeader(routed.binding.id, routed.binding.origin, currentPathname);
+        if (cookieHdr !== null) reqHeaders.cookie = cookieHdr;
+      } else {
+        reqHeaders[cred.headerName] = cred.headerValue;
       }
-    } else if (!isNoBodyStatus) {
-      outHeaders['content-length'] = String(scrubbedBody.length);
-    }
 
-    return { status: res.status, headers: outHeaders, body: scrubbedBody };
+      const res = await fetchImpl(currentUrl, {
+        method: currentMethod,
+        headers: reqHeaders,
+        body: currentBody.length > 0 ? new Uint8Array(currentBody) : undefined,
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+
+      // Extract raw candidate Set-Cookie secrets BEFORE attribute validation so rejected cookies are still scrubbed.
+      const rawSetCookies = typeof res.headers?.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
+      if (rawSetCookies.length > 0) {
+        const rawScSecrets = extractRawSetCookieSecrets(rawSetCookies);
+        if (rawScSecrets.length > 0) {
+          dynamicSecrets.push(...rawScSecrets);
+          if (typeof onRetireSecrets === 'function') {
+            onRetireSecrets(rawScSecrets, routed.binding?.secretTtlSeconds);
+          }
+        }
+        if (cred?.type === 'cookie') {
+          cred.cookieJar.ingestSetCookies(routed.binding.id, routed.binding.origin, rawSetCookies, {
+            reqPathname: currentPathname,
+          });
+          dynamicSecrets.push(...cred.cookieJar.getPartitionSecrets(routed.binding.id, routed.binding.origin));
+        }
+      }
+
+      const isRedirectStatus = REDIRECT_STATUSES.has(res.status);
+      const rawLocation = isRedirectStatus ? res.headers.get('location') : null;
+      const shouldInspectRedirect =
+        redirectPolicy !== null &&
+        !routed.isGraphql &&
+        isRedirectStatus &&
+        rawLocation !== null &&
+        rawLocation !== '';
+
+      if (shouldInspectRedirect) {
+        // RFC 9110 §15.4 safety: never auto-replay or silently downgrade PUT/PATCH/DELETE on 301/302.
+        const isUnsafe301302 =
+          (res.status === 301 || res.status === 302) &&
+          (currentMethod === 'PUT' || currentMethod === 'PATCH' || currentMethod === 'DELETE');
+
+        if (!isUnsafe301302) {
+          const resolved = resolveRedirectLocation(rawLocation, routed.binding.origin, currentUrl);
+          if (resolved.action === 'invalid') {
+            await res.body?.cancel?.().catch(() => {});
+            throw Object.assign(new Error(resolved.reason), {
+              status: 502,
+              code: 'invalid_redirect_location',
+            });
+          }
+
+          if (resolved.action === 'follow') {
+            if (hops >= maxHops) {
+              await res.body?.cancel?.().catch(() => {});
+              throw Object.assign(
+                new Error(`Redirect chain exceeded maximum of ${maxHops} same-origin hop(s)`),
+                { status: 502, code: 'too_many_redirects' },
+              );
+            }
+
+            let nextMethod = currentMethod;
+            let nextBody = currentBody;
+            const nextHeaders = { ...currentHeaders };
+            if (
+              (res.status === 303 && currentMethod !== 'GET' && currentMethod !== 'HEAD') ||
+              ((res.status === 301 || res.status === 302) && currentMethod === 'POST')
+            ) {
+              nextMethod = 'GET';
+              nextBody = Buffer.alloc(0);
+              delete nextHeaders['content-type'];
+              delete nextHeaders['if-match'];
+            }
+
+            const hopCheck = validateRedirectHopTarget(routed.binding, nextMethod, resolved.rawTarget);
+            if (!hopCheck.ok) {
+              await res.body?.cancel?.().catch(() => {});
+              throw Object.assign(new Error(hopCheck.reason), {
+                status: hopCheck.status,
+                code: hopCheck.code,
+              });
+            }
+
+            const visitedKey = `${nextMethod} ${hopCheck.upstreamUrl}`;
+            if (visitedSet.has(visitedKey)) {
+              await res.body?.cancel?.().catch(() => {});
+              throw Object.assign(new Error(`Redirect loop detected at ${nextMethod} ${hopCheck.pathname}`), {
+                status: 502,
+                code: 'redirect_loop_detected',
+              });
+            }
+            visitedSet.add(visitedKey);
+
+            if (hopCheck.confirm?.mode === 'dialog') {
+              const approved =
+                confirmationManager &&
+                typeof confirmationManager.isCacheApproved === 'function' &&
+                confirmationManager.isCacheApproved(routed.binding.id, nextMethod, hopCheck.confirm.matchedPatterns);
+              if (!approved) {
+                await res.body?.cancel?.().catch(() => {});
+                throw Object.assign(
+                  new Error(
+                    `Redirect target ${nextMethod} ${hopCheck.pathname} requires interactive write confirmation; request the target URL directly`,
+                  ),
+                  { status: 403, code: 'redirect_confirmation_required' },
+                );
+              }
+            } else if (hopCheck.confirm?.mode === 'notify') {
+              confirmationManager
+                ?.sendNotification?.({
+                  title: 'skill-auth-proxy',
+                  subtitle: `${routed.binding.id}: ${nextMethod}`,
+                  message: `${routed.binding.origin}${hopCheck.pathname}`,
+                })
+                .catch(() => {});
+            }
+
+            await res.body?.cancel?.().catch(() => {});
+            currentMethod = nextMethod;
+            currentUrl = hopCheck.upstreamUrl;
+            currentPathname = hopCheck.pathname;
+            currentQueryKeys = hopCheck.queryKeys;
+            currentHeaders = nextHeaders;
+            currentBody = nextBody;
+            continue;
+          }
+          // resolved.action === 'cross_origin': fall through and return scrubbed 3xx immediately
+        }
+      }
+
+      const patterns = buildRedactionPatterns(dynamicSecrets);
+      const isNoBodyStatus = res.status === 204 || res.status === 304 || (res.status >= 100 && res.status < 200);
+      const isHead = currentMethod === 'HEAD';
+      const rawBody =
+        isNoBodyStatus || isHead
+          ? Buffer.alloc(0)
+          : await readResponseBodyCapped(res, routed.binding.maxResponseBodyBytes, controller);
+      if ((isNoBodyStatus || isHead) && res.body) await res.body.cancel().catch(() => {});
+
+      const scrubbedBody = isNoBodyStatus || isHead ? Buffer.alloc(0) : scrubBuffer(rawBody, patterns.buffers);
+
+      const outHeaders = Object.create(null);
+      for (const [k, v] of res.headers.entries()) {
+        const lower = k.toLowerCase();
+        if (STRIPPED_RESPONSE_HEADERS.has(lower)) continue;
+        outHeaders[lower] = scrubString(v, patterns.strings);
+      }
+
+      if (isHead) {
+        const upstreamLen = res.headers.get('content-length');
+        if (upstreamLen && /^\d+$/.test(upstreamLen) && !res.headers.get('content-encoding')) {
+          outHeaders['content-length'] = upstreamLen;
+        }
+      } else if (!isNoBodyStatus) {
+        outHeaders['content-length'] = String(scrubbedBody.length);
+      }
+
+      return {
+        status: res.status,
+        headers: outHeaders,
+        body: scrubbedBody,
+        finalPathname: currentPathname,
+        finalQueryKeys: currentQueryKeys,
+        redirectCount: hops,
+      };
+    }
   } catch (err) {
-    if (err?.code === 'response_too_large') throw err;
+    const patterns = buildRedactionPatterns(dynamicSecrets);
+    if (PRESERVED_FORWARD_ERROR_CODES.has(err?.code)) {
+      err.message = scrubString(err.message || err.code, patterns.strings);
+      throw err;
+    }
     if (timedOut) {
       throw Object.assign(new Error(`Upstream request timed out after ${timeoutMs}ms`), {
         status: 504,
@@ -219,6 +513,16 @@ export function appendAuditLog(auditPath, entry) {
         oauthRecord.bindings = entry.oauth.bindings.filter((x) => typeof x === 'string');
       }
       if (Object.keys(oauthRecord).length > 0) record.oauth = oauthRecord;
+    }
+    if (entry.cookie && typeof entry.cookie === 'object') {
+      const cookieRecord = {};
+      if (typeof entry.cookie.event === 'string') cookieRecord.event = entry.cookie.event;
+      if (Number.isInteger(entry.cookie.status)) cookieRecord.status = entry.cookie.status;
+      if (Number.isInteger(entry.cookie.cookieCount)) cookieRecord.cookieCount = entry.cookie.cookieCount;
+      if (Object.keys(cookieRecord).length > 0) record.cookie = cookieRecord;
+    }
+    if (Number.isInteger(entry.redirectCount) && entry.redirectCount > 0) {
+      record.redirectCount = entry.redirectCount;
     }
     fs.writeSync(fd, JSON.stringify(record) + '\n', undefined, 'utf8');
   } catch (err) {
