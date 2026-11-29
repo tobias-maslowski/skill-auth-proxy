@@ -426,7 +426,6 @@ export function createProxyServer({
         reqBody,
         fetchImpl,
         confirmationManager: mgr,
-        onRetireSecrets: (secrets, ttl) => vaultResolver.retireSecrets?.(secrets, ttl),
       };
 
       let upstream;
@@ -464,7 +463,7 @@ export function createProxyServer({
               } catch (err) {
                 const status = err.status || 502;
                 const code = err.code || 'upstream_error';
-                audit({ ...baseAudit, ...confirmAudit, status, decision: 'error', errorCode: code });
+                audit({ ...baseAudit, ...confirmAudit, status, decision: status < 500 ? 'deny' : 'error', errorCode: code });
                 return sendProxyError(res, status, code, err.message, 'Retry or check upstream availability.');
               }
               if (upstream.status === 401) {
@@ -493,7 +492,7 @@ export function createProxyServer({
             } catch (err) {
               const status = err.status || 502;
               const code = err.code || 'upstream_error';
-              audit({ ...baseAudit, ...confirmAudit, status, decision: 'error', errorCode: code });
+              audit({ ...baseAudit, ...confirmAudit, status, decision: status < 500 ? 'deny' : 'error', errorCode: code });
               return sendProxyError(res, status, code, err.message, 'Retry or check upstream availability.');
             }
             if (upstream.status === 401) {

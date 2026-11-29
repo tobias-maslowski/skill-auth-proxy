@@ -248,7 +248,6 @@ export async function forwardUpstream({
   fetchImpl = fetch,
   timeoutMs = 30_000,
   confirmationManager = null,
-  onRetireSecrets = null,
 }) {
   const controller = new AbortController();
   let timedOut = false;
@@ -295,9 +294,6 @@ export async function forwardUpstream({
         const rawScSecrets = extractRawSetCookieSecrets(rawSetCookies);
         if (rawScSecrets.length > 0) {
           dynamicSecrets.push(...rawScSecrets);
-          if (typeof onRetireSecrets === 'function') {
-            onRetireSecrets(rawScSecrets, routed.binding?.secretTtlSeconds);
-          }
         }
         if (cred?.type === 'cookie') {
           cred.cookieJar.ingestSetCookies(routed.binding.id, routed.binding.origin, rawSetCookies, {

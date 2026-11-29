@@ -22,7 +22,8 @@ const COOKIE_LOGIN_TIMEOUT_MS = 15_000;
 const MAX_COOKIE_LOGIN_RESPONSE_BYTES = 64 * 1024;
 const NEGATIVE_CACHE_MS = 30_000;
 const EVICT_401_WINDOW_MS = 60_000;
-const MAX_RETIRED_SECRETS = 32;
+const MAX_RETIRED_SECRETS = 128;
+const MAX_RETIRED_RAW_SET_COOKIES_PER_LOGIN = 16;
 const DEFAULT_RETIRED_TTL_SECONDS = 600;
 
 export function parseCanonicalHttpsOrigin(raw, { allowPath = false } = {}) {
@@ -758,7 +759,9 @@ export function createVaultResolver({
 
     try {
       return await withCookieSessionLock(binding.id, async () => {
-        if (!force && cookieJar.hasValidSession(binding.id, binding.origin, login.requiredCookies)) {
+        if (force) {
+          cookieJar.evictPartition(binding.id, binding.origin);
+        } else if (cookieJar.hasValidSession(binding.id, binding.origin, login.requiredCookies)) {
           return buildCookieCred(binding);
         }
 
@@ -818,7 +821,10 @@ export function createVaultResolver({
 
           if (!login.successStatuses.includes(res.status)) {
             await res.body?.cancel?.().catch(() => {});
-            retireSecrets([...vaultSecrets, ...rawSetCookieSecrets], binding.secretTtlSeconds);
+            retireSecrets(
+              [...vaultSecrets, ...rawSetCookieSecrets.slice(0, MAX_RETIRED_RAW_SET_COOKIES_PER_LOGIN)],
+              binding.secretTtlSeconds,
+            );
             const code = res.status === 401 || res.status === 403 ? 'cookie_login_rejected' : 'cookie_login_failed';
             const scrubPats = buildRedactionPatterns([...vaultSecrets, ...rawSetCookieSecrets]);
             const msg = scrubString(`Declarative cookie login failed with HTTP ${res.status}`, scrubPats.strings);
@@ -827,7 +833,10 @@ export function createVaultResolver({
 
           bodyBuf = await readCappedBody(res, MAX_COOKIE_LOGIN_RESPONSE_BYTES, controller);
         } catch (err) {
-          retireSecrets([...vaultSecrets, ...rawSetCookieSecrets], binding.secretTtlSeconds);
+          retireSecrets(
+            [...vaultSecrets, ...rawSetCookieSecrets.slice(0, MAX_RETIRED_RAW_SET_COOKIES_PER_LOGIN)],
+            binding.secretTtlSeconds,
+          );
           if (err instanceof VaultError) throw err;
           if (timedOut) {
             throw new VaultError(
@@ -855,17 +864,20 @@ export function createVaultResolver({
           reqPathname: new URL(login.url).pathname,
         });
 
-        // Retire any raw Set-Cookie secrets that were rejected by attribute validation so they stay scrubbed.
+        // Retire any raw Set-Cookie secrets that were rejected by attribute validation so they stay scrubbed (capped).
         if (rawSetCookieSecrets.length > 0) {
           const activePartSecrets = new Set(cookieJar.getPartitionSecrets(binding.id, binding.origin));
-          const unstored = rawSetCookieSecrets.filter((s) => !activePartSecrets.has(s));
+          const unstored = rawSetCookieSecrets
+            .filter((s) => !activePartSecrets.has(s))
+            .slice(0, MAX_RETIRED_RAW_SET_COOKIES_PER_LOGIN);
           if (unstored.length > 0) retireSecrets(unstored, binding.secretTtlSeconds);
         }
 
+        const cappedRawSetCookieSecrets = rawSetCookieSecrets.slice(0, MAX_RETIRED_RAW_SET_COOKIES_PER_LOGIN);
         const meta = cookieJar.getPartitionMeta(binding.id, binding.origin);
         if (!meta || meta.cookieCount === 0) {
           cookieJar.evictPartition(binding.id, binding.origin);
-          retireSecrets([...vaultSecrets, ...rawSetCookieSecrets], binding.secretTtlSeconds);
+          retireSecrets([...vaultSecrets, ...cappedRawSetCookieSecrets], binding.secretTtlSeconds);
           throw new VaultError(
             'cookie_login_no_cookies',
             `Declarative cookie login for "${binding.id}" returned no valid Secure cookies`,
@@ -877,7 +889,7 @@ export function createVaultResolver({
         for (const reqCookie of login.requiredCookies) {
           if (!meta.hasNonEmptyCookie(reqCookie)) {
             cookieJar.evictPartition(binding.id, binding.origin);
-            retireSecrets([...vaultSecrets, ...rawSetCookieSecrets], binding.secretTtlSeconds);
+            retireSecrets([...vaultSecrets, ...cappedRawSetCookieSecrets], binding.secretTtlSeconds);
             throw new VaultError(
               'cookie_login_missing_cookie',
               `Declarative cookie login for "${binding.id}" did not set required cookie "${reqCookie}"`,
@@ -889,7 +901,7 @@ export function createVaultResolver({
 
         if (!meta.hasStrongCookie()) {
           cookieJar.evictPartition(binding.id, binding.origin);
-          retireSecrets([...vaultSecrets, ...rawSetCookieSecrets], binding.secretTtlSeconds);
+          retireSecrets([...vaultSecrets, ...cappedRawSetCookieSecrets], binding.secretTtlSeconds);
           throw new VaultError(
             'cookie_login_weak_cookie',
             'Declarative cookie login did not yield any session cookie >= 8 bytes',
