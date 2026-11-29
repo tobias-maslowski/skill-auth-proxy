@@ -90,11 +90,14 @@ Make it executable (`chmod 0755 scripts/sap`). Your plugin's `SKILL.md` files th
 
 ## 3. Multi-Plugin Coexistence & Version Skew
 
-All `sap` instances on a user's machine share `~/.skill-auth-proxy/proxy.sock` and `~/.config/skill-auth-proxy/hosts.json`.
+All `sap` instances on a user's machine share `~/.skill-auth-proxy/proxy.sock` (plus `~/.config/skill-auth-proxy/hosts.json` in Standard Profile, or `/usr/local/etc/skill-auth-proxy/hosts.json` in Hardened Profile).
 
-- **Zero thrashing:** If Plugin A vendors `sap v0.1.4` and Plugin B vendors `sap v0.2.0`, the newer CLI automatically performs a one-way upward upgrade of the daemon (under `proxy.lock`, waiting for in-flight requests/prompts to finish), and the older CLI then silently reuses the newer daemon. Prerelease CLIs (e.g., `0.2.0-dev`) never auto-upgrade a stable release daemon.
+- **Zero thrashing:** If Plugin A vendors `sap v0.4.0` and Plugin B vendors `sap v0.5.0`, the newer CLI automatically performs a one-way upward upgrade of a Standard Profile daemon (under `proxy.lock`, waiting for in-flight requests/prompts to finish), and the older CLI then silently reuses the newer daemon. Prerelease CLIs (e.g., `0.5.0-dev`) never auto-upgrade a stable release daemon.
+- **Hardened Profile coexistence (`v0.5+`):** When `sudo sap install --hardened` is installed on the host:
+  1. The wrapper in §2 automatically delegates to `/usr/local/bin/sap` (which carries a root-owned `hardened.json` marker ignoring `SKILL_AUTH_PROXY_SOCK` and rejecting runtime `--socket` overrides).
+  2. Even if an older or newer plugin-vendored `vendor/sap.mjs` connects directly to `proxy.sock`, `ensureProxy()` inspects `health.hardened === true` (and handles `EPERM`) so user-owned plugin bundles **never** terminate or downgrade the `launchd`-managed Hardened daemon. Upgrades happen exclusively via `sudo sap install --hardened`, and policy updates to `/usr/local/etc/skill-auth-proxy/hosts.json` are reloaded via `sap restart`.
 - **Fail-closed safety:** If a daemon uses an incompatible UDS `protocolVersion` or a `hosts.json` contains unknown policy fields from a newer version, `sap` fails closed with structured JSON on `stderr` and `0` bytes on `stdout`.
-- **Trust assumption:** In Standard Profile (`v0.1.x`), all installed plugins execute under the same user UID and are mutually trusted; in Hardened Profile (`v0.5`), the root-owned daemon cannot be terminated (`EPERM`) or replaced by user-owned plugin binaries.
+- **Trust assumption:** In Standard Profile, all installed plugins execute under the same user UID and are mutually trusted; in Hardened Profile (`v0.5`), root-owned code/config paired with `/usr/local/etc/skill-auth-proxy/agent-sandbox.sb` enforces full `T2` OS-level containment.
 
 ---
 

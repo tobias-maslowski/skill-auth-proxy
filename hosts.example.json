@@ -74,6 +74,44 @@
           "confirmTtlSeconds": 0
         }
       }
+    },
+    "internal-portal": {
+      "origin": "https://portal.internal.example.com",
+      "secret": {
+        "vault": "Work",
+        "itemId": "Portal-Service-Account"
+      },
+      "secretTtlSeconds": 600,
+      "auth": {
+        "type": "cookie",
+        "login": {
+          "url": "https://portal.internal.example.com/api/v1/session",
+          "method": "POST",
+          "format": "json",
+          "fields": {
+            "username": "username",
+            "password": "password"
+          },
+          "extraParams": {
+            "remember": false
+          },
+          "headers": {
+            "X-Requested-With": "XMLHttpRequest"
+          },
+          "successStatuses": [200, 204, 302, 303],
+          "requiredCookies": ["__Host-sid"]
+        }
+      },
+      "policy": {
+        "allow": [
+          { "methods": ["GET"], "paths": ["/api/v1/reports", "/api/v1/reports/**"] }
+        ],
+        "deny": ["/api/v1/admin/**"],
+        "redirects": {
+          "mode": "same-origin",
+          "maxHops": 3
+        }
+      }
     }
   }
 }

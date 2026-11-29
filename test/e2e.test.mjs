@@ -56,6 +56,7 @@ test('E2E subprocess: real daemon + hosts.example.json + policy enforcement + au
     assert.deepEqual(health.bindings, [
       { id: 'github-personal', origin: 'https://api.github.com', provider: '1password', authType: 'bearer' },
       { id: 'linear-oauth', origin: 'https://api.linear.app', provider: '1password', authType: 'oauth' },
+      { id: 'internal-portal', origin: 'https://portal.internal.example.com', provider: '1password', authType: 'cookie' },
     ]);
 
     // 2. sap status over real UDS

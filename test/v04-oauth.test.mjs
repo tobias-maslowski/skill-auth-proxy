@@ -2987,8 +2987,7 @@ test('TC-20 sap doctor (path_hygiene, --vault, --probe), <0.4.0 daemon guard, & 
 
   // 5. Version & bundle parity checks
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.equal(SAP_VERSION, '0.4.0');
-  assert.equal(pkg.version, '0.4.0');
+  assert.equal(SAP_VERSION, pkg.version);
   const bundlePath = path.join(ROOT, 'dist', 'sap.mjs');
   const shaPath = path.join(ROOT, 'dist', 'sap.mjs.sha256');
   if (fs.existsSync(bundlePath)) {
