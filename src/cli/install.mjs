@@ -227,12 +227,28 @@ export function generateLaunchAgentPlist({
   ].join('\n');
 }
 
+// Binaries the agent sandbox must neither read nor execute.
+export const SEATBELT_DENIED_BINARIES = Object.freeze([
+  '/opt/homebrew/bin/op',
+  '/usr/local/bin/op',
+  '/usr/bin/op',
+  '/bin/launchctl',
+  '/usr/bin/security',
+  '/usr/bin/osascript',
+]);
+// Version-stable install roots that the Homebrew `op` symlinks resolve into.
+export const SEATBELT_DENIED_SUBPATHS = Object.freeze([
+  '/opt/homebrew/Caskroom/1password-cli',
+  '/usr/local/Caskroom/1password-cli',
+]);
+
 export function generateSeatbeltProfile({
   socketPath,
   runtimeDir,
   userHome,
   prefix = DEFAULT_HARDENED_PREFIX,
   darwinUserTempDir = null,
+  resolvedDeniedBinaries = [],
 }) {
   const safeSock = assertSafeSbplPath(socketPath, 'socketPath');
   const safeRuntimeDir = assertSafeSbplPath(runtimeDir, 'runtimeDir');
@@ -261,6 +277,12 @@ export function generateSeatbeltProfile({
   const opAppDir = path.join(safeHome, 'Library/Application Support/1Password');
   const opGroupDir = path.join(safeHome, 'Library/Group Containers/2BUA8C4S2C.com.1password');
   const opCfgDir = path.join(safeHome, '.config/op');
+
+  const binaryDenyFilters = [
+    ...SEATBELT_DENIED_BINARIES.map((p) => `  (literal "${p}")`),
+    ...SEATBELT_DENIED_SUBPATHS.map((p) => `  (subpath "${p}")`),
+    ...resolvedDeniedBinaries.map((p, i) => `  (literal "${assertSafeSbplPath(p, `resolvedDeniedBinaries[${i}]`)}")`),
+  ].join('\n');
 
   return `(version 1)
 (allow default)
@@ -308,23 +330,75 @@ export function generateSeatbeltProfile({
   (subpath "${opGroupDir}")
   (subpath "${opCfgDir}"))
 
-;; 5. Block both reading (preventing copy-to-/private/tmp-and-exec) and direct execution
-;;    of secret providers, keychain CLI, launchctl, and osascript.
+;; 5. Defense in depth: block both reading (preventing copy-to-/private/tmp-and-exec) and
+;;    direct execution of secret providers, keychain CLI, launchctl, and osascript.
+;;    Seatbelt matches the symlink-resolved path, so install-time resolved targets and
+;;    version-stable install roots are denied alongside the well-known paths.
 (deny file-read-data
-  (literal "/opt/homebrew/bin/op")
-  (literal "/usr/local/bin/op")
-  (literal "/usr/bin/op")
-  (literal "/bin/launchctl")
-  (literal "/usr/bin/security")
-  (literal "/usr/bin/osascript"))
+${binaryDenyFilters})
 (deny process-exec
-  (literal "/opt/homebrew/bin/op")
-  (literal "/usr/local/bin/op")
-  (literal "/usr/bin/op")
-  (literal "/bin/launchctl")
-  (literal "/usr/bin/security")
-  (literal "/usr/bin/osascript"))
+${binaryDenyFilters})
 `;
+}
+
+/**
+ * Returns the symlink-resolved targets of SEATBELT_DENIED_BINARIES that a literal rule on the
+ * well-known path would miss (Seatbelt evaluates resolved paths) and no denied subpath covers.
+ */
+export function resolveSeatbeltDenyTargets({ realpathImpl = fs.realpathSync } = {}) {
+  const targets = new Set();
+  for (const bin of SEATBELT_DENIED_BINARIES) {
+    let resolved;
+    try {
+      resolved = realpathImpl(bin);
+    } catch {
+      continue;
+    }
+    if (!isCoveredByDenyFilters(resolved, { literals: SEATBELT_DENIED_BINARIES, subpaths: SEATBELT_DENIED_SUBPATHS })) {
+      targets.add(resolved);
+    }
+  }
+  return [...targets].sort();
+}
+
+function isCoveredByDenyFilters(p, { literals, subpaths }) {
+  return literals.includes(p) || subpaths.some((s) => p === s || p.startsWith(s + '/'));
+}
+
+function parseSeatbeltDenyForm(profileText, operation) {
+  const literals = [];
+  const subpaths = [];
+  const formRe = new RegExp(`^\\(deny ${operation}\\n((?:  \\((?:literal|subpath) "[^"\\n]*"\\)\\)?\\n?)+)`, 'gm');
+  for (const form of profileText.matchAll(formRe)) {
+    for (const [, kind, value] of form[1].matchAll(/\((literal|subpath) "([^"\n]*)"\)/g)) {
+      (kind === 'literal' ? literals : subpaths).push(value);
+    }
+  }
+  return { literals, subpaths };
+}
+
+/**
+ * Lists denied binaries whose current symlink-resolved path is NOT denied for both reading and
+ * execution by the given profile (e.g. after `brew upgrade` or a manual re-link).
+ */
+export function findUncoveredSeatbeltDenyTargets(profileText, { realpathImpl = fs.realpathSync } = {}) {
+  const readFilters = parseSeatbeltDenyForm(profileText, 'file-read-data');
+  const execFilters = parseSeatbeltDenyForm(profileText, 'process-exec');
+  const uncovered = [];
+  for (const bin of SEATBELT_DENIED_BINARIES) {
+    let resolved;
+    try {
+      resolved = realpathImpl(bin);
+    } catch {
+      continue;
+    }
+    for (const p of new Set([bin, resolved])) {
+      if (!isCoveredByDenyFilters(p, readFilters) || !isCoveredByDenyFilters(p, execFilters)) {
+        uncovered.push({ binary: bin, resolved: p });
+      }
+    }
+  }
+  return uncovered;
 }
 
 export function resolveInstallRoot(entryRealPath, isBundled = IS_BUNDLED) {
@@ -624,6 +698,7 @@ export async function installHardened({
   launchctlImpl = null,
   probeHealthImpl = probeHealth,
   lookupUserImpl = null,
+  realpathImpl = fs.realpathSync,
 } = {}) {
   const cleanPrefix = assertSafeHardenedPath(prefix, '--prefix');
   const cleanPlistDir = assertSafeHardenedPath(plistDir, '--plist-dir');
@@ -793,6 +868,7 @@ export async function installHardened({
     userHome: target.homedir,
     prefix: cleanPrefix,
     darwinUserTempDir: resolvedDarwinTemp,
+    resolvedDeniedBinaries: resolveSeatbeltDenyTargets({ realpathImpl }),
   });
 
   const paths = {
@@ -1162,7 +1238,7 @@ export function verifyHardenedInstallation({
     throw new Error(`Hardened entrypoint ${entryReal} must pin an explicit root node shebang (got "${firstLine}")`);
   }
 
-  verifyHardenedConfigFile(sbPath, { expectedRootUid, platform });
+  const { rawBytes: seatbeltBytes } = verifyHardenedConfigFile(sbPath, { expectedRootUid, platform });
   if (platform === 'darwin') {
     verifyHardenedConfigFile(plistPath, { expectedRootUid, platform });
   }
@@ -1172,6 +1248,7 @@ export function verifyHardenedInstallation({
     entryPath: entryReal,
     markerPath,
     seatbeltPath: sbPath,
+    seatbeltProfile: seatbeltBytes.toString('utf8'),
     ...(platform === 'darwin' ? { plistPath } : {}),
     targetUid: meta.targetUid,
     targetUser: meta.targetUser ?? null,
