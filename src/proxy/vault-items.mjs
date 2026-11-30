@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { formUrlEncodeComponent } from '../shared/runtime.mjs';
 import { getRequiredOriginsForBinding } from './oauth.mjs';
 import { VaultError } from './vault-error.mjs';
@@ -157,7 +158,60 @@ export function parseStoredOAuthBundle(rawJsonStr, bindingId, originSource = nul
     expires_at: parsed.expires_at,
     issued_at: parsed.issued_at ?? 0,
     scope: typeof parsed.scope === 'string' ? parsed.scope : null,
+    cfg: typeof parsed.cfg === 'string' ? parsed.cfg : null,
   };
+}
+
+function canonicalJson(v) {
+  if (Array.isArray(v)) return `[${v.map(canonicalJson).join(',')}]`;
+  if (v && typeof v === 'object') {
+    return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson(v[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(v ?? null);
+}
+
+/**
+ * Fingerprint of the issuing OAuth parameters a stored token bundle was obtained under (ADR-0009 §4).
+ * Binding origin and tokenField are excluded so bindings sharing one token slot stay compatible;
+ * origin use is already pinned by the item's sap_allowed_origin.
+ */
+export function oauthConfigFingerprint(binding) {
+  const a = binding.auth;
+  const issuing = {
+    clientId: a.clientId,
+    authorizationUrl: a.authorizationUrl,
+    tokenUrl: a.tokenUrl,
+    deviceAuthorizationUrl: a.deviceAuthorizationUrl,
+    issuer: a.issuer,
+    scopes: a.scopes,
+    clientSecretField: a.clientSecretField,
+    tokenEndpointAuthMethod: a.tokenEndpointAuthMethod,
+  };
+  return crypto.createHash('sha256').update(canonicalJson(issuing)).digest('hex');
+}
+
+/** Stamps the issuing-config fingerprint of the binding that obtained (logged in / refreshed) the tokens. */
+export function stampOAuthBundle(bundle, binding) {
+  return { ...bundle, cfg: oauthConfigFingerprint(binding) };
+}
+
+/** Persists an already-stamped bundle; the stamp travels with the bundle so a flush via another binding cannot relabel it. */
+export function serializeOAuthBundle(bundle) {
+  if (typeof bundle?.cfg !== 'string') throw new Error('OAuth bundle must be stamped with its issuing config before persisting');
+  return JSON.stringify(bundle);
+}
+
+/** Tokens obtained under a different origin/auth config must not be used or refreshed; a fresh `sap login` is required. */
+export function assertOAuthBundleMatchesConfig(bundle, binding, originSource = null) {
+  if (bundle.cfg === oauthConfigFingerprint(binding)) return;
+  const err = new VaultError(
+    'auth_required',
+    `OAuth configuration for binding "${binding.id}" changed since the last sap login`,
+    401,
+    `Run: sap login ${binding.id}`,
+  );
+  if (originSource) err.originSource = originSource;
+  throw err;
 }
 
 function computeLeewayMs(bundle) {

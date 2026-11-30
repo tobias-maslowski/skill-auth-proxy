@@ -8,6 +8,7 @@ import { VaultError } from './vault-error.mjs';
 import {
   EVICT_401_WINDOW_MS,
   NEGATIVE_CACHE_MS,
+  assertOAuthBundleMatchesConfig,
   assertSecretLength,
   buildOAuthCred,
   buildOAuthSecretsList,
@@ -16,6 +17,8 @@ import {
   extractOptionalOAuthTokenField,
   isTokenDueForRefresh,
   parseStoredOAuthBundle,
+  serializeOAuthBundle,
+  stampOAuthBundle,
   verifyBindingOrigins,
 } from './vault-items.mjs';
 
@@ -44,7 +47,7 @@ export function createOAuthCredentialFlow(ctx) {
       await runProviderOp(binding, { notify }, ({ executor, signal }) =>
         provider.writeItem(
           binding.secret,
-          { fields: { [binding.auth.tokenField]: JSON.stringify(pending.bundle) } },
+          { fields: { [binding.auth.tokenField]: serializeOAuthBundle(pending.bundle) } },
           {
             verifyBeforeWrite: (item) => verifyBindingOrigins(item, binding, provider),
             executor,
@@ -129,6 +132,7 @@ export function createOAuthCredentialFlow(ctx) {
         }
 
         const bundle = parseStoredOAuthBundle(rawTokenJson, binding.id, originSource);
+        assertOAuthBundleMatchesConfig(bundle, binding, originSource);
         const curNow = now();
         const needsRefresh =
           isTokenDueForRefresh(bundle, curNow) ||
@@ -184,10 +188,10 @@ export function createOAuthCredentialFlow(ctx) {
           throw new VaultError('oauth_refresh_failed', `OAuth token refresh failed: ${detail}`, 502, `Run: sap login ${binding.id}`);
         }
 
-        const nextBundle = parseAndValidateTokenResponse(res.data, {
-          previousRefreshToken: bundle.refresh_token,
-          nowMs: now(),
-        });
+        const nextBundle = stampOAuthBundle(
+          parseAndValidateTokenResponse(res.data, { previousRefreshToken: bundle.refresh_token, nowMs: now() }),
+          binding,
+        );
 
         retireSecrets(
           [
@@ -209,7 +213,7 @@ export function createOAuthCredentialFlow(ctx) {
           await runProviderOp(binding, { notify }, ({ executor, signal }) =>
             provider.writeItem(
               binding.secret,
-              { fields: { [binding.auth.tokenField]: JSON.stringify(nextBundle) } },
+              { fields: { [binding.auth.tokenField]: serializeOAuthBundle(nextBundle) } },
               {
                 verifyBeforeWrite: (item) => verifyBindingOrigins(item, binding, provider),
                 executor,
@@ -302,6 +306,7 @@ export function createOAuthCredentialFlow(ctx) {
     }
 
     const bundle = parseStoredOAuthBundle(rawTokenJson, binding.id, originSource);
+    assertOAuthBundleMatchesConfig(bundle, binding, originSource);
     if (!isTokenDueForRefresh(bundle, now())) {
       return { ok: true, originSource, oauthStatus: 'authenticated' };
     }
@@ -319,7 +324,8 @@ export function createOAuthCredentialFlow(ctx) {
   }
 
   // Persist freshly obtained OAuth tokens from sap login under the outer item lock.
-  async function storeOAuthTokens(binding, bundle) {
+  async function storeOAuthTokens(binding, freshBundle) {
+    const bundle = stampOAuthBundle(freshBundle, binding);
     const keys = getValidatedLockKeys(binding);
     const { provider, itemKey, tokenSlotKey } = keys;
     registerSlotBinding(tokenSlotKey, binding.id);
@@ -338,7 +344,7 @@ export function createOAuthCredentialFlow(ctx) {
       await runProviderOp(binding, { notify: false }, ({ executor, signal }) =>
         provider.writeItem(
           binding.secret,
-          { fields: { [binding.auth.tokenField]: JSON.stringify(bundle) } },
+          { fields: { [binding.auth.tokenField]: serializeOAuthBundle(bundle) } },
           {
             verifyBeforeWrite: (item) => {
               originSource = verifyBindingOrigins(item, binding, provider);

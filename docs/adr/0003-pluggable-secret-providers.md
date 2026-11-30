@@ -3,6 +3,7 @@
 - **Status:** Accepted (Implemented in `v0.1.2`)
 - **Date:** 2026-11-28
 - **Supersedes (in part):** `ADR-0001` §3 & `ADR-0002` §4 (`hosts.json` top-level `op` and flat binding `account`/`vault`/`itemId` fields)
+- **Superseded in part by:** `ADR-0009` (`v0.6.0`): per-binding `secret`/`secretTtlSeconds` moved to the provider-neutral top-level `secrets.<id> = { provider?, ttlSeconds?, ref }` section; provider resolution, origin binding, and singleflight rules below are unchanged.
 
 ## Context and Problem Statement
 Through `v0.1.1`, `skill-auth-proxy` (`sap`) kept its daemon transport, routing, forwarding, and byte-scrubbing core provider-agnostic, while hardcoding 1Password (`op`) in three places:

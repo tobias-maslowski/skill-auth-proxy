@@ -277,10 +277,12 @@ test('router.mjs rejects unknown keys on top-level, binding, auth, and policy ob
     bindings: {
       gh: {
         origin: 'https://api.github.com',
-        secret: { vault: 'Private', itemId: 'GitHub-PAT' },
         auth: { type: 'bearer', field: 'token' },
         policy: { allow: [{ methods: ['GET'], paths: ['/user'] }] },
       },
+    },
+    secrets: {
+      gh: { ref: { vault: 'Private', itemId: 'GitHub-PAT' } },
     },
   });
 

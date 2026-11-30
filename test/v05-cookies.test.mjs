@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -35,6 +36,7 @@ function makeCookieConfig(
     extraPolicy = {},
     notifications = false,
     extraBindings = {},
+    extraSecrets = {},
   } = {},
 ) {
   return {
@@ -43,8 +45,6 @@ function makeCookieConfig(
     bindings: {
       [bindingId]: {
         origin,
-        secret: { vault: 'Engineering', itemId: 'Portal-Service-Account' },
-        secretTtlSeconds,
         auth: {
           type: 'cookie',
           login: {
@@ -63,6 +63,10 @@ function makeCookieConfig(
         },
       },
       ...extraBindings,
+    },
+    secrets: {
+      [bindingId]: { ttlSeconds: secretTtlSeconds, ref: { vault: 'Engineering', itemId: 'Portal-Service-Account' } },
+      ...extraSecrets,
     },
   };
 }
@@ -204,16 +208,18 @@ test('TC-01 router.mjs: valid auth.type="cookie", policy.redirects, defaults, an
     bindings: {
       b1: {
         origin: 'https://api.example.com',
-        secret: { vault: 'Eng', itemId: 'I1' },
         auth: { type: 'bearer', field: 'token' },
         policy: { allow: [{ methods: ['GET'], paths: ['/v1/**'] }] },
       },
       b2: {
         origin: 'https://basic.example.com',
-        secret: { vault: 'Eng', itemId: 'I2' },
         auth: { type: 'basic', usernameField: 'u', passwordField: 'p' },
         policy: { allow: [{ methods: ['GET'], paths: ['/v1/**'] }], redirects: { mode: 'same-origin', maxHops: 2 } },
       },
+    },
+    secrets: {
+      b1: { ref: { vault: 'Eng', itemId: 'I1' } },
+      b2: { ref: { vault: 'Eng', itemId: 'I2' } },
     },
   });
   assert.equal(legacy.bindings.b1.policy.redirects, null);
@@ -918,11 +924,11 @@ test('TC-07 vault.mjs: 10 concurrent cold requests execute 1 op fetch + 1 login 
         extraBindings: {
           sibling: {
             origin: 'https://sibling.example.com',
-            secret: { vault: 'Engineering', itemId: 'Sibling-Token' },
             auth: { type: 'bearer', field: 'token' },
             policy: { allow: [{ methods: ['GET'], paths: ['/v1/**'] }] },
           },
         },
+        extraSecrets: { sibling: { ref: { vault: 'Engineering', itemId: 'Sibling-Token' } } },
       },
     ),
   );
@@ -1165,7 +1171,8 @@ test('TC-09 daemon.mjs & doctor.mjs: 401 single re-login & POST replay without r
     },
   );
   const fx = makeTempFixture(cfg);
-  const state = validateHostsConfig(cfg);
+  // A real daemon always reports the hash of the file it loaded; doctor --vault refuses one that does not.
+  const state = { ...validateHostsConfig(cfg), configHash: crypto.createHash('sha256').update(fs.readFileSync(fx.configPath)).digest('hex') };
   const op = createMockOpExecutor({ 'Portal-Service-Account': makeVaultItem() });
 
   let clock = 5_000_000;
@@ -1940,11 +1947,11 @@ test('TC-15 SAP_BIN E2E: cookie login + same-origin redirect, cross-origin 3xx e
       extraBindings: {
         'no-redir': {
           origin: 'https://noredir.internal.example.com',
-          secret: { vault: 'Engineering', itemId: 'Portal-Service-Account' },
           auth: { type: 'bearer', field: 'password' },
           policy: { allow: [{ methods: ['GET'], paths: ['/v1/**'] }] },
         },
       },
+      extraSecrets: { 'no-redir': { ref: { vault: 'Engineering', itemId: 'Portal-Service-Account' } } },
     },
   );
   const fx = makeTempFixture(cfg);

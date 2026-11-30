@@ -49,22 +49,24 @@ test('v0.2 POST /__verify & POST /__unlock: originSource, urls warning, zero sec
     bindings: {
       explicit: {
         origin: 'https://api.github.com',
-        secret: { vault: 'V', itemId: 'I1' },
         auth: { type: 'bearer', field: 'token' },
         policy: { allow: [{ methods: ['GET'], paths: ['/user'] }] },
       },
       fallback: {
         origin: 'https://api.example.com',
-        secret: { vault: 'V', itemId: 'I2' },
         auth: { type: 'bearer', field: 'token' },
         policy: { allow: [{ methods: ['GET'], paths: ['/v1'] }] },
       },
       mismatch: {
         origin: 'https://api.evil.com',
-        secret: { vault: 'V', itemId: 'I3' },
         auth: { type: 'bearer', field: 'token' },
         policy: { allow: [{ methods: ['GET'], paths: ['/v1'] }] },
       },
+    },
+    secrets: {
+      explicit: { ref: { vault: 'V', itemId: 'I1' } },
+      fallback: { ref: { vault: 'V', itemId: 'I2' } },
+      mismatch: { ref: { vault: 'V', itemId: 'I3' } },
     },
   });
 
@@ -156,7 +158,6 @@ test('v0.2 sap doctor: path_hygiene, confirm_dialog, configHash stale warning, -
     bindings: {
       gh: {
         origin: 'https://api.github.com',
-        secret: { vault: 'V', itemId: 'I1' },
         auth: { type: 'bearer', field: 'token' },
         policy: {
           allow: [
@@ -165,6 +166,9 @@ test('v0.2 sap doctor: path_hygiene, confirm_dialog, configHash stale warning, -
           ],
         },
       },
+    },
+    secrets: {
+      gh: { ref: { vault: 'V', itemId: 'I1' } },
     },
   });
 
@@ -208,12 +212,15 @@ test('v0.2 sap doctor: path_hygiene, confirm_dialog, configHash stale warning, -
         return new Response(null, { status: 401 });
       },
     });
-    assert.equal(doc.ok, true);
+    // ADR-0009 §5: a stale daemon cannot count as vault verification of the on-disk config.
+    assert.equal(doc.ok, false);
     const daemonCheck = doc.checks.find((c) => c.name === 'daemon');
     assert.match(daemonCheck.warning, /stale hosts\.json/);
+    assert.equal(daemonCheck.code, 'config_not_active');
     const vaultCheck = doc.checks.find((c) => c.name === 'vault_lint');
-    assert.equal(vaultCheck.ok, true);
-    assert.equal(vaultCheck.detail.gh.originSource, 'sap_allowed_origin');
+    assert.equal(vaultCheck.ok, false);
+    assert.equal(vaultCheck.error, 'config_not_active');
+    assert.equal(vaultCheck.detail, undefined, 'doctor must refuse before calling /__verify on a stale daemon');
     const probeCheck = doc.checks.find((c) => c.name === 'upstream_probe');
     assert.equal(probeCheck.ok, true);
     assert.equal(probeCheck.detail['https://api.github.com'].status, 401);
@@ -268,10 +275,12 @@ test('v0.2 doctor edge cases: ENOENT hygiene, daemon.err.log mode, symlink ances
     bindings: {
       gh: {
         origin: 'https://api.github.com',
-        secret: { vault: 'V', itemId: 'I1' },
         auth: { type: 'bearer', field: 'token' },
         policy: { allow: [{ methods: ['POST'], paths: ['/a'], confirm: 'notify' }] },
       },
+    },
+    secrets: {
+      gh: { ref: { vault: 'V', itemId: 'I1' } },
     },
   });
 

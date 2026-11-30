@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -26,10 +27,12 @@ function sampleHostsConfig(extra = {}) {
     bindings: {
       gh: {
         origin: 'https://api.github.com',
-        secret: { vault: 'Engineering', itemId: 'GitHub-PAT' },
         auth: { type: 'bearer', field: 'token' },
         policy: { allow: [{ methods: ['GET'], paths: ['/user'] }] },
       },
+    },
+    secrets: {
+      gh: { ref: { vault: 'Engineering', itemId: 'GitHub-PAT' } },
     },
     ...extra,
   };
@@ -434,7 +437,14 @@ test('5. installHardened & uninstallHardened work in both bundled and unbundled 
         launchctlCalls.push(args);
         return { status: 0, stdout: 'gui/501', stderr: '' };
       },
-      probeHealthImpl: async () => ({ ok: true, hardened: true, pid: process.pid, version: SAP_VERSION }),
+      // The restarted daemon serves the freshly installed hosts.json
+      probeHealthImpl: async () => ({
+        ok: true,
+        hardened: true,
+        pid: process.pid,
+        version: SAP_VERSION,
+        configHash: createHash('sha256').update(fs.readFileSync(path.join(unbundledPrefix, 'etc/skill-auth-proxy/hosts.json'))).digest('hex'),
+      }),
     });
 
     assert.equal(resUnbundled.ok, true);

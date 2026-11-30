@@ -537,6 +537,9 @@ export async function runProxyDaemon(
 
     // Load & validate config and construct server BEFORE touching socketPath or proxy.lock
     const state = loadRouterConfig(configPath, { hardened, expectedRootUid });
+    for (const w of state.warnings ?? []) {
+      process.stderr.write(`warning: ${w.code}: ${w.message}\n`);
+    }
     let proxy;
     let shuttingDown = false;
     const shutdown = () => {

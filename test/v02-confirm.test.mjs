@@ -24,10 +24,12 @@ function makeBaseConfig(allowRules, extraTop = {}) {
     bindings: {
       gh: {
         origin: 'https://api.github.com',
-        secret: { vault: 'Private', itemId: 'GH-Item' },
         auth: { type: 'bearer', field: 'token' },
         policy: { allow: allowRules },
       },
+    },
+    secrets: {
+      gh: { ref: { vault: 'Private', itemId: 'GH-Item' } },
     },
   };
 }

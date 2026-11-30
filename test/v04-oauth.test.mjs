@@ -19,6 +19,7 @@ import {
   createOAuthManager,
   fetchOAuthJsonEndpoint,
   formUrlEncodeComponent,
+  getRequiredOriginsForBinding,
   parseAndValidateTokenResponse,
 } from '../src/proxy/oauth.mjs';
 import { createVaultResolver, VaultError } from '../src/proxy/vault.mjs';
@@ -27,7 +28,10 @@ import * as loginMod from '../src/cli/login.mjs';
 import { runDoctorChecks } from '../src/cli/doctor.mjs';
 import { buildCleanEnv, udsRequest } from '../src/shared/runtime.mjs';
 import { SAP_VERSION } from '../src/shared/version.mjs';
+import { oauthConfigFingerprint } from '../src/proxy/vault-items.mjs';
 import { ROOT, SAP_BIN, hasJq, makeTempFixture as sharedMakeTempFixture, mockProvidersWithOp as sharedMockProvidersWithOp, runCli } from './helpers/common.mjs';
+
+const withCfg = (state, bindingId, bundle) => JSON.stringify({ ...bundle, cfg: oauthConfigFingerprint(state.bindings[bindingId]) });
 
 const { runLogin, defaultOpenBrowser } = loginMod;
 
@@ -149,8 +153,6 @@ function makeOAuthConfig(authOverrides = {}, { bindingId = 'linear-oauth', origi
     bindings: {
       [bindingId]: {
         origin,
-        secret: { vault: 'Work', itemId: 'uuid-linear-1' },
-        secretTtlSeconds: 600,
         auth: {
           type: 'oauth',
           clientId: 'cid-linear',
@@ -160,6 +162,9 @@ function makeOAuthConfig(authOverrides = {}, { bindingId = 'linear-oauth', origi
         },
         policy: { allow, ...extraPolicy },
       },
+    },
+    secrets: {
+      [bindingId]: { ttlSeconds: 600, ref: { vault: 'Work', itemId: 'uuid-linear-1' } },
     },
   };
 }
@@ -174,7 +179,6 @@ test('TC-01 router.mjs: valid auth.type="oauth" configurations and normalization
     bindings: {
       pkce: {
         origin: 'https://api.example.com',
-        secret: { vault: 'Work', itemId: 'Item-1' },
         auth: {
           type: 'oauth',
           authorizationUrl: 'https://idp.example.com/authorize',
@@ -183,6 +187,9 @@ test('TC-01 router.mjs: valid auth.type="oauth" configurations and normalization
         },
         policy: { allow: [{ methods: ['GET'], paths: ['/me'] }] },
       },
+    },
+    secrets: {
+      pkce: { ref: { vault: 'Work', itemId: 'Item-1' } },
     },
   });
   assert.deepEqual(pkceOnly.bindings.pkce.auth, {
@@ -206,7 +213,6 @@ test('TC-01 router.mjs: valid auth.type="oauth" configurations and normalization
     bindings: {
       dev: {
         origin: 'https://api.example.com',
-        secret: { vault: 'Work', itemId: 'Item-2' },
         auth: {
           type: 'oauth',
           deviceAuthorizationUrl: 'https://idp.example.com/device',
@@ -215,6 +221,9 @@ test('TC-01 router.mjs: valid auth.type="oauth" configurations and normalization
         },
         policy: { allow: [{ methods: ['GET'], paths: ['/me'] }] },
       },
+    },
+    secrets: {
+      dev: { ref: { vault: 'Work', itemId: 'Item-2' } },
     },
   });
   assert.equal(deviceOnly.bindings.dev.auth.authorizationUrl, null);
@@ -226,7 +235,6 @@ test('TC-01 router.mjs: valid auth.type="oauth" configurations and normalization
     bindings: {
       hybrid: {
         origin: 'https://api.example.com',
-        secret: { vault: 'Work', itemId: 'Item-3' },
         auth: {
           type: 'oauth',
           authorizationUrl: 'https://idp.example.com/authorize',
@@ -241,6 +249,9 @@ test('TC-01 router.mjs: valid auth.type="oauth" configurations and normalization
         policy: { allow: [{ methods: ['GET'], paths: ['/me'] }] },
       },
     },
+    secrets: {
+      hybrid: { ref: { vault: 'Work', itemId: 'Item-3' } },
+    },
   });
   assert.equal(hybridBasic.bindings.hybrid.auth.tokenEndpointAuthMethod, 'client_secret_basic');
   assert.equal(hybridBasic.bindings.hybrid.auth.tokenField, 'custom_oauth_blob');
@@ -253,7 +264,6 @@ test('TC-01 router.mjs: valid auth.type="oauth" configurations and normalization
     bindings: {
       hybrid: {
         origin: 'https://api.example.com',
-        secret: { vault: 'Work', itemId: 'Item-3' },
         auth: {
           type: 'oauth',
           authorizationUrl: 'https://idp.example.com/authorize',
@@ -264,6 +274,9 @@ test('TC-01 router.mjs: valid auth.type="oauth" configurations and normalization
         },
         policy: { allow: [{ methods: ['GET'], paths: ['/me'] }] },
       },
+    },
+    secrets: {
+      hybrid: { ref: { vault: 'Work', itemId: 'Item-3' } },
     },
   });
   assert.equal(hybridPost.bindings.hybrid.auth.tokenEndpointAuthMethod, 'client_secret_post');
@@ -300,7 +313,6 @@ test('TC-02 router.mjs: adversarial schema rejections & read-only provider guard
           bindings: {
             x: {
               origin: 'https://api.example.com',
-              secret: { provider: 'readonlyprov', id: '1' },
               auth: {
                 type: 'oauth',
                 clientId: 'cid',
@@ -309,6 +321,9 @@ test('TC-02 router.mjs: adversarial schema rejections & read-only provider guard
               },
               policy: { allow: [{ methods: ['GET'], paths: ['/me'] }] },
             },
+          },
+          secrets: {
+            x: { provider: 'readonlyprov', ref: { id: '1' } },
           },
         },
         { providers: readOnlyProviders },
@@ -326,10 +341,12 @@ test('TC-02 router.mjs: adversarial schema rejections & read-only provider guard
     bindings: {
       x: {
         origin: 'https://api.example.com',
-        secret: { vault: 'W', itemId: 'I' },
         auth: { type: 'oauth', clientId: 'cid', tokenUrl: 'https://idp.example.com/token' },
         policy: { allow: [{ methods: ['GET'], paths: ['/'] }] },
       },
+    },
+    secrets: {
+      x: { ref: { vault: 'W', itemId: 'I' } },
     },
   };
   assert.throws(() => validateHostsConfig(baseNoAuthz));
@@ -406,7 +423,6 @@ test('TC-02 router.mjs: adversarial schema rejections & read-only provider guard
       bindings: {
         x: {
           origin: 'https://api.example.com',
-          secret: { vault: 'W', itemId: 'I' },
           auth: {
             type: 'oauth',
             clientId: 'cid',
@@ -417,6 +433,9 @@ test('TC-02 router.mjs: adversarial schema rejections & read-only provider guard
           policy: { allow: [{ methods: ['GET'], paths: ['/'] }] },
         },
       },
+      secrets: {
+        x: { ref: { vault: 'W', itemId: 'I' } },
+      },
     }),
   );
   assert.throws(() =>
@@ -425,7 +444,6 @@ test('TC-02 router.mjs: adversarial schema rejections & read-only provider guard
       bindings: {
         x: {
           origin: 'https://api.example.com',
-          secret: { vault: 'W', itemId: 'I' },
           auth: {
             type: 'oauth',
             clientId: 'cid',
@@ -435,6 +453,9 @@ test('TC-02 router.mjs: adversarial schema rejections & read-only provider guard
           },
           policy: { allow: [{ methods: ['GET'], paths: ['/'] }] },
         },
+      },
+      secrets: {
+        x: { ref: { vault: 'W', itemId: 'I' } },
       },
     }),
   );
@@ -2022,7 +2043,6 @@ test('TC-15 unconditional multi-origin verification & pre-flight negativeCache b
     bindings: {
       'pub-dev': {
         origin: 'https://api.example.com',
-        secret: { vault: 'Work', itemId: 'uuid-pub' },
         auth: {
           type: 'oauth',
           clientId: 'cid-pub',
@@ -2031,6 +2051,9 @@ test('TC-15 unconditional multi-origin verification & pre-flight negativeCache b
         },
         policy: { allow: [{ methods: ['GET'], paths: ['/'] }] },
       },
+    },
+    secrets: {
+      'pub-dev': { ref: { vault: 'Work', itemId: 'uuid-pub' } },
     },
   };
   const devState = validateHostsConfig(devCfg);
@@ -2056,8 +2079,6 @@ test('TC-16 deadlock-free 2-tier singleflight rotation, 10-way concurrency, & sh
     bindings: {
       'oauth-a': {
         origin: 'https://api.svc.test',
-        secret: { vault: 'Work', itemId: 'uuid-oauth-a' },
-        secretTtlSeconds: 600,
         auth: {
           type: 'oauth',
           clientId: 'cid-a',
@@ -2068,11 +2089,13 @@ test('TC-16 deadlock-free 2-tier singleflight rotation, 10-way concurrency, & sh
       },
       'pat-other': {
         origin: 'https://api.pat.test',
-        secret: { vault: 'Work', itemId: 'uuid-pat' },
-        secretTtlSeconds: 600,
         auth: { type: 'bearer', field: 'token' },
         policy: { allow: [{ methods: ['GET'], paths: ['/**'] }] },
       },
+    },
+    secrets: {
+      'oauth-a': { ttlSeconds: 600, ref: { vault: 'Work', itemId: 'uuid-oauth-a' } },
+      'pat-other': { ttlSeconds: 600, ref: { vault: 'Work', itemId: 'uuid-pat' } },
     },
   };
   const state = validateHostsConfig(cfg);
@@ -2085,7 +2108,7 @@ test('TC-16 deadlock-free 2-tier singleflight rotation, 10-way concurrency, & sh
         {
           label: 'oauth_token',
           type: 'CONCEALED',
-          value: JSON.stringify({
+          value: withCfg(state, 'oauth-a', {
             v: 1,
             access_token: 'at_initial_11111',
             refresh_token: 'rt_initial_11111',
@@ -2177,8 +2200,6 @@ test('TC-16 deadlock-free 2-tier singleflight rotation, 10-way concurrency, & sh
     bindings: {
       'svc-rest': {
         origin: 'https://api.svc.test',
-        secret: { vault: 'Work', itemId: 'uuid-shared' },
-        secretTtlSeconds: 600,
         auth: {
           type: 'oauth',
           clientId: 'cid-s',
@@ -2190,8 +2211,6 @@ test('TC-16 deadlock-free 2-tier singleflight rotation, 10-way concurrency, & sh
       },
       'svc-upload': {
         origin: 'https://upload.svc.test',
-        secret: { vault: 'Work', itemId: 'uuid-shared' },
-        secretTtlSeconds: 600,
         auth: {
           type: 'oauth',
           clientId: 'cid-s',
@@ -2201,6 +2220,10 @@ test('TC-16 deadlock-free 2-tier singleflight rotation, 10-way concurrency, & sh
         },
         policy: { allow: [{ methods: ['GET'], paths: ['/**'] }] },
       },
+    },
+    secrets: {
+      'svc-rest': { ttlSeconds: 600, ref: { vault: 'Work', itemId: 'uuid-shared' } },
+      'svc-upload': { ttlSeconds: 600, ref: { vault: 'Work', itemId: 'uuid-shared' } },
     },
   };
   let sharedClock = 2_000_000;
@@ -2214,7 +2237,7 @@ test('TC-16 deadlock-free 2-tier singleflight rotation, 10-way concurrency, & sh
         {
           label: 'oauth_token',
           type: 'CONCEALED',
-          value: JSON.stringify({
+          value: withCfg(sharedState, 'svc-rest', {
             v: 1,
             access_token: 'at_shared_old_111',
             refresh_token: 'rt_shared_old_111',
@@ -2262,18 +2285,18 @@ test('TC-16 deadlock-free 2-tier singleflight rotation, 10-way concurrency, & sh
     bindings: {
       'slot-a': {
         origin: 'https://api.svc.test',
-        secret: { vault: 'Work', itemId: 'uuid-distinct' },
-        secretTtlSeconds: 600,
         auth: { type: 'oauth', clientId: 'cid-a', authorizationUrl: 'https://api.svc.test/a', tokenUrl: 'https://api.svc.test/token', tokenField: 'oauth_token_a' },
         policy: { allow: [{ methods: ['GET'], paths: ['/**'] }] },
       },
       'slot-b': {
         origin: 'https://api.svc.test',
-        secret: { vault: 'Work', itemId: 'uuid-distinct' },
-        secretTtlSeconds: 600,
         auth: { type: 'oauth', clientId: 'cid-b', authorizationUrl: 'https://api.svc.test/b', tokenUrl: 'https://api.svc.test/token', tokenField: 'oauth_token_b' },
         policy: { allow: [{ methods: ['GET'], paths: ['/**'] }] },
       },
+    },
+    secrets: {
+      'slot-a': { ttlSeconds: 600, ref: { vault: 'Work', itemId: 'uuid-distinct' } },
+      'slot-b': { ttlSeconds: 600, ref: { vault: 'Work', itemId: 'uuid-distinct' } },
     },
   };
   const distinctState = validateHostsConfig(distinctCfg);
@@ -2283,8 +2306,8 @@ test('TC-16 deadlock-free 2-tier singleflight rotation, 10-way concurrency, & sh
       title: 'Distinct',
       fields: [
         { label: 'sap_allowed_origin', value: 'https://api.svc.test' },
-        { label: 'oauth_token_a', type: 'CONCEALED', value: JSON.stringify({ v: 1, access_token: 'at_a_old_111', refresh_token: 'rt_a_old_111', token_type: 'Bearer', issued_at: 1000, expires_at: 2000 }) },
-        { label: 'oauth_token_b', type: 'CONCEALED', value: JSON.stringify({ v: 1, access_token: 'at_b_old_111', refresh_token: 'rt_b_old_111', token_type: 'Bearer', issued_at: 1000, expires_at: 2000 }) },
+        { label: 'oauth_token_a', type: 'CONCEALED', value: withCfg(distinctState, 'slot-a', { v: 1, access_token: 'at_a_old_111', refresh_token: 'rt_a_old_111', token_type: 'Bearer', issued_at: 1000, expires_at: 2000 }) },
+        { label: 'oauth_token_b', type: 'CONCEALED', value: withCfg(distinctState, 'slot-b', { v: 1, access_token: 'at_b_old_111', refresh_token: 'rt_b_old_111', token_type: 'Bearer', issued_at: 1000, expires_at: 2000 }) },
       ],
     },
   });
@@ -2326,7 +2349,7 @@ test('TC-17 unpersistedRotatedTokens recovery, scrubbing, /__health, shutdown wa
         {
           label: 'oauth_token',
           type: 'CONCEALED',
-          value: JSON.stringify({
+          value: withCfg(state, 'linear-oauth', {
             v: 1,
             access_token: 'at_v1_initial_12345',
             refresh_token: 'rt_v1_initial_12345',
@@ -2457,7 +2480,7 @@ test('TC-17 unpersistedRotatedTokens recovery, scrubbing, /__health, shutdown wa
         {
           label: 'oauth_token',
           type: 'CONCEALED',
-          value: JSON.stringify({
+          value: withCfg(state, 'linear-oauth', {
             v: 1,
             access_token: 'at_shut_old_12345',
             refresh_token: 'rt_shut_old_12345',
@@ -2514,7 +2537,7 @@ test('TC-18 upstream 401 single auto-retry, confirm: "dialog" non-reprompt, & Va
         {
           label: 'oauth_token',
           type: 'CONCEALED',
-          value: JSON.stringify({
+          value: withCfg(state, 'linear-oauth', {
             v: 1,
             access_token: 'at_stale_but_unexpired',
             refresh_token: 'rt_valid_123456',
@@ -2671,7 +2694,7 @@ test('TC-19 multi-encoding, formUrlEncodeComponent, quantum-shifted client_secre
         {
           label: 'oauth_token',
           type: 'CONCEALED',
-          value: JSON.stringify({
+          value: withCfg(state, 'linear-oauth', {
             v: 1,
             access_token: atOld,
             refresh_token: rtOld,
@@ -2783,7 +2806,8 @@ test('TC-20 sap doctor (path_hygiene, --vault, --probe), <0.4.0 daemon guard, & 
     deviceAuthorizationUrl: 'https://device.svc.test/code',
   }, { bindingId: 'svc-oauth', origin: 'https://api.svc.test' });
   const fx = makeTempFixture(cfg);
-  const state = validateHostsConfig(cfg);
+  // A real daemon always reports the hash of the file it loaded; doctor --vault refuses one that does not.
+  const state = { ...validateHostsConfig(cfg), configHash: crypto.createHash('sha256').update(fs.readFileSync(fx.configPath)).digest('hex') };
   const mockProviders = mockProvidersWithOp();
 
   const store = createMockOpStore({
@@ -2835,7 +2859,7 @@ test('TC-20 sap doctor (path_hygiene, --vault, --probe), <0.4.0 daemon guard, & 
         {
           label: 'oauth_token',
           type: 'CONCEALED',
-          value: JSON.stringify({
+          value: withCfg(state, 'svc-oauth', {
             v: 1,
             access_token: 'at_doc_valid_12345',
             refresh_token: 'rt_doc_valid_12345',
@@ -3057,4 +3081,111 @@ test('TC-21 review hardening: upstream error_description sanitization, device po
     await proxy.close();
     fx.cleanup();
   }
+});
+
+test('ADR-0009: stored OAuth bundles are bound to their issuing auth config', async () => {
+  const clock = 1_000_000;
+  const bundle = { v: 1, access_token: 'at_bound_123456', refresh_token: 'rt_bound_123456', token_type: 'Bearer', issued_at: clock, expires_at: clock + 300_000 };
+  const oldState = validateHostsConfig(makeOAuthConfig());
+  const newState = validateHostsConfig(makeOAuthConfig({ scopes: ['read', 'write'] }));
+  const sharedOriginState = validateHostsConfig(makeOAuthConfig({}, { origin: 'https://other.linear.app' }));
+  const resolve = async (state, raw) => {
+    const store = createMockOpStore({
+      'uuid-linear-1': {
+        id: 'uuid-linear-1',
+        title: 'Linear',
+        fields: [
+          { label: 'sap_allowed_origin', value: getRequiredOriginsForBinding(state.bindings['linear-oauth']).join(' ') },
+          { label: 'oauth_token', type: 'CONCEALED', value: raw },
+        ],
+      },
+    });
+    let tokenCalls = 0;
+    const vault = createVaultResolver({
+      executors: { '1password': store.executor },
+      now: () => clock,
+      state,
+      fetchImpl: async () => { tokenCalls++; throw new Error('token endpoint must not be called'); },
+    });
+    try {
+      return await vault.resolveCredentials(state.bindings['linear-oauth']);
+    } finally {
+      assert.equal(tokenCalls, 0);
+    }
+  };
+
+  const ok = await resolve(oldState, withCfg(oldState, 'linear-oauth', bundle));
+  assert.equal(ok.accessToken, 'at_bound_123456');
+  // A different origin sharing the same issuing config keeps working (shared token slots).
+  const shared = await resolve(sharedOriginState, withCfg(oldState, 'linear-oauth', bundle));
+  assert.equal(shared.accessToken, 'at_bound_123456');
+
+  for (const raw of [JSON.stringify(bundle), withCfg(oldState, 'linear-oauth', bundle)]) {
+    await assert.rejects(() => resolve(newState, raw), (err) => {
+      assert.equal(err.code, 'auth_required');
+      assert.equal(err.remediation, 'Run: sap login linear-oauth');
+      assert.ok(!String(err.message).includes('at_bound'));
+      return true;
+    });
+  }
+});
+
+test('ADR-0009: a pending rotated bundle keeps its issuing cfg when another binding on the same slot flushes it', async () => {
+  const clock = 1_000_000;
+  const auth = (clientId) => ({
+    type: 'oauth',
+    clientId,
+    authorizationUrl: 'https://api.svc.test/authorize',
+    tokenUrl: 'https://api.svc.test/token',
+  });
+  const state = validateHostsConfig({
+    providers: { '1password': { account: 'my.1password.com' } },
+    bindings: {
+      'svc-a': { origin: 'https://api.svc.test', auth: auth('cid-a'), policy: { allow: [{ methods: ['GET'], paths: ['/**'] }] } },
+      'svc-b': { origin: 'https://api.svc.test', auth: auth('cid-b'), policy: { allow: [{ methods: ['GET'], paths: ['/**'] }] } },
+    },
+    secrets: {
+      'svc-a': { ttlSeconds: 600, ref: { vault: 'Work', itemId: 'uuid-shared' } },
+      'svc-b': { ttlSeconds: 600, ref: { vault: 'Work', itemId: 'uuid-shared' } },
+    },
+  });
+  const store = createMockOpStore({
+    'uuid-shared': {
+      id: 'uuid-shared',
+      title: 'Shared',
+      fields: [
+        { label: 'sap_allowed_origin', value: 'https://api.svc.test' },
+        {
+          label: 'oauth_token',
+          type: 'CONCEALED',
+          value: withCfg(state, 'svc-a', {
+            v: 1, access_token: 'at_old_a_1234567', refresh_token: 'rt_old_a_1234567', token_type: 'Bearer', issued_at: clock - 3_600_000, expires_at: clock + 1_000,
+          }),
+        },
+      ],
+    },
+  });
+  const vault = createVaultResolver({
+    executors: { '1password': store.executor },
+    now: () => clock,
+    state,
+    fetchImpl: async () => new Response(
+      JSON.stringify({ access_token: 'at_new_a_7654321', refresh_token: 'rt_new_a_7654321', token_type: 'Bearer', expires_in: 3600 }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    ),
+  });
+
+  store.setWriteFailure(new Error('vault locked'));
+  await assert.rejects(() => vault.resolveCredentials(state.bindings['svc-a']), { code: 'vault_write_failed' });
+  store.setWriteFailure(null);
+
+  // svc-b flushes svc-a's pending rotation: the stamp must stay svc-a's, so svc-b cannot adopt those tokens.
+  await assert.rejects(() => vault.resolveCredentials(state.bindings['svc-b']), (err) => {
+    assert.equal(err.code, 'auth_required');
+    assert.equal(err.remediation, 'Run: sap login svc-b');
+    return true;
+  });
+  const stored = JSON.parse(store.items.get('uuid-shared').fields.find((f) => f.label === 'oauth_token').value);
+  assert.equal(stored.access_token, 'at_new_a_7654321');
+  assert.equal(stored.cfg, oauthConfigFingerprint(state.bindings['svc-a']));
 });

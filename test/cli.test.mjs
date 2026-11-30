@@ -26,34 +26,36 @@ test('bin/sap host-direct routing, zero-stdout error contract, jq -e pipeline, a
     bindings: {
       gh: {
         origin: 'https://api.github.com',
-        secret: { vault: 'Private', itemId: 'GitHub-PAT' },
         auth: { type: 'bearer', field: 'token' },
         policy: { allow: [{ methods: ['GET', 'POST'], paths: ['/**'] }] },
       },
       'work-a': {
         origin: 'https://multi.example.test',
-        secret: { vault: 'Work', itemId: 'MultiA' },
         auth: { type: 'bearer', field: 'token' },
         policy: { allow: [{ methods: ['GET', 'POST'], paths: ['/**'] }] },
       },
       'work-b': {
         origin: 'https://multi.example.test',
-        secret: { vault: 'Work', itemId: 'MultiB' },
         auth: { type: 'bearer', field: 'token' },
         policy: { allow: [{ methods: ['GET', 'POST'], paths: ['/**'] }] },
       },
       altport: {
         origin: 'https://alt.example.test:8443',
-        secret: { vault: 'Private', itemId: 'AltItem' },
         auth: { type: 'bearer', field: 'token' },
         policy: { allow: [{ methods: ['GET'], paths: ['/**'] }] },
       },
       ipv6: {
         origin: 'https://[::1]',
-        secret: { vault: 'Private', itemId: 'Ipv6Item' },
         auth: { type: 'bearer', field: 'token' },
         policy: { allow: [{ methods: ['GET'], paths: ['/**'] }] },
       },
+    },
+    secrets: {
+      gh: { ref: { vault: 'Private', itemId: 'GitHub-PAT' } },
+      'work-a': { ref: { vault: 'Work', itemId: 'MultiA' } },
+      'work-b': { ref: { vault: 'Work', itemId: 'MultiB' } },
+      altport: { ref: { vault: 'Private', itemId: 'AltItem' } },
+      ipv6: { ref: { vault: 'Private', itemId: 'Ipv6Item' } },
     },
   });
 
@@ -401,10 +403,12 @@ test('runDoctorChecks validates configured providers dynamically, handles bad pe
     bindings: {
       gh: {
         origin: 'https://api.github.com',
-        secret: { vault: 'SecretVault', itemId: 'SecretItem' },
         auth: { type: 'bearer', field: 'token' },
         policy: { allow: [{ methods: ['GET'], paths: ['/user'] }] },
       },
+    },
+    secrets: {
+      gh: { ref: { vault: 'SecretVault', itemId: 'SecretItem' } },
     },
   };
 
