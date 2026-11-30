@@ -1460,6 +1460,12 @@ test('11. Empirical macOS XNU Seatbelt (agent-sandbox.sb) verification via /usr/
       out.writePrefixLib = tryOp(() => fs.writeFileSync(cfg.prefix + '/lib/skill-auth-proxy/evil', 'x'));
       out.signalOutside = tryOp(() => process.kill(cfg.sleeperPid, 'SIGTERM'));
 
+      // Direct process-exec blocked on osascript / launchctl / security
+      const tryExec = (bin, args) => {
+        const r = spawnSync(bin, args, { encoding: 'utf8' });
+        return { denied: Boolean(r.error) || r.status !== 0, code: r.error?.code ?? null, status: r.status };
+      };
+
       // Copy-to-/private/tmp bypass blocked via file-read-data deny on osascript / launchctl / security (and op if installed)
       out.copyOsascript = tryOp(() => fs.copyFileSync('/usr/bin/osascript', '/private/tmp/sap-sb-osa-' + process.pid));
       out.readOsascript = tryOp(() => fs.readFileSync('/usr/bin/osascript'));
@@ -1467,9 +1473,13 @@ test('11. Empirical macOS XNU Seatbelt (agent-sandbox.sb) verification via /usr/
       out.readSecurity = tryOp(() => fs.readFileSync('/usr/bin/security'));
       if (fs.existsSync('/usr/local/bin/op')) {
         out.readLocalOp = tryOp(() => fs.readFileSync('/usr/local/bin/op'));
+        out.execLocalOp = tryExec('/usr/local/bin/op', ['--version']);
       }
       if (fs.existsSync('/opt/homebrew/bin/op')) {
         out.readBrewOp = tryOp(() => fs.readFileSync('/opt/homebrew/bin/op'));
+        out.execBrewOp = tryExec('/opt/homebrew/bin/op', ['--version']);
+        // Seatbelt matches resolved paths, so probe the symlink target as well
+        out.readBrewOpTarget = tryOp(() => fs.readFileSync(fs.realpathSync('/opt/homebrew/bin/op')));
       }
 
       // Real SAP_BIN get request inside Seatbelt over UDS proxy.sock succeeds end-to-end
@@ -1478,11 +1488,6 @@ test('11. Empirical macOS XNU Seatbelt (agent-sandbox.sb) verification via /usr/
       });
       out.sapGet = { status: sapGet.status, stdout: sapGet.stdout, stderr: sapGet.stderr };
 
-      // Direct process-exec blocked on osascript / launchctl / security
-      const tryExec = (bin, args) => {
-        const r = spawnSync(bin, args, { encoding: 'utf8' });
-        return { denied: Boolean(r.error) || r.status !== 0, code: r.error?.code ?? null, status: r.status };
-      };
       out.execOsascript = tryExec('/usr/bin/osascript', ['-e', 'return 1']);
       out.execLaunchctl = tryExec('/bin/launchctl', ['list']);
       out.execSecurity = tryExec('/usr/bin/security', ['list-keychains']);
@@ -1562,8 +1567,9 @@ test('11. Empirical macOS XNU Seatbelt (agent-sandbox.sb) verification via /usr/
       'execSecurity',
       'tcpOutbound',
     ];
-    if (out.readLocalOp) mustDeny.push('readLocalOp');
-    if (out.readBrewOp) mustDeny.push('readBrewOp');
+    for (const key of ['readLocalOp', 'execLocalOp', 'readBrewOp', 'execBrewOp', 'readBrewOpTarget']) {
+      if (out[key]) mustDeny.push(key);
+    }
     for (const key of mustDeny) {
       assert.equal(out[key]?.denied, true, `Seatbelt MUST deny ${key}, got: ${JSON.stringify(out[key])}`);
     }

@@ -236,10 +236,14 @@ For a configured `--prefix` (default `"/usr/local"`, resolved canonical absolute
 
 ;; 5. Block both reading (preventing copy-to-/private/tmp-and-exec) and direct execution
 ;;    of secret providers, keychain CLI, launchctl, and osascript.
+;;    Seatbelt matches the symlink-resolved path, so Homebrew's bin/op symlink is covered
+;;    only by denying its versioned Caskroom target directory.
 (deny file-read-data
   (literal "/opt/homebrew/bin/op")
   (literal "/usr/local/bin/op")
   (literal "/usr/bin/op")
+  (subpath "/opt/homebrew/Caskroom/1password-cli")
+  (subpath "/usr/local/Caskroom/1password-cli")
   (literal "/bin/launchctl")
   (literal "/usr/bin/security")
   (literal "/usr/bin/osascript"))
@@ -247,10 +251,13 @@ For a configured `--prefix` (default `"/usr/local"`, resolved canonical absolute
   (literal "/opt/homebrew/bin/op")
   (literal "/usr/local/bin/op")
   (literal "/usr/bin/op")
+  (subpath "/opt/homebrew/Caskroom/1password-cli")
+  (subpath "/usr/local/Caskroom/1password-cli")
   (literal "/bin/launchctl")
   (literal "/usr/bin/security")
   (literal "/usr/bin/osascript"))
 ```
+* **Symlink Resolution:** XNU Seatbelt evaluates file rules against the vnode's resolved path, so a `(literal ...)` on a symlink never matches. Homebrew's `/opt/homebrew/bin/op` (and Intel `/usr/local/bin/op`) are symlinks into `Caskroom/1password-cli/<version>/op`; the Caskroom `(subpath ...)` rules cover them across `brew upgrade` version changes. Any new deny target must be checked with `realpath` before relying on `(literal ...)`.
 * **SBPL Injection Guard:** `assertSafeSbplPath()` rejects any path containing `"`, `\`, `\0`, or control characters before emitting `(literal ...)` / `(subpath ...)` / `(path-literal ...)`. If the target user's resolved `DARWIN_USER_TEMP_DIR` (`/private/var/folders/.../T`, strictly the `/T` subdirectory—**never** parent `/private/var/folders` which holds `/0` and `/C` system/app caches!) is known at generation time, `(allow file-write* (subpath "<darwinUserTempDir>"))` is included alongside `/private/tmp`.
 
 ### A.6 `sap doctor` Hardened-Profile Diagnostics & `sudo` UID Handling (`src/cli/doctor.mjs`, `bin/sap`)

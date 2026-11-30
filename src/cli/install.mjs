@@ -310,10 +310,14 @@ export function generateSeatbeltProfile({
 
 ;; 5. Block both reading (preventing copy-to-/private/tmp-and-exec) and direct execution
 ;;    of secret providers, keychain CLI, launchctl, and osascript.
+;;    Seatbelt matches the symlink-resolved path, so Homebrew's bin/op symlink is covered
+;;    only by denying its versioned Caskroom target directory.
 (deny file-read-data
   (literal "/opt/homebrew/bin/op")
   (literal "/usr/local/bin/op")
   (literal "/usr/bin/op")
+  (subpath "/opt/homebrew/Caskroom/1password-cli")
+  (subpath "/usr/local/Caskroom/1password-cli")
   (literal "/bin/launchctl")
   (literal "/usr/bin/security")
   (literal "/usr/bin/osascript"))
@@ -321,6 +325,8 @@ export function generateSeatbeltProfile({
   (literal "/opt/homebrew/bin/op")
   (literal "/usr/local/bin/op")
   (literal "/usr/bin/op")
+  (subpath "/opt/homebrew/Caskroom/1password-cli")
+  (subpath "/usr/local/Caskroom/1password-cli")
   (literal "/bin/launchctl")
   (literal "/usr/bin/security")
   (literal "/usr/bin/osascript"))
