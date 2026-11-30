@@ -12,26 +12,7 @@ import { validateHostsConfig } from '../src/proxy/router.mjs';
 import { createVaultResolver } from '../src/proxy/vault.mjs';
 import { createProxyServer } from '../src/proxy/server.mjs';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const SAP_BIN = process.env.SAP_BIN ? path.resolve(ROOT, process.env.SAP_BIN) : path.join(ROOT, 'bin/sap');
-
-function hasJq() {
-  return spawnSync('jq', ['--version'], { encoding: 'utf8' }).status === 0;
-}
-
-function runAsync(cmd, args) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    const out = [];
-    const err = [];
-    child.stdout.on('data', (c) => out.push(c));
-    child.stderr.on('data', (c) => err.push(c));
-    child.on('error', reject);
-    child.on('close', (status) =>
-      resolve({ status, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8') }),
-    );
-  });
-}
+import { ROOT, SAP_BIN, hasJq, runAsync } from './helpers/common.mjs';
 
 test('E2E subprocess: real daemon + hosts.example.json + policy enforcement + audit log + sap stop', async () => {
   const base = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'sap-e2e-'));
