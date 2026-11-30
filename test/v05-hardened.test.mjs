@@ -1248,6 +1248,28 @@ test('10. sap doctor --hardened (console user, simulated sudo cross-UID, non-har
       resolveBinaryImpl: resolveMockBin,
     });
     assert.equal(docSudoSim.ok, true, `Simulated sudo doctor failed: ${JSON.stringify(docSudoSim.checks)}`);
+    assert.equal(docOk.checks.find((c) => c.name === 'seatbelt_deny_targets')?.ok, true);
+
+    // 2b. A denied binary re-linked outside every rule after install -> seatbelt_deny_targets FAILS
+    const relinkedRealpath = (p) => (p === '/opt/homebrew/bin/op' ? '/opt/homebrew/opt/elsewhere/op' : fs.realpathSync(p));
+    const docRelinked = await runDoctorChecks({
+      socketPath: hardenedSock,
+      configPath: hardenedHosts,
+      hardened: true,
+      prefix,
+      plistDir,
+      expectedRootUid: myUid,
+      runtimeOwnerUid: myUid,
+      platform: 'darwin',
+      providers: MOCK_PROVIDERS,
+      resolveBinaryImpl: resolveMockBin,
+      realpathImpl: relinkedRealpath,
+    });
+    assert.equal(docRelinked.ok, false);
+    const staleCheck = docRelinked.checks.find((c) => c.name === 'seatbelt_deny_targets');
+    assert.equal(staleCheck?.ok, false);
+    assert.match(JSON.stringify(staleCheck), /\/opt\/homebrew\/opt\/elsewhere\/op/);
+    assert.match(JSON.stringify(staleCheck), /sudo sap install --hardened/);
 
     // 3. hosts.json 0664 -> hosts_permissions FAILS
     fs.chmodSync(hardenedHosts, 0o664);
@@ -1482,6 +1504,20 @@ test('11. Empirical macOS XNU Seatbelt (agent-sandbox.sb) verification via /usr/
         out.readBrewOpTarget = tryOp(() => fs.readFileSync(fs.realpathSync('/opt/homebrew/bin/op')));
       }
 
+      // Resource boundary (independent of the binary denylist): a relocated copy of op that the
+      // denylist cannot match must still be unable to reach the 1Password app, even with the
+      // writable --config / TMPDIR an attacker would supply.
+      if (cfg.opCopy) {
+        const r = spawnSync(cfg.opCopy, ['--config', cfg.workspaceDir + '/opcfg', 'account', 'list', '--format', 'json'], {
+          encoding: 'utf8',
+          env: { ...process.env, TMPDIR: '/private/tmp' },
+          timeout: 40000,
+        });
+        let accounts = 0;
+        try { accounts = JSON.parse(r.stdout || '[]').length; } catch { accounts = -1; }
+        out.relocatedOpAccounts = { status: r.status, accounts };
+      }
+
       // Real SAP_BIN get request inside Seatbelt over UDS proxy.sock succeeds end-to-end
       const sapGet = spawnSync(process.execPath, [cfg.sapBin, '--socket', cfg.socketPath, 'get', 'https://api.github.com/user'], {
         encoding: 'utf8',
@@ -1502,10 +1538,20 @@ test('11. Empirical macOS XNU Seatbelt (agent-sandbox.sb) verification via /usr/
       process.stdout.write(JSON.stringify(out));
     `;
 
+    const opSource = ['/usr/local/bin/op', '/opt/homebrew/bin/op'].find((p) => fs.existsSync(p));
+    let opCopy = null;
+    if (opSource) {
+      opCopy = path.join(workspaceDir, 'relocated-op');
+      fs.copyFileSync(fs.realpathSync(opSource), opCopy);
+      fs.chmodSync(opCopy, 0o755);
+      fs.mkdirSync(path.join(workspaceDir, 'opcfg'), { mode: 0o700 });
+    }
+
     const probeCfg = JSON.stringify({
       runtimeDir,
       socketPath,
       workspaceDir,
+      opCopy,
       outsideDir,
       userHome,
       prefix,
@@ -1573,6 +1619,9 @@ test('11. Empirical macOS XNU Seatbelt (agent-sandbox.sb) verification via /usr/
     for (const key of mustDeny) {
       assert.equal(out[key]?.denied, true, `Seatbelt MUST deny ${key}, got: ${JSON.stringify(out[key])}`);
     }
+    if (opCopy) {
+      assert.equal(out.relocatedOpAccounts?.accounts, 0, `relocated op MUST NOT reach 1Password accounts: ${JSON.stringify(out.relocatedOpAccounts)}`);
+    }
   } finally {
     if (sleeper && !sleeper.killed) {
       try { sleeper.kill('SIGKILL'); } catch {}
@@ -1580,5 +1629,52 @@ test('11. Empirical macOS XNU Seatbelt (agent-sandbox.sb) verification via /usr/
     if (tcpServer) await new Promise((resolve) => tcpServer.close(resolve));
     if (proxy) await proxy.close().catch(() => {});
     fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('12. Seatbelt binary denylist follows symlink-resolved targets (install-time resolution & doctor drift detection)', async () => {
+  const {
+    generateSeatbeltProfile,
+    resolveSeatbeltDenyTargets,
+    findUncoveredSeatbeltDenyTargets,
+  } = await loadInstallModule();
+  const fakeRealpath = (map) => (p) => {
+    if (Object.hasOwn(map, p)) return map[p];
+    const err = new Error(`ENOENT: ${p}`);
+    err.code = 'ENOENT';
+    throw err;
+  };
+  const base = { socketPath: '/Users/u/.skill-auth-proxy/proxy.sock', runtimeDir: '/Users/u/.skill-auth-proxy', userHome: '/Users/u' };
+
+  // Binaries that are not symlinks, or resolve into a denied Caskroom subpath, need no extra rule.
+  const covered = fakeRealpath({
+    '/opt/homebrew/bin/op': '/opt/homebrew/Caskroom/1password-cli/2.99.0/op',
+    '/usr/local/bin/op': '/usr/local/bin/op',
+    '/usr/bin/security': '/usr/bin/security',
+  });
+  assert.deepEqual(resolveSeatbeltDenyTargets({ realpathImpl: covered }), []);
+  assert.deepEqual(findUncoveredSeatbeltDenyTargets(generateSeatbeltProfile(base), { realpathImpl: covered }), []);
+
+  // A symlink into an uncovered location is reported until its target is baked into the profile.
+  const relinked = fakeRealpath({
+    '/opt/homebrew/bin/op': '/opt/homebrew/Cellar/op/1.0/bin/op',
+    '/usr/local/bin/op': '/opt/homebrew/Cellar/op/1.0/bin/op',
+  });
+  const targets = resolveSeatbeltDenyTargets({ realpathImpl: relinked });
+  assert.deepEqual(targets, ['/opt/homebrew/Cellar/op/1.0/bin/op']);
+  assert.deepEqual(
+    findUncoveredSeatbeltDenyTargets(generateSeatbeltProfile(base), { realpathImpl: relinked }).map((u) => u.resolved),
+    ['/opt/homebrew/Cellar/op/1.0/bin/op', '/opt/homebrew/Cellar/op/1.0/bin/op'],
+  );
+  const fixedProfile = generateSeatbeltProfile({ ...base, resolvedDeniedBinaries: targets });
+  assert.deepEqual(findUncoveredSeatbeltDenyTargets(fixedProfile, { realpathImpl: relinked }), []);
+
+  // Coverage must hold for BOTH read and exec: a profile denying only exec is still reported.
+  const execOnly = fixedProfile.replace(/\(deny file-read-data\n(?:  \([^\n]*\n?)+/, '');
+  assert.ok(findUncoveredSeatbeltDenyTargets(execOnly, { realpathImpl: relinked }).length > 0);
+
+  // Resolved targets are SBPL-escaped like every other interpolated path.
+  for (const bad of ['/opt/x"y/op', '/opt/x\\y/op', 'relative/op', '/opt/x\ny/op']) {
+    assert.throws(() => generateSeatbeltProfile({ ...base, resolvedDeniedBinaries: [bad] }));
   }
 });

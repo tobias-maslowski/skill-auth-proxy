@@ -234,30 +234,28 @@ For a configured `--prefix` (default `"/usr/local"`, resolved canonical absolute
   (subpath "/Users/alice/Library/Group Containers/2BUA8C4S2C.com.1password")
   (subpath "/Users/alice/.config/op"))
 
-;; 5. Block both reading (preventing copy-to-/private/tmp-and-exec) and direct execution
-;;    of secret providers, keychain CLI, launchctl, and osascript.
-;;    Seatbelt matches the symlink-resolved path, so Homebrew's bin/op symlink is covered
-;;    only by denying its versioned Caskroom target directory.
+;; 5. Defense in depth: block both reading (preventing copy-to-/private/tmp-and-exec) and
+;;    direct execution of secret providers, keychain CLI, launchctl, and osascript.
+;;    Seatbelt matches the symlink-resolved path, so install-time resolved targets and
+;;    version-stable install roots are denied alongside the well-known paths.
 (deny file-read-data
   (literal "/opt/homebrew/bin/op")
   (literal "/usr/local/bin/op")
   (literal "/usr/bin/op")
-  (subpath "/opt/homebrew/Caskroom/1password-cli")
-  (subpath "/usr/local/Caskroom/1password-cli")
   (literal "/bin/launchctl")
   (literal "/usr/bin/security")
-  (literal "/usr/bin/osascript"))
+  (literal "/usr/bin/osascript")
+  (subpath "/opt/homebrew/Caskroom/1password-cli")
+  (subpath "/usr/local/Caskroom/1password-cli")
+  ;; + one (literal "<realpath>") per resolveSeatbeltDenyTargets() entry
+  )
 (deny process-exec
-  (literal "/opt/homebrew/bin/op")
-  (literal "/usr/local/bin/op")
-  (literal "/usr/bin/op")
-  (subpath "/opt/homebrew/Caskroom/1password-cli")
-  (subpath "/usr/local/Caskroom/1password-cli")
-  (literal "/bin/launchctl")
-  (literal "/usr/bin/security")
-  (literal "/usr/bin/osascript"))
+  ;; identical filter list
+  )
 ```
-* **Symlink Resolution:** XNU Seatbelt evaluates file rules against the vnode's resolved path, so a `(literal ...)` on a symlink never matches. Homebrew's `/opt/homebrew/bin/op` (and Intel `/usr/local/bin/op`) are symlinks into `Caskroom/1password-cli/<version>/op`; the Caskroom `(subpath ...)` rules cover them across `brew upgrade` version changes. Any new deny target must be checked with `realpath` before relying on `(literal ...)`.
+* **Two Layers Against Secret-Provider Access:**
+  1. **Resource boundary (primary):** the `mach-lookup` deny on the 1Password XPC services and the `file-read*`/`file-write*` denies on the Keychain and 1Password data/config directories cut `op` off from the desktop app, whatever path or copy it runs from. Test 11 proves this empirically by copying the real `op` binary into `WORKSPACE_DIR` and running `account list` with an attacker-chosen `--config` and `TMPDIR=/private/tmp`: it MUST see 0 accounts. Removing the `mach-lookup` deny alone makes this probe fail.
+  2. **Binary denylist (defense in depth):** XNU Seatbelt evaluates file rules against the vnode's resolved path, so a `(literal ...)` on a symlink never matches. Homebrew's `/opt/homebrew/bin/op` (and Intel `/usr/local/bin/op`) are symlinks into `Caskroom/1password-cli/<version>/op`. The denylist is generated from `SEATBELT_DENIED_BINARIES` / `SEATBELT_DENIED_SUBPATHS`, plus `resolveSeatbeltDenyTargets()`, which `realpath`s every denied binary at install time and adds a `(literal ...)` for any target not already covered. Because targets can move after install (re-link, a different package manager), `sap doctor --hardened` runs `seatbelt_deny_targets`: it parses the installed profile's `file-read-data` and `process-exec` forms and fails if any denied binary's current realpath is not covered by **both**, with the remediation `sudo sap install --hardened`.
 * **SBPL Injection Guard:** `assertSafeSbplPath()` rejects any path containing `"`, `\`, `\0`, or control characters before emitting `(literal ...)` / `(subpath ...)` / `(path-literal ...)`. If the target user's resolved `DARWIN_USER_TEMP_DIR` (`/private/var/folders/.../T`, strictly the `/T` subdirectory—**never** parent `/private/var/folders` which holds `/0` and `/C` system/app caches!) is known at generation time, `(allow file-write* (subpath "<darwinUserTempDir>"))` is included alongside `/private/tmp`.
 
 ### A.6 `sap doctor` Hardened-Profile Diagnostics & `sudo` UID Handling (`src/cli/doctor.mjs`, `bin/sap`)
@@ -266,6 +264,7 @@ For a configured `--prefix` (default `"/usr/local"`, resolved canonical absolute
 * When `hardened === true` in `runDoctorChecks({ ..., hardened = false, prefix = '/usr/local', plistDir = '/Library/LaunchAgents', expectedRootUid = 0, runtimeOwnerUid })`:
   - `node_binary`: resolves `node` from `['/usr/local/bin', '/usr/bin']` with `{ strictRoot: true, expectedRootUid }`.
   - `hardened_install`: verifies `<prefix>/lib/skill-auth-proxy` (`0755`), installed entrypoint (`0755`, pinned `#!<rootNode>` shebang), `hardened.json` (`0644`, valid JSON + `targetUid`), `<prefix>/bin/sap` (`root`-owned symlink resolving inside `<prefix>/lib/skill-auth-proxy`), `<prefix>/etc/skill-auth-proxy/agent-sandbox.sb` (`0644`), and (on `darwin`) `<plistDir>/com.skill-auth-proxy.daemon.plist` (`0644`), all owned by `expectedRootUid` with `(mode & 0o022) === 0`.
+  - `seatbelt_deny_targets`: re-resolves every `SEATBELT_DENIED_BINARIES` entry with `realpath` and fails if the installed `agent-sandbox.sb` no longer denies both `file-read-data` and `process-exec` on the resolved path (remediation: `sudo sap install --hardened`).
   - `hosts_permissions`: runs `verifyHardenedConfigFile(configPath, { expectedRootUid })`.
   - `provider_<id>` & `confirm_dialog`: forward `{ strictRoot: true, expectedRootUid }`.
   - `daemon`: requires `health?.ok === true` **and** `health.hardened === true` (failing closed if a non-hardened daemon is bound to `socketPath`).
@@ -491,7 +490,7 @@ Bump `package.json` `version` and `SAP_VERSION` (`src/shared/version.mjs`) to `'
    - `ensureProxy()` from a newer `cliVersion` (`9.9.9`) against a running `health.hardened === true` daemon reuses it without sending `SIGTERM`; `sap stop` returns `hardened_daemon_managed`; `sap restart` invokes `launchctl kickstart -k` (or returns `hardened_daemon_managed` on `EPERM`).
    - `sap doctor --hardened`: passes both as console user and in simulated `sudo` (`expectedRootUid` != `hardenedMeta.targetUid`), and fails when `health.hardened === false`, when `hosts.json` is `0664`, or when provider/node binaries fail `strictRoot`.
 5. **Real XNU Kernel Seatbelt Verification (macOS `darwin`):**
-   - Execute real `/usr/bin/sandbox-exec -f <agent-sandbox.sb> -D WORKSPACE_DIR=<ws>` against a live UDS test server: verify `sap` UDS request succeeds (`lstat`/`realpath` metadata allowed + `proxy.sock` connect allowed) and writing inside `WORKSPACE_DIR` succeeds, while reading `login.token` (`EPERM`), `readdir` on runtime dir (`EPERM`), unlinking `proxy.sock` (`EPERM`), reading `hosts.json` (`EPERM`), reading `~/Library/Keychains` / `1Password` dirs (`EPERM`), writing outside `WORKSPACE_DIR` (`EPERM`), outbound TCP connect (`EPERM`), signaling daemon PID (`EPERM`), AppleEvent send, copying `/usr/bin/osascript` or `op` to `/private/tmp` (`file-read-data` `EPERM`), and executing `/usr/bin/osascript` / `op` / `launchctl` / `security` (`EPERM`) are all blocked by the kernel.
+   - Execute real `/usr/bin/sandbox-exec -f <agent-sandbox.sb> -D WORKSPACE_DIR=<ws>` against a live UDS test server: verify `sap` UDS request succeeds (`lstat`/`realpath` metadata allowed + `proxy.sock` connect allowed) and writing inside `WORKSPACE_DIR` succeeds, while reading `login.token` (`EPERM`), `readdir` on runtime dir (`EPERM`), unlinking `proxy.sock` (`EPERM`), reading `hosts.json` (`EPERM`), reading `~/Library/Keychains` / `1Password` dirs (`EPERM`), writing outside `WORKSPACE_DIR` (`EPERM`), outbound TCP connect (`EPERM`), signaling daemon PID (`EPERM`), AppleEvent send, copying `/usr/bin/osascript` or `op` to `/private/tmp` (`file-read-data` `EPERM`), and executing `/usr/bin/osascript` / `op` / `launchctl` / `security` (`EPERM`) are all blocked by the kernel. Reading and executing the symlink-resolved `op` target is blocked too, and a copy of the real `op` binary relocated into `WORKSPACE_DIR` (run with an attacker-chosen `--config` and `TMPDIR`) MUST list 0 accounts.
 
 ### C.2 `test/v05-cookies.test.mjs`
 1. **Schema Validation (`validateHostsConfig`):**
