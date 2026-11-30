@@ -35,7 +35,7 @@ export function createControlRoutes(ctx) {
     return requested;
   }
 
-  async function handleHealth(req, res) {
+  function handleHealth(req, res) {
     return sendJson(res, 200, {
       ok: true,
       pid: process.pid,
@@ -216,7 +216,9 @@ export function createControlRoutes(ctx) {
 
   // Returns the handler for a control route, or null to fall through to the proxied path.
   // Caller must have already verified the request carries no X-SAP-* headers.
-  function matchControlRoute(method, url) {
+  // Single entry point: control routes are reachable only when no X-SAP-* header is present.
+  function matchControlRoute(method, url, headers) {
+    if (Object.keys(headers).some((k) => k.toLowerCase().startsWith('x-sap-'))) return null;
     if (method === 'GET' && url === '/__health') return (req, res) => handleHealth(req, res);
     if (method === 'POST' && url.startsWith('/__oauth/')) return (req, res) => handleOAuth(req, res, url);
     if (method === 'POST' && url === '/__unlock') return (req, res) => handleUnlock(req, res);
@@ -224,5 +226,5 @@ export function createControlRoutes(ctx) {
     return null;
   }
 
-  return { matchControlRoute, handleHealth, handleOAuth, handleUnlock, handleVerify };
+  return { matchControlRoute };
 }

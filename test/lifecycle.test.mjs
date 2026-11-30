@@ -129,3 +129,36 @@ test('ensureProxy fails fast with real stderr when config is invalid and truncat
     fx.cleanup();
   }
 });
+
+test('completed /__health request is not counted as in-flight by a same-turn health probe', async () => {
+  const http = await import('node:http');
+  const net = await import('node:net');
+  const { createProxyServer } = await import('../src/proxy/daemon.mjs');
+  const { loadRouterConfig } = await import('../src/proxy/router.mjs');
+  const fx = setupFixture();
+  try {
+    const proxy = createProxyServer({ state: loadRouterConfig(fx.configPath), idleTimeoutMs: 0 });
+    const healthRequest = () => {
+      const req = new http.IncomingMessage(new net.Socket());
+      Object.assign(req, { method: 'GET', url: '/__health', headers: {} });
+      const res = new http.ServerResponse(req);
+      const body = new Promise((resolve) => {
+        const chunks = [];
+        const origEnd = res.end.bind(res);
+        res.end = (chunk, ...rest) => {
+          if (chunk) chunks.push(Buffer.from(chunk));
+          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+          return origEnd(chunk, ...rest);
+        };
+      });
+      proxy.server.emit('request', req, res);
+      return body;
+    };
+    const first = healthRequest();
+    const second = healthRequest();
+    const results = await Promise.all([first, second]);
+    assert.deepEqual(results.map((r) => r.busy), [false, false]);
+  } finally {
+    fs.rmSync(fx.base, { recursive: true, force: true });
+  }
+});

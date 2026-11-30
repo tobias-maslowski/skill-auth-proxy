@@ -127,11 +127,12 @@ export function createProxyServer({
       const method = req.method || 'GET';
       const url = req.url || '';
 
-      const isInternalControl = !Object.keys(req.headers).some((k) => k.toLowerCase().startsWith('x-sap-'));
-
-      if (isInternalControl) {
-        const controlHandler = controlRoutes.matchControlRoute(method, url);
-        if (controlHandler) return await controlHandler(req, res);
+      const controlHandler = controlRoutes.matchControlRoute(method, url, req.headers);
+      if (controlHandler) {
+        // Sync handlers (/__health) must finish before `finally` runs in the same turn, so a
+        // back-to-back probe does not count them as in-flight; async ones are awaited.
+        const result = controlHandler(req, res);
+        return result instanceof Promise ? await result : result;
       }
 
       const declaredBody = Number(req.headers['content-length'] || 0) > 0 || req.headers['transfer-encoding'] !== undefined;

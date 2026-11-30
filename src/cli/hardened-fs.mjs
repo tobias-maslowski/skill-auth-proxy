@@ -21,7 +21,7 @@ export function readSourceConfigNoFollow(configPath) {
   }
 }
 
-export const DARWIN_OS_SYMLINKS = new Set(['/tmp', '/var', '/etc']);
+const DARWIN_OS_SYMLINKS = new Set(['/tmp', '/var', '/etc']);
 
 export function fchownChmodDirNoFollow(dirPath, { mode, uid, gid, applyChown }) {
   const flags = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
