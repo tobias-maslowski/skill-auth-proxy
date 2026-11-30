@@ -34,7 +34,7 @@ import {
   readSourceConfigNoFollow,
   rewriteShebang,
 } from './hardened-fs.mjs';
-import { generateLaunchAgentPlist, generateSeatbeltProfile } from './hardened-templates.mjs';
+import { generateLaunchAgentPlist, generateSeatbeltProfile, resolveSeatbeltDenyTargets } from './hardened-templates.mjs';
 
 /* global __SAP_BUNDLED__ */
 const IS_BUNDLED = typeof __SAP_BUNDLED__ !== 'undefined' && __SAP_BUNDLED__ === true;
@@ -47,8 +47,12 @@ export {
 export {
   assertSafeSbplPath,
   escapePlistXml,
+  findUncoveredSeatbeltDenyTargets,
   generateLaunchAgentPlist,
   generateSeatbeltProfile,
+  resolveSeatbeltDenyTargets,
+  SEATBELT_DENIED_BINARIES,
+  SEATBELT_DENIED_SUBPATHS,
 } from './hardened-templates.mjs';
 
 export function assertSafeHardenedPath(p, label = 'path') {
@@ -285,6 +289,7 @@ export async function installHardened({
   launchctlImpl = null,
   probeHealthImpl = probeHealth,
   lookupUserImpl = null,
+  realpathImpl = fs.realpathSync,
 } = {}) {
   const cleanPrefix = assertSafeHardenedPath(prefix, '--prefix');
   const cleanPlistDir = assertSafeHardenedPath(plistDir, '--plist-dir');
@@ -454,6 +459,7 @@ export async function installHardened({
     userHome: target.homedir,
     prefix: cleanPrefix,
     darwinUserTempDir: resolvedDarwinTemp,
+    resolvedDeniedBinaries: resolveSeatbeltDenyTargets({ realpathImpl }),
   });
 
   const paths = {
@@ -823,7 +829,7 @@ export function verifyHardenedInstallation({
     throw new Error(`Hardened entrypoint ${entryReal} must pin an explicit root node shebang (got "${firstLine}")`);
   }
 
-  verifyHardenedConfigFile(sbPath, { expectedRootUid, platform });
+  const { rawBytes: seatbeltBytes } = verifyHardenedConfigFile(sbPath, { expectedRootUid, platform });
   if (platform === 'darwin') {
     verifyHardenedConfigFile(plistPath, { expectedRootUid, platform });
   }
@@ -833,6 +839,7 @@ export function verifyHardenedInstallation({
     entryPath: entryReal,
     markerPath,
     seatbeltPath: sbPath,
+    seatbeltProfile: seatbeltBytes.toString('utf8'),
     ...(platform === 'darwin' ? { plistPath } : {}),
     targetUid: meta.targetUid,
     targetUser: meta.targetUser ?? null,

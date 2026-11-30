@@ -16,6 +16,7 @@ import {
 import {
   DEFAULT_HARDENED_PREFIX,
   DEFAULT_PLIST_DIR,
+  findUncoveredSeatbeltDenyTargets,
   verifyHardenedInstallation,
 } from './install.mjs';
 import {
@@ -237,6 +238,7 @@ export async function runDoctorChecks({
   expectedRootUid = 0,
   runtimeOwnerUid = undefined,
   currentUidImpl = currentUid,
+  realpathImpl = fs.realpathSync,
 }) {
   const checks = [];
   let ok = true;
@@ -252,10 +254,12 @@ export async function runDoctorChecks({
   };
 
   let hardenedMeta = null;
+  let seatbeltProfile = null;
   if (hardened) {
     check('hardened_install', () => {
       const info = verifyHardenedInstallation({ prefix, plistDir, expectedRootUid, platform });
       hardenedMeta = info.meta;
+      seatbeltProfile = info.seatbeltProfile;
       return {
         prefix: info.prefix,
         entryPath: info.entryPath,
@@ -265,6 +269,18 @@ export async function runDoctorChecks({
         targetUid: info.targetUid,
       };
     });
+    if (seatbeltProfile !== null) {
+      check('seatbelt_deny_targets', () => {
+        const uncovered = findUncoveredSeatbeltDenyTargets(seatbeltProfile, { realpathImpl });
+        if (uncovered.length > 0) {
+          const list = uncovered.map((u) => (u.binary === u.resolved ? u.binary : `${u.binary} -> ${u.resolved}`)).join(', ');
+          throw new Error(
+            `agent-sandbox.sb does not deny read+exec of: ${list} (binary moved or re-linked since install). Run: sudo sap install --hardened`,
+          );
+        }
+        return { covered: true };
+      });
+    }
   }
 
   let effectiveOwnerUid = runtimeOwnerUid;
