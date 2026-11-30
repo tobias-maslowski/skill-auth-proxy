@@ -14,9 +14,7 @@ import { createProxyServer } from '../src/proxy/daemon.mjs';
 import { runDoctorChecks } from '../src/cli/doctor.mjs';
 import { formUrlEncodeComponent, udsRequest } from '../src/shared/runtime.mjs';
 import { SAP_VERSION } from '../src/shared/version.mjs';
-
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const SAP_BIN = process.env.SAP_BIN ? path.resolve(ROOT, process.env.SAP_BIN) : path.join(ROOT, 'bin/sap');
+import { ROOT, SAP_BIN, hasJq, makeTempFixture as sharedMakeTempFixture, mockProvidersWithOp as sharedMockProvidersWithOp, runCli } from './helpers/common.mjs';
 
 // Dynamic loader so every test in this suite runs and reports individual TDD Red failures
 // before src/proxy/cookies.mjs is created, while still validating exact module exports.
@@ -24,31 +22,7 @@ async function loadCookiesModule() {
   return import('../src/proxy/cookies.mjs');
 }
 
-function makeTempFixture(configObj) {
-  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'sap-v05-cookies-'));
-  const runDir = path.join(root, 'run');
-  const cfgDir = path.join(root, 'cfg');
-  fs.mkdirSync(runDir, { mode: 0o700 });
-  fs.chmodSync(runDir, 0o700);
-  fs.mkdirSync(cfgDir, { mode: 0o700 });
-  fs.chmodSync(cfgDir, 0o700);
-  const configPath = path.join(cfgDir, 'hosts.json');
-  fs.writeFileSync(configPath, JSON.stringify(configObj, null, 2), { mode: 0o600 });
-  fs.chmodSync(configPath, 0o600);
-  const socketPath = path.join(runDir, 'proxy.sock');
-  const auditLogPath = path.join(runDir, 'audit.jsonl');
-  return {
-    root,
-    runDir,
-    cfgDir,
-    configPath,
-    socketPath,
-    auditLogPath,
-    cleanup() {
-      fs.rmSync(root, { recursive: true, force: true });
-    },
-  };
-}
+const makeTempFixture = (configObj) => sharedMakeTempFixture(configObj, 'sap-v05-cookies-');
 
 function makeCookieConfig(
   loginOverrides = {},
@@ -156,39 +130,7 @@ function makeResponseWithSetCookies(body, { status = 200, headers = {}, setCooki
   return new Response(body, { status, headers: h });
 }
 
-function runCli(args, env = {}) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [SAP_BIN, ...args], {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, ...env },
-    });
-    const out = [];
-    const err = [];
-    child.stdout.on('data', (c) => out.push(c));
-    child.stderr.on('data', (c) => err.push(c));
-    child.on('error', reject);
-    child.on('close', (status) =>
-      resolve({
-        status,
-        stdout: Buffer.concat(out).toString('utf8'),
-        stderr: Buffer.concat(err).toString('utf8'),
-      }),
-    );
-  });
-}
-
-function hasJq() {
-  return spawnSync('jq', ['--version'], { encoding: 'utf8' }).status === 0;
-}
-
-function mockProvidersWithOp(doctorFn = () => ({ binary: '/usr/local/bin/op', version: '2.30.0' })) {
-  return Object.assign(Object.create(null), PROVIDERS, {
-    '1password': Object.freeze({
-      ...PROVIDERS['1password'],
-      doctorCheck: doctorFn,
-    }),
-  });
-}
+const mockProvidersWithOp = (doctorFn = () => ({ binary: '/usr/local/bin/op', version: '2.30.0' })) => sharedMockProvidersWithOp(doctorFn);
 
 // ============================================================================
 // TC-01: Schema validation — valid auth.type="cookie" & policy.redirects

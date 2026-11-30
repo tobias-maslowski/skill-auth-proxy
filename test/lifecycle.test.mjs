@@ -12,48 +12,12 @@ import {
   verifyPrivateDir,
 } from '../src/shared/runtime.mjs';
 import { ensureProxy, probeHealth } from '../src/cli/ensure-proxy.mjs';
+import { setupFixture as sharedSetupFixture } from './helpers/common.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SERVER_ENTRY = path.join(ROOT, 'src/proxy/server.mjs');
 
-function setupFixture() {
-  const base = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'sap-lc-'));
-  const runDir = path.join(base, 'run');
-  const cfgDir = path.join(base, 'cfg');
-  fs.mkdirSync(runDir, { mode: 0o700 });
-  fs.chmodSync(runDir, 0o700);
-  fs.mkdirSync(cfgDir, { mode: 0o700 });
-  fs.chmodSync(cfgDir, 0o700);
-
-  const configPath = path.join(cfgDir, 'hosts.json');
-  fs.writeFileSync(
-    configPath,
-    JSON.stringify({
-      providers: { '1password': { account: 'my.1password.com' } },
-      bindings: {
-        gh: {
-          origin: 'https://api.github.com',
-          secret: { vault: 'Private', itemId: 'GitHub-PAT' },
-          auth: { type: 'bearer', field: 'token' },
-          policy: { allow: [{ methods: ['GET'], paths: ['/user'] }] },
-        },
-      },
-    }),
-    { mode: 0o600 },
-  );
-  fs.chmodSync(configPath, 0o600);
-
-  return {
-    base,
-    runDir,
-    socketPath: path.join(runDir, 'proxy.sock'),
-    configPath,
-    auditLogPath: path.join(runDir, 'audit.jsonl'),
-    cleanup() {
-      fs.rmSync(base, { recursive: true, force: true });
-    },
-  };
-}
+const setupFixture = () => sharedSetupFixture('sap-lc-');
 
 test('server.mjs aborts immediately if unexpected env vars are present', () => {
   const fx = setupFixture();

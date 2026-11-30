@@ -12,31 +12,7 @@ import { runDoctorChecks } from '../src/cli/doctor.mjs';
 import { PROVIDERS } from '../src/proxy/providers/index.mjs';
 import { udsRequest } from '../src/shared/runtime.mjs';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const SAP_BIN = process.env.SAP_BIN ? path.resolve(ROOT, process.env.SAP_BIN) : path.join(ROOT, 'bin/sap');
-
-function hasJq() {
-  const r = spawnSync('jq', ['--version'], { encoding: 'utf8' });
-  return r.status === 0;
-}
-
-function runAsync(cmd, args) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    const out = [];
-    const err = [];
-    child.stdout.on('data', (c) => out.push(c));
-    child.stderr.on('data', (c) => err.push(c));
-    child.on('error', reject);
-    child.on('close', (status) => {
-      resolve({
-        status,
-        stdout: Buffer.concat(out).toString('utf8'),
-        stderr: Buffer.concat(err).toString('utf8'),
-      });
-    });
-  });
-}
+import { ROOT, SAP_BIN, hasJq, runAsync } from './helpers/common.mjs';
 
 test('bin/sap host-direct routing, zero-stdout error contract, jq -e pipeline, and adversarial URL/flag guards', async () => {
   const base = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'sap-cli-'));

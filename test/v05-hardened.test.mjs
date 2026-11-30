@@ -14,25 +14,10 @@ import { createProxyServer, parseServeArgs } from '../src/proxy/daemon.mjs';
 import { loadRouterConfig, validateHostsConfig } from '../src/proxy/router.mjs';
 import { PROVIDERS } from '../src/proxy/providers/index.mjs';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const SAP_BIN = process.env.SAP_BIN ? path.resolve(ROOT, process.env.SAP_BIN) : path.join(ROOT, 'bin/sap');
+import { ROOT, SAP_BIN, runAsync } from './helpers/common.mjs';
 
 async function loadInstallModule() {
   return import('../src/cli/install.mjs');
-}
-
-function runAsync(cmd, args, opts = {}) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], ...opts });
-    const out = [];
-    const err = [];
-    child.stdout.on('data', (c) => out.push(c));
-    child.stderr.on('data', (c) => err.push(c));
-    child.on('error', reject);
-    child.on('close', (status) =>
-      resolve({ status, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8') }),
-    );
-  });
 }
 
 function sampleHostsConfig(extra = {}) {

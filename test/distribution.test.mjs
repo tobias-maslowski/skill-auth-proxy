@@ -26,61 +26,9 @@ import { validateHostsConfig } from '../src/proxy/router.mjs';
 import { createProxyServer } from '../src/proxy/daemon.mjs';
 import { createVaultResolver } from '../src/proxy/vault.mjs';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const SAP_BIN = process.env.SAP_BIN ? path.resolve(ROOT, process.env.SAP_BIN) : path.join(ROOT, 'bin/sap');
+import { ROOT, SAP_BIN, runAsync, setupFixture as sharedSetupFixture } from './helpers/common.mjs';
 
-function runAsync(cmd, args, opts = {}) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], ...opts });
-    const out = [];
-    const err = [];
-    child.stdout.on('data', (c) => out.push(c));
-    child.stderr.on('data', (c) => err.push(c));
-    child.on('error', reject);
-    child.on('close', (status) =>
-      resolve({ status, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8') }),
-    );
-  });
-}
-
-function setupFixture() {
-  const base = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'sap-dist-'));
-  const runDir = path.join(base, 'run');
-  const cfgDir = path.join(base, 'cfg');
-  fs.mkdirSync(runDir, { mode: 0o700 });
-  fs.chmodSync(runDir, 0o700);
-  fs.mkdirSync(cfgDir, { mode: 0o700 });
-  fs.chmodSync(cfgDir, 0o700);
-
-  const configPath = path.join(cfgDir, 'hosts.json');
-  fs.writeFileSync(
-    configPath,
-    JSON.stringify({
-      providers: { '1password': { account: 'my.1password.com' } },
-      bindings: {
-        gh: {
-          origin: 'https://api.github.com',
-          secret: { vault: 'Private', itemId: 'GitHub-PAT' },
-          auth: { type: 'bearer', field: 'token' },
-          policy: { allow: [{ methods: ['GET'], paths: ['/user'] }] },
-        },
-      },
-    }),
-    { mode: 0o600 },
-  );
-  fs.chmodSync(configPath, 0o600);
-
-  return {
-    base,
-    runDir,
-    socketPath: path.join(runDir, 'proxy.sock'),
-    configPath,
-    auditLogPath: path.join(runDir, 'audit.jsonl'),
-    cleanup() {
-      fs.rmSync(base, { recursive: true, force: true });
-    },
-  };
-}
+const setupFixture = () => sharedSetupFixture('sap-dist-');
 
 test('SAP_VERSION matches package.json, semver comparison is integer-based, and --version/version work', async () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
