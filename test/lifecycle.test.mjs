@@ -12,48 +12,12 @@ import {
   verifyPrivateDir,
 } from '../src/shared/runtime.mjs';
 import { ensureProxy, probeHealth } from '../src/cli/ensure-proxy.mjs';
+import { setupFixture as sharedSetupFixture } from './helpers/common.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SERVER_ENTRY = path.join(ROOT, 'src/proxy/server.mjs');
 
-function setupFixture() {
-  const base = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'sap-lc-'));
-  const runDir = path.join(base, 'run');
-  const cfgDir = path.join(base, 'cfg');
-  fs.mkdirSync(runDir, { mode: 0o700 });
-  fs.chmodSync(runDir, 0o700);
-  fs.mkdirSync(cfgDir, { mode: 0o700 });
-  fs.chmodSync(cfgDir, 0o700);
-
-  const configPath = path.join(cfgDir, 'hosts.json');
-  fs.writeFileSync(
-    configPath,
-    JSON.stringify({
-      providers: { '1password': { account: 'my.1password.com' } },
-      bindings: {
-        gh: {
-          origin: 'https://api.github.com',
-          secret: { vault: 'Private', itemId: 'GitHub-PAT' },
-          auth: { type: 'bearer', field: 'token' },
-          policy: { allow: [{ methods: ['GET'], paths: ['/user'] }] },
-        },
-      },
-    }),
-    { mode: 0o600 },
-  );
-  fs.chmodSync(configPath, 0o600);
-
-  return {
-    base,
-    runDir,
-    socketPath: path.join(runDir, 'proxy.sock'),
-    configPath,
-    auditLogPath: path.join(runDir, 'audit.jsonl'),
-    cleanup() {
-      fs.rmSync(base, { recursive: true, force: true });
-    },
-  };
-}
+const setupFixture = () => sharedSetupFixture('sap-lc-');
 
 test('server.mjs aborts immediately if unexpected env vars are present', () => {
   const fx = setupFixture();
@@ -163,5 +127,38 @@ test('ensureProxy fails fast with real stderr when config is invalid and truncat
     assert.ok(fs.lstatSync(errLogPath).size < 1024 * 1024, 'Oversized daemon.err.log must be truncated');
   } finally {
     fx.cleanup();
+  }
+});
+
+test('completed /__health request is not counted as in-flight by a same-turn health probe', async () => {
+  const http = await import('node:http');
+  const net = await import('node:net');
+  const { createProxyServer } = await import('../src/proxy/daemon.mjs');
+  const { loadRouterConfig } = await import('../src/proxy/router.mjs');
+  const fx = setupFixture();
+  try {
+    const proxy = createProxyServer({ state: loadRouterConfig(fx.configPath), idleTimeoutMs: 0 });
+    const healthRequest = () => {
+      const req = new http.IncomingMessage(new net.Socket());
+      Object.assign(req, { method: 'GET', url: '/__health', headers: {} });
+      const res = new http.ServerResponse(req);
+      const body = new Promise((resolve) => {
+        const chunks = [];
+        const origEnd = res.end.bind(res);
+        res.end = (chunk, ...rest) => {
+          if (chunk) chunks.push(Buffer.from(chunk));
+          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+          return origEnd(chunk, ...rest);
+        };
+      });
+      proxy.server.emit('request', req, res);
+      return body;
+    };
+    const first = healthRequest();
+    const second = healthRequest();
+    const results = await Promise.all([first, second]);
+    assert.deepEqual(results.map((r) => r.busy), [false, false]);
+  } finally {
+    fs.rmSync(fx.base, { recursive: true, force: true });
   }
 });

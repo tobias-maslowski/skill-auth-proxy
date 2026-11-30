@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -17,21 +16,44 @@ import {
 import { isNodeVersionSupported, SAP_VERSION } from '../shared/version.mjs';
 import { validateHostsConfig } from '../proxy/router.mjs';
 import { getProvider, PROVIDERS } from '../proxy/providers/index.mjs';
+import {
+  DARWIN_USER_TEMP_RE,
+  DEFAULT_HARDENED_PREFIX,
+  DEFAULT_PLIST_DIR,
+  HARDENED_LAUNCHD_LABEL,
+  makeCodedError,
+  USERNAME_RE,
+} from './hardened-common.mjs';
+import {
+  atomicReplaceSymlink,
+  atomicWriteRootFile,
+  checkNoSymlinkAtTarget,
+  copyUnbundledTree,
+  ensureRootDir,
+  fchownChmodDirNoFollow,
+  readSourceConfigNoFollow,
+  rewriteShebang,
+} from './hardened-fs.mjs';
+import { generateLaunchAgentPlist, generateSeatbeltProfile, resolveSeatbeltDenyTargets } from './hardened-templates.mjs';
 
 /* global __SAP_BUNDLED__ */
 const IS_BUNDLED = typeof __SAP_BUNDLED__ !== 'undefined' && __SAP_BUNDLED__ === true;
 
-export const HARDENED_LAUNCHD_LABEL = 'com.skill-auth-proxy.daemon';
-export const DEFAULT_HARDENED_PREFIX = '/usr/local';
-export const DEFAULT_PLIST_DIR = '/Library/LaunchAgents';
-
-const USERNAME_RE = /^[A-Za-z_][A-Za-z0-9._-]{0,63}$/;
-const DARWIN_USER_TEMP_RE = /^\/private\/var\/folders\/[^/]+\/[^/]+\/T\/?$/;
-const XML_ILLEGAL_CONTROL_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F\uFFFE\uFFFF]/;
-
-function makeCodedError(code, message, { remediation = '', exitCode = 1 } = {}) {
-  return Object.assign(new Error(message), { code, remediation, exitCode });
-}
+export {
+  DEFAULT_HARDENED_PREFIX,
+  DEFAULT_PLIST_DIR,
+  HARDENED_LAUNCHD_LABEL,
+} from './hardened-common.mjs';
+export {
+  assertSafeSbplPath,
+  escapePlistXml,
+  findUncoveredSeatbeltDenyTargets,
+  generateLaunchAgentPlist,
+  generateSeatbeltProfile,
+  resolveSeatbeltDenyTargets,
+  SEATBELT_DENIED_BINARIES,
+  SEATBELT_DENIED_SUBPATHS,
+} from './hardened-templates.mjs';
 
 export function assertSafeHardenedPath(p, label = 'path') {
   if (typeof p !== 'string' || !p || !path.isAbsolute(p)) {
@@ -45,29 +67,6 @@ export function assertSafeHardenedPath(p, label = 'path') {
     throw makeCodedError('invalid_argument', `${label} must not resolve to "/"`, { exitCode: 2 });
   }
   return normalized;
-}
-
-export function escapePlistXml(value) {
-  const str = String(value);
-  if (XML_ILLEGAL_CONTROL_RE.test(str) || str.includes('\n') || str.includes('\r')) {
-    throw makeCodedError('invalid_plist_value', 'Plist value contains illegal control characters');
-  }
-  return str
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
-}
-
-export function assertSafeSbplPath(p, label = 'SBPL path') {
-  if (typeof p !== 'string' || !p || !path.isAbsolute(p)) {
-    throw makeCodedError('unsafe_sbpl_path', `${label} must be a non-empty absolute path`);
-  }
-  if (p.includes('"') || p.includes('\\') || p.includes('\0') || CONTROL_RE.test(p)) {
-    throw makeCodedError('unsafe_sbpl_path', `${label} contains unsafe SBPL characters`);
-  }
-  return p;
 }
 
 function defaultLookupUser(username, platform = process.platform) {
@@ -164,243 +163,6 @@ export function resolveTargetUser({
   return resolved;
 }
 
-export function generateLaunchAgentPlist({
-  label = HARDENED_LAUNCHD_LABEL,
-  targetUser,
-  targetUid,
-  targetHome,
-  nodeBin,
-  entryPath,
-  socketPath,
-  configPath,
-  auditLogPath,
-}) {
-  if (!Number.isInteger(targetUid) || targetUid <= 0) {
-    throw makeCodedError('invalid_plist_value', 'targetUid must be a positive integer');
-  }
-  const programArgs = [
-    '/usr/bin/env',
-    '-i',
-    `HOME=${targetHome}`,
-    `USER=${targetUser}`,
-    `LOGNAME=${targetUser}`,
-    'TMPDIR=/tmp',
-    'LANG=en_US.UTF-8',
-    nodeBin,
-    '--disable-sigusr1',
-    entryPath,
-    '__serve',
-    '--hardened',
-    '--target-uid',
-    String(targetUid),
-    '--socket',
-    socketPath,
-    '--config',
-    configPath,
-    '--audit-log',
-    auditLogPath,
-  ];
-  const argLines = programArgs.map((arg) => `    <string>${escapePlistXml(arg)}</string>`).join('\n');
-  return [
-    '<?xml version="1.0" encoding="UTF-8"?>',
-    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
-    '<plist version="1.0">',
-    '<dict>',
-    '  <key>Label</key>',
-    `  <string>${escapePlistXml(label)}</string>`,
-    '  <key>LimitLoadToSessionType</key>',
-    '  <string>Aqua</string>',
-    '  <key>ProgramArguments</key>',
-    '  <array>',
-    argLines,
-    '  </array>',
-    '  <key>RunAtLoad</key>',
-    '  <true/>',
-    '  <key>KeepAlive</key>',
-    '  <dict>',
-    '    <key>SuccessfulExit</key>',
-    '    <false/>',
-    '  </dict>',
-    '</dict>',
-    '</plist>',
-    '',
-  ].join('\n');
-}
-
-// Binaries the agent sandbox must neither read nor execute.
-export const SEATBELT_DENIED_BINARIES = Object.freeze([
-  '/opt/homebrew/bin/op',
-  '/usr/local/bin/op',
-  '/usr/bin/op',
-  '/bin/launchctl',
-  '/usr/bin/security',
-  '/usr/bin/osascript',
-]);
-// Version-stable install roots that the Homebrew `op` symlinks resolve into.
-export const SEATBELT_DENIED_SUBPATHS = Object.freeze([
-  '/opt/homebrew/Caskroom/1password-cli',
-  '/usr/local/Caskroom/1password-cli',
-]);
-
-export function generateSeatbeltProfile({
-  socketPath,
-  runtimeDir,
-  userHome,
-  prefix = DEFAULT_HARDENED_PREFIX,
-  darwinUserTempDir = null,
-  resolvedDeniedBinaries = [],
-}) {
-  const safeSock = assertSafeSbplPath(socketPath, 'socketPath');
-  const safeRuntimeDir = assertSafeSbplPath(runtimeDir, 'runtimeDir');
-  const safeHome = assertSafeSbplPath(userHome, 'userHome');
-  const safePrefix = assertSafeSbplPath(prefix, 'prefix');
-
-  let extraTempRule = '';
-  if (darwinUserTempDir !== null && darwinUserTempDir !== undefined && darwinUserTempDir !== '') {
-    const safeTemp = assertSafeSbplPath(darwinUserTempDir, 'darwinUserTempDir');
-    if (!DARWIN_USER_TEMP_RE.test(safeTemp)) {
-      throw makeCodedError(
-        'unsafe_sbpl_path',
-        `darwinUserTempDir must be a /private/var/folders/.../T directory (got ${safeTemp})`,
-      );
-    }
-    const normTemp = safeTemp.replace(/\/+$/, '');
-    extraTempRule = `\n(allow file-write* (subpath "${normTemp}"))`;
-  }
-
-  const etcDir = path.join(safePrefix, 'etc/skill-auth-proxy');
-  const libDir = path.join(safePrefix, 'lib/skill-auth-proxy');
-  const hardenedHosts = path.join(etcDir, 'hosts.json');
-  const userConfigDir = path.join(safeHome, '.config/skill-auth-proxy');
-  const userLaunchAgents = path.join(safeHome, 'Library/LaunchAgents');
-  const keychainsDir = path.join(safeHome, 'Library/Keychains');
-  const opAppDir = path.join(safeHome, 'Library/Application Support/1Password');
-  const opGroupDir = path.join(safeHome, 'Library/Group Containers/2BUA8C4S2C.com.1password');
-  const opCfgDir = path.join(safeHome, '.config/op');
-
-  const binaryDenyFilters = [
-    ...SEATBELT_DENIED_BINARIES.map((p) => `  (literal "${p}")`),
-    ...SEATBELT_DENIED_SUBPATHS.map((p) => `  (subpath "${p}")`),
-    ...resolvedDeniedBinaries.map((p, i) => `  (literal "${assertSafeSbplPath(p, `resolvedDeniedBinaries[${i}]`)}")`),
-  ].join('\n');
-
-  return `(version 1)
-(allow default)
-
-;; 1. Network egress lockdown: ONLY UDS connect() to proxy.sock is permitted.
-;;    (system-socket remains allowed so Node/libuv event-loop socketpairs work.)
-(deny network-inbound)
-(deny network-outbound)
-(deny network-bind)
-(allow network-outbound (remote unix-socket (path-literal "${safeSock}")))
-
-;; 2. Signal, AppleEvent, & 1Password Mach XPC isolation:
-(deny signal)
-(allow signal (target same-sandbox))
-(deny appleevent-send)
-(deny mach-lookup
-  (global-name-prefix "2BUA8C4S2C.com.1password")
-  (global-name-prefix "com.1password"))
-
-;; 3. Filesystem write containment: restrict writes to WORKSPACE_DIR and temp dirs only.
-(deny file-write*)
-(allow file-write* (subpath (param "WORKSPACE_DIR")))
-(allow file-write* (subpath "/private/tmp"))${extraTempRule}
-(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (literal "/dev/tty"))
-
-;; 4. Explicit last-match-wins denials (enforced even if WORKSPACE_DIR is overly broad):
-(deny file-read-data (subpath "${safeRuntimeDir}"))
-(deny file-write* (subpath "${safeRuntimeDir}"))
-(allow file-read-metadata (subpath "${safeRuntimeDir}"))
-
-(deny file-read* (subpath "${userConfigDir}"))
-(deny file-write* (subpath "${userConfigDir}"))
-(deny file-read* (literal "${hardenedHosts}"))
-(deny file-write* (subpath "${etcDir}"))
-(deny file-write* (subpath "${libDir}"))
-(deny file-write* (subpath "${userLaunchAgents}"))
-(deny file-read*
-  (subpath "${keychainsDir}")
-  (subpath "${opAppDir}")
-  (subpath "${opGroupDir}")
-  (subpath "${opCfgDir}"))
-(deny file-write*
-  (subpath "${keychainsDir}")
-  (subpath "${opAppDir}")
-  (subpath "${opGroupDir}")
-  (subpath "${opCfgDir}"))
-
-;; 5. Defense in depth: block both reading (preventing copy-to-/private/tmp-and-exec) and
-;;    direct execution of secret providers, keychain CLI, launchctl, and osascript.
-;;    Seatbelt matches the symlink-resolved path, so install-time resolved targets and
-;;    version-stable install roots are denied alongside the well-known paths.
-(deny file-read-data
-${binaryDenyFilters})
-(deny process-exec
-${binaryDenyFilters})
-`;
-}
-
-/**
- * Returns the symlink-resolved targets of SEATBELT_DENIED_BINARIES that a literal rule on the
- * well-known path would miss (Seatbelt evaluates resolved paths) and no denied subpath covers.
- */
-export function resolveSeatbeltDenyTargets({ realpathImpl = fs.realpathSync } = {}) {
-  const targets = new Set();
-  for (const bin of SEATBELT_DENIED_BINARIES) {
-    let resolved;
-    try {
-      resolved = realpathImpl(bin);
-    } catch {
-      continue;
-    }
-    if (!isCoveredByDenyFilters(resolved, { literals: SEATBELT_DENIED_BINARIES, subpaths: SEATBELT_DENIED_SUBPATHS })) {
-      targets.add(resolved);
-    }
-  }
-  return [...targets].sort();
-}
-
-function isCoveredByDenyFilters(p, { literals, subpaths }) {
-  return literals.includes(p) || subpaths.some((s) => p === s || p.startsWith(s + '/'));
-}
-
-function parseSeatbeltDenyForm(profileText, operation) {
-  const literals = [];
-  const subpaths = [];
-  const formRe = new RegExp(`^\\(deny ${operation}\\n((?:  \\((?:literal|subpath) "[^"\\n]*"\\)\\)?\\n?)+)`, 'gm');
-  for (const form of profileText.matchAll(formRe)) {
-    for (const [, kind, value] of form[1].matchAll(/\((literal|subpath) "([^"\n]*)"\)/g)) {
-      (kind === 'literal' ? literals : subpaths).push(value);
-    }
-  }
-  return { literals, subpaths };
-}
-
-/**
- * Lists denied binaries whose current symlink-resolved path is NOT denied for both reading and
- * execution by the given profile (e.g. after `brew upgrade` or a manual re-link).
- */
-export function findUncoveredSeatbeltDenyTargets(profileText, { realpathImpl = fs.realpathSync } = {}) {
-  const readFilters = parseSeatbeltDenyForm(profileText, 'file-read-data');
-  const execFilters = parseSeatbeltDenyForm(profileText, 'process-exec');
-  const uncovered = [];
-  for (const bin of SEATBELT_DENIED_BINARIES) {
-    let resolved;
-    try {
-      resolved = realpathImpl(bin);
-    } catch {
-      continue;
-    }
-    for (const p of new Set([bin, resolved])) {
-      if (!isCoveredByDenyFilters(p, readFilters) || !isCoveredByDenyFilters(p, execFilters)) {
-        uncovered.push({ binary: bin, resolved: p });
-      }
-    }
-  }
-  return uncovered;
-}
-
 export function resolveInstallRoot(entryRealPath, isBundled = IS_BUNDLED) {
   const real = path.resolve(entryRealPath);
   if (isBundled || path.basename(real) === 'sap.mjs') {
@@ -491,165 +253,6 @@ export function resolveHardenedCliConfig({ hardenedMeta, argv = [], env = proces
   };
 }
 
-function readSourceConfigNoFollow(configPath) {
-  let fd;
-  try {
-    fd = fs.openSync(path.resolve(configPath), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-    const st = fs.fstatSync(fd);
-    if (!st.isFile()) {
-      throw makeCodedError('invalid_config', `Config path is not a regular file: ${configPath}`);
-    }
-    return fs.readFileSync(fd, 'utf8');
-  } finally {
-    if (fd !== undefined) {
-      try { fs.closeSync(fd); } catch {}
-    }
-  }
-}
-
-const DARWIN_OS_SYMLINKS = new Set(['/tmp', '/var', '/etc']);
-
-function fchownChmodDirNoFollow(dirPath, { mode, uid, gid, applyChown }) {
-  const flags = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
-  let fd;
-  try {
-    fd = fs.openSync(dirPath, flags);
-    const st = fs.fstatSync(fd);
-    if (!st.isDirectory()) {
-      throw makeCodedError('not_a_directory', `Expected directory at ${dirPath}`);
-    }
-    if (applyChown) {
-      fs.fchownSync(fd, uid, gid);
-    }
-    fs.fchmodSync(fd, mode);
-  } finally {
-    if (fd !== undefined) {
-      try { fs.closeSync(fd); } catch {}
-    }
-  }
-}
-
-function ensureRootDir(dirPath, { expectedRootUid, applyChown, platform = process.platform }) {
-  const resolved = path.resolve(dirPath);
-  const parts = resolved.split(path.sep).filter(Boolean);
-  let cur = path.sep;
-  for (const part of parts) {
-    cur = path.join(cur, part);
-    let st;
-    try {
-      st = fs.lstatSync(cur);
-    } catch (err) {
-      if (err.code !== 'ENOENT') throw err;
-      fs.mkdirSync(cur, { mode: 0o755 });
-      st = fs.lstatSync(cur);
-    }
-    if (st.isSymbolicLink()) {
-      if (cur !== resolved && platform === 'darwin' && st.uid === 0 && DARWIN_OS_SYMLINKS.has(cur)) {
-        continue;
-      }
-      throw makeCodedError('symlink_detected', `Refusing symlink directory: ${cur}`);
-    }
-    if (!st.isDirectory()) {
-      throw makeCodedError('not_a_directory', `Expected directory at ${cur}`);
-    }
-  }
-  fchownChmodDirNoFollow(resolved, { mode: 0o755, uid: expectedRootUid, gid: 0, applyChown });
-}
-
-function atomicWriteRootFile(destPath, content, { mode, expectedRootUid, applyChown }) {
-  const resolved = path.resolve(destPath);
-  try {
-    const existing = fs.lstatSync(resolved);
-    if (existing.isDirectory()) {
-      throw makeCodedError('is_a_directory', `Refusing to overwrite directory: ${resolved}`);
-    }
-  } catch (err) {
-    if (err.code !== 'ENOENT') throw err;
-  }
-
-  const tmpPath = `${resolved}.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
-  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW;
-  let fd;
-  try {
-    fd = fs.openSync(tmpPath, flags, mode);
-    const buf = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
-    fs.writeSync(fd, buf, 0, buf.length, 0);
-    fs.fchmodSync(fd, mode);
-    if (applyChown) {
-      fs.fchownSync(fd, expectedRootUid, 0);
-    }
-    fs.fsyncSync(fd);
-    fs.closeSync(fd);
-    fd = undefined;
-    fs.renameSync(tmpPath, resolved);
-  } catch (err) {
-    if (fd !== undefined) {
-      try { fs.closeSync(fd); } catch {}
-    }
-    try { fs.unlinkSync(tmpPath); } catch {}
-    throw err;
-  }
-}
-
-function atomicReplaceSymlink(linkPath, targetRel, { expectedRootUid, applyChown }) {
-  const resolved = path.resolve(linkPath);
-  const tmpLink = path.join(
-    path.dirname(resolved),
-    `.${path.basename(resolved)}.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`,
-  );
-  try {
-    fs.symlinkSync(targetRel, tmpLink);
-    if (applyChown) {
-      fs.lchownSync(tmpLink, expectedRootUid, 0);
-    }
-    fs.renameSync(tmpLink, resolved);
-  } catch (err) {
-    try { fs.unlinkSync(tmpLink); } catch {}
-    throw err;
-  }
-}
-
-function rewriteShebang(sourceText, nodeBin) {
-  if (sourceText.startsWith('#!')) {
-    const nl = sourceText.indexOf('\n');
-    const rest = nl === -1 ? '' : sourceText.slice(nl + 1);
-    return `#!${nodeBin}\n${rest}`;
-  }
-  return `#!${nodeBin}\n${sourceText}`;
-}
-
-function copyUnbundledTree(srcRoot, destLibDir, { nodeBin, expectedRootUid, applyChown }) {
-  const binSrc = path.join(srcRoot, 'bin/sap');
-  const pkgSrc = path.join(srcRoot, 'package.json');
-  const srcDir = path.join(srcRoot, 'src');
-
-  ensureRootDir(path.join(destLibDir, 'bin'), { expectedRootUid, applyChown });
-  const binContent = rewriteShebang(fs.readFileSync(binSrc, 'utf8'), nodeBin);
-  atomicWriteRootFile(path.join(destLibDir, 'bin/sap'), binContent, { mode: 0o755, expectedRootUid, applyChown });
-
-  const pkgRaw = JSON.parse(fs.readFileSync(pkgSrc, 'utf8'));
-  const minimalPkg = JSON.stringify(
-    { name: pkgRaw.name || 'skill-auth-proxy', version: pkgRaw.version || SAP_VERSION, type: 'module' },
-    null,
-    2,
-  ) + '\n';
-  atomicWriteRootFile(path.join(destLibDir, 'package.json'), minimalPkg, { mode: 0o644, expectedRootUid, applyChown });
-
-  const walk = (fromDir, toDir) => {
-    ensureRootDir(toDir, { expectedRootUid, applyChown });
-    for (const entry of fs.readdirSync(fromDir, { withFileTypes: true })) {
-      const fromPath = path.join(fromDir, entry.name);
-      const toPath = path.join(toDir, entry.name);
-      if (entry.isDirectory()) {
-        walk(fromPath, toPath);
-      } else if (entry.isFile() && entry.name.endsWith('.mjs')) {
-        atomicWriteRootFile(toPath, fs.readFileSync(fromPath), { mode: 0o644, expectedRootUid, applyChown });
-      }
-    }
-  };
-  walk(srcDir, path.join(destLibDir, 'src'));
-}
-
 function defaultLaunchctlRunner(args, { strictRoot = true, expectedRootUid = 0 } = {}) {
   const bin = resolveSystemBinary('launchctl', { dirs: ['/bin'], strictRoot, expectedRootUid });
   const res = spawnSync(bin, args, { env: {}, encoding: 'utf8', timeout: 10_000 });
@@ -665,18 +268,6 @@ function hasDialogConfirm(loadedState) {
     if (b.policy.graphql?.confirmMutations === 'dialog') return true;
   }
   return false;
-}
-
-function checkNoSymlinkAtTarget(p, platform) {
-  assertSafeAncestors(p, { platform });
-  try {
-    const st = fs.lstatSync(p);
-    if (st.isSymbolicLink()) {
-      throw makeCodedError('symlink_detected', `Target path must not be a symlink: ${p}`);
-    }
-  } catch (err) {
-    if (err.code !== 'ENOENT') throw err;
-  }
 }
 
 export async function installHardened({

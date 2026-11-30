@@ -27,39 +27,11 @@ import * as loginMod from '../src/cli/login.mjs';
 import { runDoctorChecks } from '../src/cli/doctor.mjs';
 import { buildCleanEnv, udsRequest } from '../src/shared/runtime.mjs';
 import { SAP_VERSION } from '../src/shared/version.mjs';
+import { ROOT, SAP_BIN, hasJq, makeTempFixture as sharedMakeTempFixture, mockProvidersWithOp as sharedMockProvidersWithOp, runCli } from './helpers/common.mjs';
 
 const { runLogin, defaultOpenBrowser } = loginMod;
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const SAP_BIN = process.env.SAP_BIN ? path.resolve(ROOT, process.env.SAP_BIN) : path.join(ROOT, 'bin/sap');
-
-function makeTempFixture(configObj) {
-  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'sap-v04-'));
-  const runDir = path.join(root, 'run');
-  const cfgDir = path.join(root, 'cfg');
-  fs.mkdirSync(runDir, { mode: 0o700 });
-  fs.chmodSync(runDir, 0o700);
-  fs.mkdirSync(cfgDir, { mode: 0o700 });
-  fs.chmodSync(cfgDir, 0o700);
-  const configPath = path.join(cfgDir, 'hosts.json');
-  fs.writeFileSync(configPath, JSON.stringify(configObj, null, 2), { mode: 0o600 });
-  fs.chmodSync(configPath, 0o600);
-  const socketPath = path.join(runDir, 'proxy.sock');
-  const auditLogPath = path.join(runDir, 'audit.jsonl');
-  const loginTokenPath = path.join(runDir, 'login.token');
-  return {
-    root,
-    runDir,
-    cfgDir,
-    configPath,
-    socketPath,
-    auditLogPath,
-    loginTokenPath,
-    cleanup() {
-      fs.rmSync(root, { recursive: true, force: true });
-    },
-  };
-}
+const makeTempFixture = (configObj) => sharedMakeTempFixture(configObj, 'sap-v04-', { loginToken: true });
 
 function createMockOpStore(initialItems = {}) {
   const items = new Map();
@@ -143,33 +115,6 @@ function createMockOpStore(initialItems = {}) {
   };
 }
 
-function runCli(args, env = {}) {
-  return new Promise((resolve, reject) => {
-    const started = Date.now();
-    const child = spawn(process.execPath, [SAP_BIN, ...args], {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, ...env },
-    });
-    const out = [];
-    const err = [];
-    child.stdout.on('data', (c) => out.push(c));
-    child.stderr.on('data', (c) => err.push(c));
-    child.on('error', reject);
-    child.on('close', (status) =>
-      resolve({
-        status,
-        stdout: Buffer.concat(out).toString('utf8'),
-        stderr: Buffer.concat(err).toString('utf8'),
-        elapsedMs: Date.now() - started,
-      }),
-    );
-  });
-}
-
-function hasJq() {
-  return spawnSync('jq', ['--version'], { encoding: 'utf8' }).status === 0;
-}
-
 function sendRawTcpHttp(port, rawRequest) {
   return new Promise((resolve, reject) => {
     const sock = net.createConnection({ host: '127.0.0.1', port }, () => {
@@ -219,14 +164,7 @@ function makeOAuthConfig(authOverrides = {}, { bindingId = 'linear-oauth', origi
   };
 }
 
-function mockProvidersWithOp(doctorFn = () => ({ binary: '/opt/homebrew/bin/op', version: '2.30.0' })) {
-  return Object.assign(Object.create(null), PROVIDERS, {
-    '1password': Object.freeze({
-      ...PROVIDERS['1password'],
-      doctorCheck: doctorFn,
-    }),
-  });
-}
+const mockProvidersWithOp = (doctorFn = () => ({ binary: '/opt/homebrew/bin/op', version: '2.30.0' })) => sharedMockProvidersWithOp(doctorFn);
 
 // TC-01
 test('TC-01 router.mjs: valid auth.type="oauth" configurations and normalization defaults', () => {

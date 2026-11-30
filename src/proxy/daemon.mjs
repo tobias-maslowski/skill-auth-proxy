@@ -15,23 +15,12 @@ import { acquireLock } from '../cli/ensure-proxy.mjs';
 import { SAP_PROTOCOL_VERSION, SAP_VERSION } from '../shared/version.mjs';
 import { createConfirmationManager, mergeConfirmConfigs } from './confirm.mjs';
 import { evaluateGraphqlRequest, GraphqlPolicyError } from './graphql.mjs';
-import { createOAuthManager, getRequiredOriginsForBinding, OAuthError, verifyLoginToken } from './oauth.mjs';
+import { createOAuthManager } from './oauth.mjs';
 import { loadRouterConfig, routeRequest } from './router.mjs';
 import { createVaultResolver, VaultError } from './vault.mjs';
 import { appendAuditLog, forwardUpstream, readRequestBody } from './forward.mjs';
-
-function sendJson(res, status, payload, extraHeaders = {}) {
-  const body = Buffer.from(JSON.stringify(payload), 'utf8');
-  res.writeHead(status, {
-    'content-type': 'application/json; charset=utf-8',
-    'content-length': String(body.length),
-    ...extraHeaders,
-  });
-  res.end(body);
-}
-
-const sendProxyError = (res, status, error, reason, remediation = '', extra = {}) =>
-  sendJson(res, status, { error, reason, status, remediation, ...extra }, { 'x-skill-proxy-error': '1' });
+import { createControlRoutes } from './control-routes.mjs';
+import { sendProxyError } from './http-response.mjs';
 
 export function createProxyServer({
   state,
@@ -112,31 +101,18 @@ export function createProxyServer({
     idleTimer.unref();
   }
 
-  async function parseBindingsControlBody(req, res) {
-    const raw = await readRequestBody(req, 64 * 1024);
-    let requested = Object.keys(state.bindings);
-    if (raw.length > 0) {
-      let parsed;
-      try {
-        parsed = JSON.parse(raw.toString('utf8'));
-      } catch {
-        sendProxyError(res, 400, 'invalid_json', 'Body must be valid JSON', 'Pass {"bindings": ["id"]}');
-        return null;
-      }
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        sendProxyError(res, 400, 'invalid_json', 'Body must be a JSON object', 'Pass {"bindings": ["id"]}');
-        return null;
-      }
-      if (parsed.bindings !== undefined) {
-        if (!Array.isArray(parsed.bindings) || parsed.bindings.some((x) => typeof x !== 'string')) {
-          sendProxyError(res, 400, 'invalid_json', '"bindings" must be an array of binding ID strings', 'Pass {"bindings": ["id"]}');
-          return null;
-        }
-        if (parsed.bindings.length > 0) requested = Array.from(new Set(parsed.bindings));
-      }
-    }
-    return requested;
-  }
+  const controlRoutes = createControlRoutes({
+    state,
+    vaultResolver,
+    mgr,
+    oauthManager,
+    version,
+    protocolVersion,
+    isHardened,
+    startedAt,
+    getInFlightRequests: () => inFlightRequests,
+    getBoundLoginToken: () => boundLoginToken,
+  });
 
   const server = http.createServer(async (req, res) => {
     inFlightRequests++;
@@ -151,185 +127,12 @@ export function createProxyServer({
       const method = req.method || 'GET';
       const url = req.url || '';
 
-      const isInternalControl = !Object.keys(req.headers).some((k) => k.toLowerCase().startsWith('x-sap-'));
-
-      if (isInternalControl && method === 'GET' && url === '/__health') {
-        return sendJson(res, 200, {
-          ok: true,
-          pid: process.pid,
-          version,
-          protocolVersion,
-          hardened: isHardened,
-          configHash: state.configHash ?? null,
-          busy:
-            inFlightRequests > 1 ||
-            vaultResolver.getPendingCount() > 0 ||
-            mgr.getPendingCount() > 0 ||
-            oauthManager.getPendingCount() > 0,
-          unpersistedOAuthCount: vaultResolver.getUnpersistedCount?.() ?? 0,
-          uptimeMs: Date.now() - startedAt,
-          bindings: Object.values(state.bindings).map((b) => ({
-            id: b.id,
-            origin: b.origin,
-            provider: b.secret.provider,
-            authType: b.auth.type,
-          })),
-        });
-      }
-
-      if (isInternalControl && method === 'POST' && url.startsWith('/__oauth/')) {
-        const raw = await readRequestBody(req, 16 * 1024);
-        let parsed = {};
-        if (raw.length > 0) {
-          try {
-            parsed = JSON.parse(raw.toString('utf8'));
-          } catch {
-            return sendProxyError(res, 400, 'invalid_json', 'Body must be valid JSON', 'Pass valid JSON.');
-          }
-          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-            return sendProxyError(res, 400, 'invalid_json', 'Body must be a JSON object', 'Pass a JSON object.');
-          }
-        }
-        const providedToken = Object.hasOwn(parsed, 'loginToken') ? parsed.loginToken : undefined;
-        if (!verifyLoginToken(boundLoginToken, providedToken)) {
-          return sendProxyError(
-            res,
-            403,
-            'oauth_login_token_invalid',
-            'Missing or invalid daemon login token',
-            'Run sap login from an interactive terminal with access to login.token.',
-          );
-        }
-        const own = (k) => (Object.hasOwn(parsed, k) ? parsed[k] : undefined);
-        try {
-          if (url === '/__oauth/init') {
-            return sendJson(res, 200, await oauthManager.initFlow({
-              bindingId: own('bindingId'),
-              mode: own('mode'),
-              headless: own('headless'),
-            }));
-          }
-          if (url === '/__oauth/pkce/start') {
-            return sendJson(res, 200, await oauthManager.startPkce({
-              bindingId: own('bindingId'),
-              port: own('port'),
-            }));
-          }
-          if (url === '/__oauth/pkce/complete') {
-            return sendJson(res, 200, await oauthManager.completePkce({
-              sessionId: own('sessionId'),
-              callbackQuery: own('callbackQuery'),
-            }));
-          }
-          if (url === '/__oauth/device/poll') {
-            return sendJson(res, 200, await oauthManager.pollDevice({
-              sessionId: own('sessionId'),
-            }));
-          }
-          if (url === '/__oauth/cancel') {
-            return sendJson(res, 200, oauthManager.cancelSession({
-              sessionId: own('sessionId'),
-            }));
-          }
-          return sendProxyError(res, 404, 'not_found', `Unknown OAuth endpoint: ${url}`);
-        } catch (err) {
-          const status = err instanceof VaultError || err instanceof OAuthError ? err.status : 502;
-          const code = err instanceof VaultError || err instanceof OAuthError ? err.code : 'oauth_error';
-          return sendProxyError(res, status, code, err.message, err.remediation || '');
-        }
-      }
-
-      if (isInternalControl && method === 'POST' && url === '/__unlock') {
-        const requested = await parseBindingsControlBody(req, res);
-        if (!requested) return;
-        const results = Object.create(null);
-        let allOk = true;
-        for (const id of requested) {
-          if (!Object.hasOwn(state.bindings, id)) {
-            results[id] = { ok: false, error: 'unknown_binding', reason: `Binding "${id}" not found` };
-            allOk = false;
-            continue;
-          }
-          const b = state.bindings[id];
-          try {
-            const cred = await vaultResolver.resolveCredentials(b, { force: true });
-            results[id] = {
-              ok: true,
-              provider: b.secret.provider,
-              originSource: cred.originSource ?? null,
-              ...(b.auth.type === 'cookie' ? { cookieCount: cred.cookieCount ?? 0 } : {}),
-            };
-          } catch (err) {
-            results[id] = {
-              ok: false,
-              provider: b.secret.provider,
-              error: err.code || 'vault_error',
-              reason: err.message,
-              ...(err.remediation ? { remediation: err.remediation } : {}),
-            };
-            allOk = false;
-          }
-        }
-        return sendJson(res, allOk ? 200 : 502, { ok: allOk, results }, allOk ? {} : { 'x-skill-proxy-error': '1' });
-      }
-
-      if (isInternalControl && method === 'POST' && url === '/__verify') {
-        const requested = await parseBindingsControlBody(req, res);
-        if (!requested) return;
-        const results = Object.create(null);
-        let allOk = true;
-        for (const id of requested) {
-          if (!Object.hasOwn(state.bindings, id)) {
-            results[id] = { ok: false, error: 'unknown_binding', reason: `Binding "${id}" not found` };
-            allOk = false;
-            continue;
-          }
-          const b = state.bindings[id];
-          try {
-            if (b.auth.type === 'oauth') {
-              const verified = await vaultResolver.verifyOAuthBinding(b);
-              const entry = {
-                ok: true,
-                provider: b.secret.provider,
-                originSource: verified.originSource ?? null,
-                oauthStatus: verified.oauthStatus,
-              };
-              if (verified.originSource === 'urls') {
-                entry.warning = `Origin matched via fallback URLs; set explicit sap_allowed_origin="${getRequiredOriginsForBinding(b).join(', ')}" custom field for stricter pinning.`;
-              }
-              results[id] = entry;
-            } else if (b.auth.type === 'cookie') {
-              const verified = await vaultResolver.verifyCookieBinding(b);
-              const entry = {
-                ok: true,
-                provider: b.secret.provider,
-                originSource: verified.originSource ?? null,
-              };
-              if (verified.originSource === 'urls') {
-                entry.warning = `Origin matched via fallback URLs; set explicit sap_allowed_origin="${b.origin}" custom field for stricter pinning.`;
-              }
-              results[id] = entry;
-            } else {
-              const cred = await vaultResolver.resolveCredentials(b, { force: true, notify: false });
-              const entry = { ok: true, provider: b.secret.provider, originSource: cred.originSource ?? null };
-              if (cred.originSource === 'urls') {
-                entry.warning = `Origin matched via fallback URLs; set explicit sap_allowed_origin="${b.origin}" custom field for stricter pinning.`;
-              }
-              results[id] = entry;
-            }
-          } catch (err) {
-            results[id] = {
-              ok: false,
-              provider: b.secret.provider,
-              ...(err.originSource ? { originSource: err.originSource } : {}),
-              error: err.code || 'vault_error',
-              reason: err.message,
-              remediation: err.remediation || 'Run: sap unlock',
-            };
-            allOk = false;
-          }
-        }
-        return sendJson(res, allOk ? 200 : 502, { ok: allOk, results }, allOk ? {} : { 'x-skill-proxy-error': '1' });
+      const controlHandler = controlRoutes.matchControlRoute(method, url, req.headers);
+      if (controlHandler) {
+        // Sync handlers (/__health) must finish before `finally` runs in the same turn, so a
+        // back-to-back probe does not count them as in-flight; async ones are awaited.
+        const result = controlHandler(req, res);
+        return result instanceof Promise ? await result : result;
       }
 
       const declaredBody = Number(req.headers['content-length'] || 0) > 0 || req.headers['transfer-encoding'] !== undefined;
