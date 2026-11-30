@@ -101,61 +101,54 @@ All `sap` instances on a user's machine share `~/.skill-auth-proxy/proxy.sock` (
 
 ---
 
-## 4. Consumer `AUTH.md` Template (Share With Your Colleagues)
+## 4. Ship a Binding Fragment & `AUTH.md` (`v0.6+`, ADR-0009)
 
-Include a short `AUTH.md` (or README section) in your consumer plugin so colleagues can safely **merge** your plugin's bindings into their existing `~/.config/skill-auth-proxy/hosts.json` without overwriting personal bindings:
+Plugins no longer ask users to hand-merge JSON. Ship a **binding fragment** (plugin-owned policy only; it must never contain `secret`, `secrets`, `ttlSeconds`, or provider item references) and let the user run the built-in, human-only `sap setup`, which merges it into their `hosts.json`, asks for the secret mapping using the provider's own fields, shows a full security review, and writes atomically. Plugins must vendor `sap >= 0.6.0` (older bundles reject the `secrets`/`plugins` keys and fail closed).
+
+`config/sap-fragment.json`:
+```json
+{
+  "fragmentVersion": 1,
+  "plugin": "acme",
+  "bindings": {
+    "acme-github": {
+      "origin": "https://api.github.com",
+      "auth": { "type": "bearer", "field": "token" },
+      "policy": {
+        "allow": [{ "methods": ["GET"], "paths": ["/user", "/repos/acme/**"] }],
+        "deny": ["/gists/**"]
+      }
+    }
+  },
+  "hints": { "acme-github": "Fine-grained PAT with read access to the acme org" },
+  "providerHints": { "1password": { "account": "acme.1password.com" } }
+}
+```
+
+`hints` are display-only text; `providerHints` may only suggest fields a provider marks as `hintable` (for 1Password: `account`); `sap setup` asks the user to accept each suggestion explicitly.
 
 ````markdown
 ## Authentication Setup
 
-This plugin uses `sap` (bundled in `vendor/sap.mjs`, system Node >= 22.14 required) to authenticate API calls via 1Password without exposing tokens to the agent environment.
+This plugin uses `sap` (bundled in `vendor/sap.mjs`, system Node >= 22.14 required) to call APIs without exposing tokens to the agent.
 
-### 1. Ensure `~/.config/skill-auth-proxy/hosts.json` exists with private permissions
+### 1. Install the plugin's bindings (run this yourself, in a terminal; agents cannot)
 ```bash
-mkdir -p ~/.config/skill-auth-proxy
-chmod 0700 ~/.config/skill-auth-proxy
-touch ~/.config/skill-auth-proxy/hosts.json
-chmod 0600 ~/.config/skill-auth-proxy/hosts.json
+./scripts/sap setup "$PLUGIN_DIR/config/sap-fragment.json"
 ```
+Review the shown policy, enter your vault/item when asked, and confirm. Re-run the same command after plugin updates; your item mapping is kept unless the origin or auth changed. Remove with `./scripts/sap setup --remove acme`.
 
-### 2. Merge these bindings into `~/.config/skill-auth-proxy/hosts.json`
-*(Do NOT overwrite an existing `hosts.json` with `cp`—merge under `providers` and `bindings`, using plugin-namespaced binding IDs and explicit per-binding `secret.account` so work credentials never collide with personal 1Password accounts.)*
+### 2. Bind the vault item to its origin
+`sap setup` prints the exact `sap_allowed_origin` value; add it as a custom text field on the item.
 
-```json
-{
-  "providers": {
-    "1password": {}
-  },
-  "bindings": {
-    "acme-github": {
-      "origin": "https://api.github.com",
-      "secret": {
-        "account": "acme.1password.com",
-        "vault": "Engineering",
-        "itemId": "GitHub-Work-PAT"
-      },
-      "auth": { "type": "bearer", "field": "token" },
-      "policy": {
-        "allow": [
-          { "methods": ["GET"], "paths": ["/user", "/repos/acme/**"] }
-        ],
-        "deny": ["/gists/**"]
-      }
-    }
-  }
-}
-```
-
-### 3. Bind the 1Password item to its origin
-In 1Password, add a custom text field on the item:
-- **Field name:** `sap_allowed_origin`
-- **Value:** `https://api.github.com`
-
-### 4. Verify
+### 3. Activate & verify
 ```bash
-./scripts/sap doctor
+./scripts/sap restart
+./scripts/sap login acme-github        # OAuth bindings only
+./scripts/sap doctor --vault acme-github
 ./scripts/sap -b acme-github get 'https://api.github.com/user' | jq -e '.login'
 ```
+In the Hardened Profile, run `/usr/local/bin/sap setup ...` instead of the vendored wrapper (the wrapper refuses with `hardened_profile_detected`); it prints the exact `sudo /usr/local/bin/sap install --hardened --user <you> --config ... --expect-base <sha256> --expect-config <sha256>` command that applies the change.
 ````
 
 ---

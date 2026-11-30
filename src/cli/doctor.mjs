@@ -330,8 +330,14 @@ export async function runDoctorChecks({
   check('path_hygiene', () => checkPathHygiene(effectiveSocketPath, configPath, platform, { expectedOwnerUid: effectiveOwnerUid }));
 
   let loadedState = null;
+  let schemaErr = null;
   const schemaOk = check('config_schema', () => {
-    loadedState = loadRouterConfig(configPath, { verifyPermissions: false, providers });
+    try {
+      loadedState = loadRouterConfig(configPath, { verifyPermissions: false, providers });
+    } catch (err) {
+      schemaErr = err;
+      throw err;
+    }
     return {
       providers: Object.keys(loadedState.providers),
       bindings: Object.values(loadedState.bindings).map((b) => ({
@@ -342,12 +348,37 @@ export async function runDoctorChecks({
       })),
     };
   });
+  const schemaCheck = checks[checks.length - 1];
+  if (!schemaOk && schemaErr?.code === 'secret_mapping_missing') {
+    schemaCheck.code = 'secret_mapping_missing';
+    schemaCheck.remediation = hardened
+      ? 'Run: sap setup <fragment> (then apply with the printed sudo sap install --hardened command), or add secrets.<id> to hosts.json'
+      : 'Run: sap setup <fragment>, or add secrets.<id> to hosts.json';
+  }
   if (schemaOk && loadedState) {
-    const gqlWarnings = findUnreachableGraphqlPaths(loadedState);
-    if (gqlWarnings.length > 0) {
-      checks[checks.length - 1].warning = gqlWarnings.join('; ');
+    const configWarnings = Array.isArray(loadedState.warnings) ? loadedState.warnings : [];
+    const warningTexts = [
+      ...configWarnings.map((w) => `${w.code}: ${w.message}`),
+      ...findUnreachableGraphqlPaths(loadedState),
+    ];
+    if (warningTexts.length > 0) {
+      schemaCheck.warning = warningTexts.join('; ');
+    }
+    if (configWarnings.length > 0) {
+      schemaCheck.warnings = configWarnings.map((w) => ({ code: w.code, bindingId: w.bindingId, message: w.message }));
+    }
+    const pluginIds = Object.keys(loadedState.plugins ?? {});
+    if (pluginIds.length > 0) {
+      const detail = Object.create(null);
+      for (const pluginId of pluginIds) {
+        detail[pluginId] = { bindings: Object.keys(loadedState.plugins[pluginId].bindings) };
+      }
+      checks.push({ name: 'plugins', ok: true, detail });
     }
   }
+  const configNotActiveRemediation = hardened
+    ? 'To apply a staged change, re-run sap setup and use the exact sudo command it prints; to restart with the active root config, run: sudo sap install --hardened'
+    : 'Run: sap restart';
 
   if (loadedState) {
     for (const [providerId, providerCfg] of Object.entries(loadedState.providers)) {
@@ -434,8 +465,11 @@ export async function runDoctorChecks({
     if (compat.action === 'upgrade') {
       warnings.push(`Running daemon (${compat.daemonVersion}) is older than CLI (${SAP_VERSION}); next request or sap restart will upgrade it`);
     }
-    if (loadedState?.configHash && health.configHash && health.configHash !== loadedState.configHash) {
-      warnings.push('Running daemon has stale hosts.json in memory; run: sap restart');
+    const configNotActive = Boolean(
+      loadedState?.configHash && health.configHash && health.configHash !== loadedState.configHash,
+    );
+    if (configNotActive) {
+      warnings.push(`config_not_active: Running daemon has stale hosts.json in memory; ${configNotActiveRemediation}`);
     }
     if (compat.action === 'protocol_mismatch') {
       ok = false;
@@ -451,6 +485,7 @@ export async function runDoctorChecks({
         name: 'daemon',
         ok: true,
         warning: warnings.join('; '),
+        ...(configNotActive ? { code: 'config_not_active', remediation: configNotActiveRemediation } : {}),
         detail: health,
       });
     } else {
@@ -493,6 +528,18 @@ export async function runDoctorChecks({
               reason: `Running daemon (${norm.version}) does not support /__verify (requires >= 0.2.0)`,
               remediation: 'Upgrade and restart the sap daemon (sap restart).',
             });
+          } else if (loadedState?.configHash && activeHealth.configHash !== loadedState.configHash) {
+            // Refuse before /__verify: a stale (or hash-less) daemon would unlock vault items for an unknown config.
+            ok = false;
+            checks.push({
+              name: 'vault_lint',
+              ok: false,
+              error: 'config_not_active',
+              reason: typeof activeHealth.configHash === 'string'
+                ? 'The daemon is serving a different config than the on-disk hosts.json; vault lint would not verify the current setup'
+                : 'The daemon does not report a configHash, so it cannot be shown to serve the on-disk hosts.json',
+              remediation: `${configNotActiveRemediation}, then re-run: sap doctor --vault`,
+            });
           } else {
             const verifyRes = await udsRequest({
               socketPath: effectiveSocketPath,
@@ -504,15 +551,11 @@ export async function runDoctorChecks({
             const parsed = JSON.parse(verifyRes.body.toString('utf8'));
             const vaultOk = verifyRes.status === 200 && parsed?.ok === true;
             if (!vaultOk) ok = false;
-            const vaultEntry = {
+            checks.push({
               name: 'vault_lint',
               ok: vaultOk,
               detail: parsed?.results ?? parsed,
-            };
-            if (loadedState?.configHash && activeHealth.configHash && activeHealth.configHash !== loadedState.configHash) {
-              vaultEntry.warning = 'Verified against stale in-memory daemon config; run: sap restart';
-            }
-            checks.push(vaultEntry);
+            });
           }
         }
       } catch (err) {

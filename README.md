@@ -82,7 +82,7 @@ It replaces fleets of stateful local `stdio` MCP servers and leaky `op run` shel
    - Unauthenticated agent calls to `auth.type: "oauth"` bindings fail immediately with `401 auth_required` (`0` stdout bytes, zero browser popups).
    - Humans authenticate interactively via `sap login [--device | --no-browser] <binding>` (requiring a real TTY and `0600` `login.token` proof, literal `127.0.0.1` loopback listener with DNS-rebinding `Host` check, `S256` PKCE, RFC 9207 `iss` validation, and `stdin`-piped UUID-pinned `op item edit` rotation).
 4. **Declarative Cookie Sessions & Opt-In Same-Origin Redirects (`ADR-0008`):**
-   - `auth.type: "cookie"` executes a declarative `POST` login (`json` or `form`) using vault-verified credentials into a **host-only in-memory cookie jar** strictly partitioned by `(bindingId, origin)` (`Secure` required, no `Domain` widening, `__Host-`/`__Secure-` enforcement, RFC 6265 §5.1.4 slash-boundary `Path` matching, `secretTtlSeconds` cap, `hasValidSession()` mid-TTL re-login, and `401` singleflight re-auth).
+   - `auth.type: "cookie"` executes a declarative `POST` login (`json` or `form`) using vault-verified credentials into a **host-only in-memory cookie jar** strictly partitioned by `(bindingId, origin)` (`Secure` required, no `Domain` widening, `__Host-`/`__Secure-` enforcement, RFC 6265 §5.1.4 slash-boundary `Path` matching, `secrets.<id>.ttlSeconds` cap, `hasValidSession()` mid-TTL re-login, and `401` singleflight re-auth).
    - `policy.redirects` (`{ "mode": "same-origin", "maxHops": 3 }`) follows `301`/`302`/`303`/`307`/`308` within the exact `binding.origin`, re-validating every hop's raw path segments, method transitions, query params, GraphQL prohibition, and `confirm: "dialog"` cache approval while failing closed on cross-origin redirects (`upstream_redirect`).
 5. **Multi-Encoding Byte Scrubbing & Zero-Stdout Error Contract (`ADR-0001`):**
    - Scrubs vault credentials, OAuth tokens, active/retired/rejected `Set-Cookie` values, `name=value` & Basic `user:pass` composites, and login-response JSON tokens (`>= 8` bytes) across raw, `base64`, `base64url`, `encodeURIComponent`, `formUrlEncodeComponent`, and JSON-escaped wire forms; strips `Content-Encoding` and `Set-Cookie*`.
@@ -100,6 +100,8 @@ mkdir -p ~/.config/skill-auth-proxy
 chmod 0700 ~/.config/skill-auth-proxy
 cp hosts.example.json ~/.config/skill-auth-proxy/hosts.json
 chmod 0600 ~/.config/skill-auth-proxy/hosts.json
+#    (edit "secrets": one { "provider", "ref": { account, vault, itemId } } mapping per binding)
+#    Plugin users instead run, in a terminal: sap setup <plugin>/config/sap-fragment.json  (ADR-0009)
 
 # 2. On each 1Password item, add custom field: sap_allowed_origin = https://api.github.com
 # 3. Verify setup (plus optional --vault / --probe checks) and make an authenticated call
@@ -171,7 +173,8 @@ skill-auth-proxy/
 │       ├── 0005-write-confirmation-and-vault-diagnostics.md
 │       ├── 0006-graphql-policy-and-trusted-documents.md
 │       ├── 0007-oauth-pkce-and-device-grant.md
-│       └── 0008-hardened-profile-and-cookie-sessions.md
+│       ├── 0008-hardened-profile-and-cookie-sessions.md
+│       └── 0009-plugin-binding-fragments-and-sap-setup.md
 ├── bin/
 │   └── sap                         # Zero-runtime-dependency Node.js UDS CLI client
 ├── src/

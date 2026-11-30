@@ -17,7 +17,6 @@ const makeConfig = (graphql, allow = [{ methods: ['POST'], paths: ['/graphql'] }
   bindings: {
     gql: {
       origin: 'https://api.example.com',
-      secret: { vault: 'Work', itemId: 'GQL-Token' },
       auth: { type: 'bearer', field: 'token' },
       policy: {
         allow,
@@ -25,6 +24,9 @@ const makeConfig = (graphql, allow = [{ methods: ['POST'], paths: ['/graphql'] }
         ...(graphql !== undefined ? { graphql } : {}),
       },
     },
+  },
+  secrets: {
+    gql: { ref: { vault: 'Work', itemId: 'GQL-Token' } },
   },
 });
 

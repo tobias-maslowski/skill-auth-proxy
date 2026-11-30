@@ -220,7 +220,7 @@ All `/__oauth/*` endpoints require `isInternalControl === true` (zero `X-SAP-*` 
 * **Token Response & Vault Envelope Rules:**
   * Upstream token responses must have HTTP `200`, `typeof access_token === 'string' && Buffer.byteLength(access_token, 'utf8') >= 8`, and **case-insensitive** `typeof token_type === 'string' && token_type.trim().toLowerCase() === 'bearer'` (normalized to `"Bearer"` in vault storage; `502 oauth_unsupported_token_type` otherwise).
   * When `expires_in` is present (`!== undefined && !== null`), require `typeof expires_in === 'number' && Number.isFinite(expires_in) && expires_in > 0 && expires_in <= 315_360_000` (`502 oauth_invalid_token_response` on `0`, negative, `NaN`, or non-number); omitted/null `expires_in` stores `expires_at: null`. Optional `refresh_token` when present must be a string `>= 8` bytes.
-  * Stored JSON in `tokenField` (`{ v: 1, access_token, refresh_token, token_type: "Bearer", expires_at, issued_at, scope }`) is strictly validated on read (`502 oauth_corrupt_token_state` on malformed JSON or `v !== 1`).
+  * Stored JSON in `tokenField` (`{ v: 1, access_token, refresh_token, token_type: "Bearer", expires_at, issued_at, scope }`) is strictly validated on read (`502 oauth_corrupt_token_state` on malformed JSON or `v !== 1`). Since `v0.6` (ADR-0009 §4) the bundle also carries `cfg`, the issuing-config fingerprint; a missing or different `cfg` requires a fresh `sap login`.
   * Clock-skew leeway: `leewayMs = Math.min(60_000, Math.max(0, Math.floor((expires_at - issued_at) / 2)))`; `positiveCache` expiry is clamped to `Math.min(now() + secretTtlSeconds * 1000, expires_at - leewayMs)` whenever `expires_at !== null`.
 
 #### 4.2 Deadlock-Free 2-Tier Lock Hierarchy & `unpersistedRotatedTokens` Lifecycle

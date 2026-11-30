@@ -131,16 +131,18 @@ test('E2E full pipeline: bin/sap -> proxy -> real HTTP gzip upstream across basi
     bindings: {
       svcBasic: {
         origin: 'https://basic.example.test',
-        secret: { vault: 'Private', itemId: 'BasicItem' },
         auth: { type: 'basic', usernameField: 'username', passwordField: 'password' },
         policy: { allow: [{ methods: ['POST'], paths: ['/items/*'] }], allowHeaders: ['X-Custom'] },
       },
       svcHeader: {
         origin: 'https://header.example.test',
-        secret: { vault: 'Private', itemId: 'HeaderItem' },
         auth: { type: 'header', headerName: 'X-API-Key', field: 'credential', prefix: 'Key ' },
         policy: { allow: [{ methods: ['GET'], paths: ['/ping'] }] },
       },
+    },
+    secrets: {
+      svcBasic: { ref: { vault: 'Private', itemId: 'BasicItem' } },
+      svcHeader: { ref: { vault: 'Private', itemId: 'HeaderItem' } },
     },
   });
 

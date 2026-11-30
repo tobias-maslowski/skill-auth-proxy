@@ -1,0 +1,363 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+import { PROVIDERS, getProvider } from '../proxy/providers/index.mjs';
+import { validateHostsConfig, validateSecretMapping } from '../proxy/config.mjs';
+import { defaultPaths, verifyHardenedConfigFile, verifyPrivateDir, verifyPrivateFile } from '../shared/runtime.mjs';
+import { acquireLock } from './ensure-proxy.mjs';
+import { DEFAULT_HARDENED_PREFIX, DEFAULT_PLIST_DIR } from './hardened-common.mjs';
+import {
+  displaySafe,
+  emptyBaseConfig,
+  findSharedOrigins,
+  parseJsonStrict,
+  planFragmentInstall,
+  planPluginRemoval,
+  readFragmentFile,
+  renderChange,
+  requiredOriginsValue,
+  sha256Hex,
+  validateFragment,
+  vaultFieldsForAuth,
+} from './setup-plan.mjs';
+
+const MAX_FIELD_ATTEMPTS = 3;
+const SETUP_LOCK_NAME = '.setup.lock';
+
+function codedError(code, message, remediation) {
+  return Object.assign(new Error(message), { code, ...(remediation ? { remediation } : {}) });
+}
+
+/** Terminal prompter on stdin/stderr. EOF or Ctrl-C cancels without writing anything. */
+export function createTtyPrompter({ input = process.stdin, output = process.stderr } = {}) {
+  const rl = readline.createInterface({ input, output, terminal: true });
+  let closed = false;
+  rl.on('close', () => { closed = true; });
+  rl.on('SIGINT', () => rl.close());
+  const question = (q) =>
+    new Promise((resolve, reject) => {
+      if (closed) return reject(codedError('setup_cancelled', 'Setup cancelled; hosts.json was not changed'));
+      const onClose = () => reject(codedError('setup_cancelled', 'Setup cancelled; hosts.json was not changed'));
+      rl.once('close', onClose);
+      rl.question(q, (answer) => {
+        rl.off('close', onClose);
+        resolve(answer);
+      });
+    });
+  return {
+    write: (text) => output.write(text),
+    async ask(label, { defaultValue = '' } = {}) {
+      const suffix = defaultValue ? ` [${displaySafe(defaultValue)}]` : '';
+      const answer = (await question(`${label}${suffix}: `)).trim();
+      return answer || defaultValue;
+    },
+    async confirm(label, { defaultYes = false } = {}) {
+      const answer = (await question(`${label} ${defaultYes ? '[Y/n]' : '[y/N]'} `)).trim().toLowerCase();
+      if (!answer) return defaultYes;
+      return answer === 'y' || answer === 'yes';
+    },
+    close: () => rl.close(),
+  };
+}
+
+function readBase({ hardened, userConfigPath, hardenedConfigPath, expectedRootUid, platform }) {
+  if (hardened) {
+    const { rawBytes } = verifyHardenedConfigFile(hardenedConfigPath, { expectedRootUid, platform });
+    return { path: hardenedConfigPath, bytes: rawBytes, exists: true };
+  }
+  if (!fs.existsSync(userConfigPath)) return { path: userConfigPath, bytes: null, exists: false };
+  verifyPrivateFile(userConfigPath);
+  return { path: userConfigPath, bytes: fs.readFileSync(userConfigPath), exists: true };
+}
+
+function hashOf(base) {
+  return base.bytes === null ? null : sha256Hex(base.bytes);
+}
+
+function parseBase(base) {
+  if (base.bytes === null) return emptyBaseConfig();
+  const raw = parseJsonStrict(base.bytes.toString('utf8'), base.path);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw codedError('invalid_config', `${base.path} must contain a JSON object`);
+  }
+  return raw;
+}
+
+function shellQuote(s) {
+  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : `'${String(s).replace(/'/g, `'\\''`)}'`;
+}
+
+function hardenedApplyCommand({ prefix, plistDir, targetUser }, userConfigPath, baseHash, configHash) {
+  const args = [path.join(prefix, 'bin/sap'), 'install', '--hardened'];
+  // Pin the installed target user so running the command from another sudo account cannot retarget the install.
+  if (targetUser) args.push('--user', targetUser);
+  if (prefix !== DEFAULT_HARDENED_PREFIX) args.push('--prefix', prefix);
+  if (plistDir !== DEFAULT_PLIST_DIR) args.push('--plist-dir', plistDir);
+  args.push('--config', userConfigPath, '--expect-base', baseHash, '--expect-config', configHash);
+  return `sudo ${args.map(shellQuote).join(' ')}`;
+}
+
+function describeRef(providerId, ref) {
+  const parts = Object.entries(ref ?? {}).map(([k, v]) => `${displaySafe(k)}=${displaySafe(v)}`);
+  return `${providerId}: ${parts.join(', ')}`;
+}
+
+async function chooseProvider(candidate, { prompter, registry, needsWrite }) {
+  const usable = (id) => {
+    const p = getProvider(id, registry);
+    return p && (!needsWrite || typeof p.writeItem === 'function');
+  };
+  const configured = Object.keys(candidate.providers).filter(usable);
+  if (configured.length === 1) return configured[0];
+  const pool = configured.length ? configured : Object.keys(registry).filter(usable);
+  if (pool.length === 0) {
+    throw codedError('no_usable_provider', needsWrite
+      ? 'No configured secret provider supports writing (required for OAuth bindings)'
+      : 'No secret provider is available');
+  }
+  if (pool.length === 1) return pool[0];
+  for (let attempt = 0; attempt < MAX_FIELD_ATTEMPTS; attempt++) {
+    const picked = await prompter.ask(`Secret provider (${pool.join(', ')})`, { defaultValue: pool[0] });
+    if (pool.includes(picked)) return picked;
+    prompter.write(`  Unknown provider "${displaySafe(picked)}".\n`);
+  }
+  throw codedError('setup_cancelled', 'Too many invalid answers; hosts.json was not changed');
+}
+
+async function collectMapping(installedId, change, candidate, fragment, { prompter, registry }) {
+  const auth = change.afterDef.auth;
+  const providerId = await chooseProvider(candidate, { prompter, registry, needsWrite: auth.type === 'oauth' });
+  const provider = getProvider(providerId, registry);
+  const providerRaw = Object.hasOwn(candidate.providers, providerId) ? candidate.providers[providerId] : {};
+  const normalizedProviders = { [providerId]: provider.validateProviderConfig(providerRaw, `providers.${providerId}`) };
+  const hints = fragment.providerHints[providerId] ?? {};
+  const fields = provider.setup?.fields ?? [];
+  if (fields.length === 0) throw codedError('provider_not_setup_capable', `Provider "${providerId}" has no setup descriptor`);
+
+  prompter.write(`\nSecret mapping for ${installedId} (${provider.setup.itemLabel ?? providerId}):\n`);
+  if (fragment.hints[change.sourceId]) prompter.write(`  Plugin note: ${displaySafe(fragment.hints[change.sourceId])}\n`);
+  for (let attempt = 0; attempt < MAX_FIELD_ATTEMPTS; attempt++) {
+    const ref = {};
+    for (const field of fields) {
+      const label = `  ${field.label}${field.required ? '' : ' (optional)'}`;
+      // Plugin hints are suggestions only (ADR-0009 §2): each one needs an explicit yes, and declining leaves the field empty.
+      const hint = field.hintable && typeof hints[field.key] === 'string' ? hints[field.key] : '';
+      let value = '';
+      if (hint && (await prompter.confirm(`  Use plugin-suggested ${field.label} "${displaySafe(hint)}"?`))) {
+        value = hint;
+      } else {
+        value = await prompter.ask(label);
+        while (field.required && !value) value = await prompter.ask(`${label} (required)`);
+      }
+      if (value) ref[field.key] = value;
+    }
+    const mapping = { provider: providerId, ref };
+    try {
+      validateSecretMapping(installedId, mapping, normalizedProviders, { providers: registry, auth });
+      if (!Object.hasOwn(candidate.providers, providerId)) candidate.providers[providerId] = {};
+      return mapping;
+    } catch (err) {
+      prompter.write(`  Invalid mapping: ${displaySafe(err.message)}\n`);
+    }
+  }
+  throw codedError('setup_cancelled', 'Too many invalid answers; hosts.json was not changed');
+}
+
+function writeCandidate(candidate, base, { userConfigPath, hardened, expectedRootUid, platform }) {
+  const configDir = path.dirname(userConfigPath);
+  verifyPrivateDir(configDir, { create: true });
+  return acquireLock(path.join(configDir, SETUP_LOCK_NAME), { timeoutMs: 5_000 }).then((release) => {
+    try {
+      const current = readBase({ hardened, userConfigPath, hardenedConfigPath: base.path, expectedRootUid, platform });
+      if (hashOf(current) !== hashOf(base)) {
+        throw codedError('config_changed', `${base.path} changed while setup was running; nothing was written`, 'Re-run sap setup');
+      }
+      if (hardened && fs.existsSync(userConfigPath)) verifyPrivateFile(userConfigPath);
+      const content = Buffer.from(JSON.stringify(candidate, null, 2) + '\n', 'utf8');
+      const tmp = path.join(configDir, `.hosts.json.${process.pid}.${Date.now()}.tmp`);
+      const fd = fs.openSync(
+        tmp,
+        fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW,
+        0o600,
+      );
+      try {
+        try {
+          let off = 0;
+          while (off < content.length) off += fs.writeSync(fd, content, off, content.length - off);
+          fs.fsyncSync(fd);
+        } finally {
+          fs.closeSync(fd);
+        }
+        fs.renameSync(tmp, userConfigPath);
+      } catch (err) {
+        try { fs.unlinkSync(tmp); } catch {}
+        throw err;
+      }
+      const dfd = fs.openSync(configDir, fs.constants.O_RDONLY);
+      try { fs.fsyncSync(dfd); } finally { fs.closeSync(dfd); }
+      return sha256Hex(content);
+    } finally {
+      release();
+    }
+  });
+}
+
+function renderItemInstructions(installedIds, candidate, validated, registry) {
+  const lines = [];
+  for (const id of installedIds) {
+    const b = validated.bindings[id];
+    const mapping = candidate.secrets[id];
+    const provider = getProvider(mapping.provider ?? Object.keys(validated.providers)[0], registry);
+    lines.push(`\n${id}: ${provider?.setup?.itemLabel ?? 'vault item'} ${describeRef(mapping.provider ?? '', mapping.ref)}`);
+    for (const f of vaultFieldsForAuth(b.auth)) lines.push(`  field "${displaySafe(f.field)}" (${f.mode})`);
+    lines.push(`  field "sap_allowed_origin" = ${requiredOriginsValue(b)}`);
+    lines.push('  (if sap_allowed_origin is absent, the item URL fallback from ADR-0003 applies)');
+  }
+  return lines;
+}
+
+/**
+ * Interactive `sap setup`. All human-facing text goes to `prompter.write` (stderr); the return value is a
+ * JSON-serializable summary for stdout.
+ */
+export async function runSetup({
+  fragmentPath = null,
+  asId = null,
+  removePlugin = null,
+  interactive = Boolean(process.stdin.isTTY && process.stderr.isTTY),
+  prompter: injectedPrompter = null,
+  hardened = false,
+  hardenedConfigPath = null,
+  hardenedInstall = null,
+  defaultHardenedMarkerPath = null,
+  userConfigPath = defaultPaths().configPath,
+  expectedRootUid = 0,
+  platform = process.platform,
+  registry = PROVIDERS,
+} = {}) {
+  if (!interactive) {
+    throw codedError(
+      'setup_requires_tty',
+      'sap setup must be run by a human in an interactive terminal (stdin and stderr must be TTYs)',
+      'Run sap setup yourself in a terminal; agents must not edit hosts.json',
+    );
+  }
+  if ((fragmentPath === null) === (removePlugin === null)) {
+    throw codedError('invalid_argument', 'Usage: sap setup <fragment.json> [--as <bindingId>] | sap setup --remove <pluginId>');
+  }
+  if (asId !== null && removePlugin !== null) throw codedError('invalid_argument', '--as cannot be combined with --remove');
+
+  if (!hardened && defaultHardenedMarkerPath && fs.existsSync(defaultHardenedMarkerPath)) {
+    // A plugin-vendored sap cannot see the Hardened install; editing the user file would not reach the root config.
+    throw codedError(
+      'hardened_profile_detected',
+      `A Hardened Profile install exists (${defaultHardenedMarkerPath}) but this sap is not the hardened binary`,
+      `Run: ${path.join(DEFAULT_HARDENED_PREFIX, 'bin/sap')} setup ...`,
+    );
+  }
+  if (hardened && (!hardenedInstall || typeof hardenedInstall.targetUser !== 'string' || !hardenedInstall.targetUser)) {
+    throw codedError('invalid_argument', 'Hardened setup requires the hardened install metadata (including targetUser)', 'Re-run: sudo sap install --hardened');
+  }
+
+  const prompter = injectedPrompter ?? createTtyPrompter();
+  try {
+    const base = readBase({ hardened, userConfigPath, hardenedConfigPath, expectedRootUid, platform });
+    const baseRaw = parseBase(base);
+    if (base.exists) {
+      try {
+        validateHostsConfig(baseRaw, { providers: registry });
+      } catch (err) {
+        throw codedError('invalid_config', `Current ${base.path} is invalid: ${displaySafe(err.message)}`, 'Fix or remove it before running sap setup');
+      }
+    }
+    prompter.write(`Base config: ${base.path}${base.exists ? '' : ' (new file)'}\n`);
+
+    let plan;
+    let fragment = null;
+    if (removePlugin !== null) {
+      plan = planPluginRemoval(baseRaw, removePlugin);
+    } else {
+      fragment = validateFragment(parseJsonStrict(readFragmentFile(fragmentPath).toString('utf8'), 'fragment'), { providers: registry });
+      plan = planFragmentInstall(baseRaw, fragment, { asId });
+    }
+    const { candidate, changes, pluginId } = plan;
+
+    const mappingTargets = changes.filter((c) => c.kind !== 'remove' && (c.needsMapping || c.credentialChange));
+    const recordChanged = JSON.stringify(baseRaw.plugins?.[pluginId] ?? null) !== JSON.stringify(candidate.plugins?.[pluginId] ?? null);
+    if (fragment && !recordChanged && mappingTargets.length === 0 && changes.every((c) => c.kind === 'unchanged')) {
+      prompter.write(`Plugin "${pluginId}" is already up to date; nothing to change.\n`);
+      return { ok: true, changed: false, pluginId, configPath: userConfigPath };
+    }
+
+    prompter.write(`\n${removePlugin !== null ? 'Removing' : 'Installing'} plugin "${pluginId}":\n`);
+    for (const c of changes) prompter.write(renderChange(c).join('\n') + '\n');
+    const installedIds = changes.filter((c) => c.kind !== 'remove').map((c) => c.installedId);
+    for (const note of findSharedOrigins(candidate, installedIds)) prompter.write(`  ! ${note}\n`);
+
+    if (changes.length && !(await prompter.confirm('\nContinue with these binding changes?'))) {
+      throw codedError('setup_cancelled', 'Setup cancelled; hosts.json was not changed');
+    }
+
+    const oauthRelogin = [];
+    for (const c of mappingTargets) {
+      if (!c.needsMapping && c.credentialChange) {
+        const existing = candidate.secrets[c.installedId];
+        prompter.write(`\n${c.installedId}: origin or auth changed. Current mapping: ${describeRef(existing.provider ?? '', existing.ref)}\n`);
+        if (await prompter.confirm('  Keep using this item for the changed binding?')) {
+          if (c.afterDef.auth.type === 'oauth') oauthRelogin.push(c.installedId);
+          continue;
+        }
+      }
+      const previousTtl = candidate.secrets[c.installedId]?.ttlSeconds;
+      candidate.secrets[c.installedId] = await collectMapping(c.installedId, c, candidate, fragment, { prompter, registry });
+      if (previousTtl !== undefined) candidate.secrets[c.installedId].ttlSeconds = previousTtl;
+      if (c.afterDef.auth.type === 'oauth') oauthRelogin.push(c.installedId);
+    }
+
+    let validated;
+    try {
+      validated = validateHostsConfig(candidate, { providers: registry });
+    } catch (err) {
+      throw codedError('invalid_candidate', `Resulting hosts.json would be invalid: ${displaySafe(err.message)}`);
+    }
+    for (const w of validated.warnings) prompter.write(`  ! ${displaySafe(w.message)}\n`);
+
+    const target = hardened ? `${userConfigPath} (staging copy for the Hardened Profile)` : userConfigPath;
+    if (!(await prompter.confirm(`\nWrite ${target}?`))) {
+      throw codedError('setup_cancelled', 'Setup cancelled; hosts.json was not changed');
+    }
+    const baseHash = hashOf(base);
+    const configHash = await writeCandidate(candidate, base, { userConfigPath, hardened, expectedRootUid, platform });
+    prompter.write(`\nWrote ${userConfigPath} (sha256 ${configHash}).\n`);
+
+    const remaining = installedIds.filter((id) => Object.hasOwn(validated.bindings, id));
+    for (const line of renderItemInstructions(remaining, candidate, validated, registry)) prompter.write(line + '\n');
+
+    const next = [];
+    if (hardened) {
+      next.push(hardenedApplyCommand(hardenedInstall, userConfigPath, baseHash, configHash));
+    } else {
+      next.push('sap restart', `sap status   (configHash must be ${configHash})`);
+    }
+    // OAuth tokens are bound to their issuing config, so log in before verifying.
+    for (const id of oauthRelogin) next.push(`sap login ${id}`);
+    if (remaining.length) next.push(`sap doctor --vault ${remaining.join(' ')}`);
+    for (const c of changes) {
+      if (c.kind !== 'remove' && c.installedId !== c.sourceId) next.push(`skills call this instance with: sap -b ${c.installedId} ...`);
+    }
+    prompter.write('\nNext steps:\n' + next.map((s) => `  ${s}`).join('\n') + '\n');
+
+    return {
+      ok: true,
+      changed: true,
+      pluginId,
+      configPath: userConfigPath,
+      configHash,
+      ...(hardened ? { expectBase: baseHash, expectConfig: configHash } : {}),
+      bindings: remaining,
+      nextSteps: next,
+    };
+  } finally {
+    if (!injectedPrompter) prompter.close();
+  }
+}

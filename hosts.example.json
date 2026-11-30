@@ -8,11 +8,6 @@
   "bindings": {
     "github-personal": {
       "origin": "https://api.github.com",
-      "secret": {
-        "vault": "Private",
-        "itemId": "GitHub-PAT"
-      },
-      "secretTtlSeconds": 600,
       "auth": {
         "type": "bearer",
         "field": "token"
@@ -43,11 +38,6 @@
     },
     "linear-oauth": {
       "origin": "https://api.linear.app",
-      "secret": {
-        "vault": "Work",
-        "itemId": "Linear-OAuth"
-      },
-      "secretTtlSeconds": 600,
       "auth": {
         "type": "oauth",
         "clientId": "0123456789abcdef",
@@ -77,11 +67,6 @@
     },
     "internal-portal": {
       "origin": "https://portal.internal.example.com",
-      "secret": {
-        "vault": "Work",
-        "itemId": "Portal-Service-Account"
-      },
-      "secretTtlSeconds": 600,
       "auth": {
         "type": "cookie",
         "login": {
@@ -112,6 +97,20 @@
           "maxHops": 3
         }
       }
+    }
+  },
+  "secrets": {
+    "github-personal": {
+      "ttlSeconds": 600,
+      "ref": { "vault": "Private", "itemId": "GitHub-PAT" }
+    },
+    "linear-oauth": {
+      "ttlSeconds": 600,
+      "ref": { "vault": "Work", "itemId": "Linear-OAuth" }
+    },
+    "internal-portal": {
+      "ttlSeconds": 600,
+      "ref": { "vault": "Work", "itemId": "Portal-Service-Account" }
     }
   }
 }

@@ -55,10 +55,10 @@ function assertPolicyPath(p, label) {
   }
 }
 
-const ALLOWED_TOP_LEVEL_KEYS = new Set(['providers', 'bindings', 'notifications']);
-const ALLOWED_BINDING_KEYS = new Set([
-  'origin', 'secret', 'secretTtlSeconds', 'maxRequestBodyBytes', 'maxResponseBodyBytes', 'auth', 'policy',
-]);
+const ALLOWED_TOP_LEVEL_KEYS = new Set(['providers', 'bindings', 'secrets', 'plugins', 'notifications']);
+const ALLOWED_BINDING_KEYS = new Set(['origin', 'maxRequestBodyBytes', 'maxResponseBodyBytes', 'auth', 'policy']);
+const ALLOWED_SECRET_MAPPING_KEYS = new Set(['provider', 'ttlSeconds', 'ref']);
+const ALLOWED_PLUGIN_KEYS = new Set(['bindings']);
 const ALLOWED_POLICY_KEYS = new Set(['allow', 'deny', 'allowHeaders', 'allowQueryParams', 'graphql', 'redirects']);
 const ALLOWED_REDIRECTS_KEYS = new Set(['mode', 'maxHops']);
 const ALLOWED_COOKIE_LOGIN_KEYS = new Set([
@@ -592,6 +592,182 @@ function validateGraphqlPolicy(gql, label) {
   };
 }
 
+function assertPlainObjectValue(val, label) {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) throw new Error(`${label} must be an object`);
+}
+
+function positiveIntOr(v, def, label) {
+  if (v === undefined) return def;
+  if (!Number.isInteger(v) || v <= 0) throw new Error(`${label} must be a positive integer`);
+  return v;
+}
+
+function assertBindingId(id, label = 'binding id') {
+  if (typeof id !== 'string' || !BINDING_ID_RE.test(id)) {
+    throw new Error(`Invalid ${label} "${id}": must match /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/`);
+  }
+}
+
+const SECRET_MAPPING_SHAPE = 'secrets.<id> = { provider?, ttlSeconds?, ref: { ...provider-specific... } }';
+
+/**
+ * Validates the plugin-authored part of a binding (everything except the user's secret mapping).
+ * Shared by hosts.json loading and `sap setup` fragment validation.
+ */
+export function validateBindingDefinition(id, b, label = `bindings.${id}`) {
+  assertBindingId(id);
+  assertPlainObjectValue(b, label);
+  if (b.basePath !== undefined) {
+    throw new Error(`${label}.basePath was removed in v0.1.1; move the subpath prefix into ${label}.policy paths`);
+  }
+  if (b.ceiling !== undefined) {
+    throw new Error(`${label}.ceiling was renamed to ${label}.policy in v0.1.1`);
+  }
+  if (b.default !== undefined) {
+    throw new Error(`${label}.default is not supported; pass -b <bindingId> when multiple bindings share an origin`);
+  }
+  for (const legacyKey of ['vault', 'itemId', 'account']) {
+    if (b[legacyKey] !== undefined) {
+      throw new Error(`${label}.${legacyKey} moved to secrets.${id}.ref.${legacyKey} in v0.6 (ADR-0009)`);
+    }
+  }
+  if (b.provider !== undefined) {
+    throw new Error(`${label}.provider moved to secrets.${id}.provider in v0.6 (ADR-0009)`);
+  }
+  if (b.secret !== undefined) {
+    throw new Error(`${label}.secret moved to top-level secrets.${id} in v0.6 (ADR-0009): ${SECRET_MAPPING_SHAPE}`);
+  }
+  if (b.secretTtlSeconds !== undefined) {
+    throw new Error(`${label}.secretTtlSeconds moved to secrets.${id}.ttlSeconds in v0.6 (ADR-0009)`);
+  }
+  assertNoUnknownKeys(b, ALLOWED_BINDING_KEYS, label);
+
+  const origin = assertCanonicalHttpsOrigin(b.origin, `${label}.origin`);
+
+  const auth = b.auth;
+  if (!auth || typeof auth !== 'object' || Array.isArray(auth)) throw new Error(`${label}.auth required`);
+  let normalizedAuth;
+  if (auth.type === 'bearer') {
+    assertNoUnknownKeys(auth, ALLOWED_AUTH_KEYS.bearer, `${label}.auth`);
+    if (typeof auth.field !== 'string' || !auth.field || CONTROL_RE.test(auth.field)) {
+      throw new Error(`${label}.auth.field must be a valid non-empty string`);
+    }
+    normalizedAuth = { type: 'bearer', field: auth.field };
+  } else if (auth.type === 'basic') {
+    assertNoUnknownKeys(auth, ALLOWED_AUTH_KEYS.basic, `${label}.auth`);
+    if (
+      typeof auth.usernameField !== 'string' || !auth.usernameField || CONTROL_RE.test(auth.usernameField) ||
+      typeof auth.passwordField !== 'string' || !auth.passwordField || CONTROL_RE.test(auth.passwordField)
+    ) throw new Error(`${label}.auth basic fields must be valid non-empty strings`);
+    normalizedAuth = { type: 'basic', usernameField: auth.usernameField, passwordField: auth.passwordField };
+  } else if (auth.type === 'header') {
+    assertNoUnknownKeys(auth, ALLOWED_AUTH_KEYS.header, `${label}.auth`);
+    const hLower = typeof auth.headerName === 'string' ? auth.headerName.toLowerCase() : '';
+    const prefix = auth.prefix !== undefined ? auth.prefix : '';
+    if (
+      !hLower || !HEADER_NAME_RE.test(hLower) || DISALLOWED_AUTH_HEADERS.has(hLower) ||
+      hLower.startsWith('proxy-') || hLower.startsWith('x-forwarded-') || hLower.startsWith('x-sap-') ||
+      typeof auth.field !== 'string' || !auth.field || CONTROL_RE.test(auth.field) ||
+      typeof prefix !== 'string' || CONTROL_RE.test(prefix)
+    ) throw new Error(`${label}.auth header config invalid`);
+    normalizedAuth = { type: 'header', headerName: hLower, field: auth.field, prefix };
+  } else if (auth.type === 'oauth') {
+    normalizedAuth = validateOAuthConfig(auth, `${label}.auth`);
+  } else if (auth.type === 'cookie') {
+    normalizedAuth = validateCookieAuthConfig(auth, origin, `${label}.auth`);
+  } else {
+    throw new Error(`${label}.auth.type unsupported: ${auth.type}`);
+  }
+
+  return {
+    id,
+    origin,
+    maxRequestBodyBytes: positiveIntOr(b.maxRequestBodyBytes, 2 * 1024 * 1024, `${label}.maxRequestBodyBytes`),
+    maxResponseBodyBytes: positiveIntOr(b.maxResponseBodyBytes, 10 * 1024 * 1024, `${label}.maxResponseBodyBytes`),
+    auth: normalizedAuth,
+    policy: validatePolicy(b.policy, `${label}.policy`),
+  };
+}
+
+/**
+ * Validates the provider-neutral secret envelope. `ref` is passed verbatim to the provider; this
+ * function never inspects provider-specific keys.
+ */
+export function validateSecretMapping(
+  id,
+  raw,
+  normalizedProviders,
+  { providers: registry = PROVIDERS, auth = null, label = `secrets.${id}` } = {},
+) {
+  assertBindingId(id, 'secrets id');
+  assertPlainObjectValue(raw, label);
+  assertNoUnknownKeys(raw, ALLOWED_SECRET_MAPPING_KEYS, label);
+  const configuredProviderIds = Object.keys(normalizedProviders);
+  let providerId;
+  if (raw.provider !== undefined) {
+    if (typeof raw.provider !== 'string' || !raw.provider) {
+      throw new Error(`${label}.provider must be a non-empty string`);
+    }
+    if (!getProvider(raw.provider, registry)) {
+      throw new Error(`Unknown secret provider "${raw.provider}" in ${label}.provider`);
+    }
+    if (!Object.hasOwn(normalizedProviders, raw.provider)) {
+      throw new Error(`Secret provider "${raw.provider}" referenced by ${label} is not configured under providers`);
+    }
+    providerId = raw.provider;
+  } else if (configuredProviderIds.length === 1) {
+    providerId = configuredProviderIds[0];
+  } else {
+    throw new Error(
+      `Multiple providers configured (${configuredProviderIds.slice().sort().join(', ')}); specify ${label}.provider`,
+    );
+  }
+  const provider = getProvider(providerId, registry);
+  if (auth?.type === 'oauth' && typeof provider.writeItem !== 'function') {
+    throw new Error(
+      `Secret provider "${providerId}" is read-only and cannot be used with auth.type "oauth" in bindings.${id} (provider lacks writeItem support)`,
+    );
+  }
+  const ttlSeconds = positiveIntOr(raw.ttlSeconds, 600, `${label}.ttlSeconds`);
+  assertPlainObjectValue(raw.ref, `${label}.ref`);
+  const secret = provider.validateSecretConfig(
+    raw.ref,
+    normalizedProviders[providerId],
+    `${label}.ref`,
+    auth ? { auth: Object.freeze({ ...auth }) } : {},
+  );
+  return { providerId, ttlSeconds, secret };
+}
+
+function validatePluginsRecord(rawPlugins, bindingIds) {
+  if (rawPlugins === undefined) return Object.freeze(Object.create(null));
+  assertPlainObjectValue(rawPlugins, 'hosts.json plugins');
+  const owner = new Map();
+  const plugins = Object.create(null);
+  for (const [pluginId, entry] of Object.entries(rawPlugins)) {
+    assertBindingId(pluginId, 'plugin id');
+    const label = `plugins.${pluginId}`;
+    assertPlainObjectValue(entry, label);
+    assertNoUnknownKeys(entry, ALLOWED_PLUGIN_KEYS, label);
+    assertPlainObjectValue(entry.bindings, `${label}.bindings`);
+    const map = Object.create(null);
+    for (const [installedId, sourceId] of Object.entries(entry.bindings)) {
+      assertBindingId(installedId, `${label}.bindings key`);
+      assertBindingId(sourceId, `${label}.bindings.${installedId}`);
+      if (!bindingIds.has(installedId)) {
+        throw new Error(`${label}.bindings.${installedId} references a binding that does not exist`);
+      }
+      if (owner.has(installedId)) {
+        throw new Error(`bindings.${installedId} is claimed by both plugins.${owner.get(installedId)} and ${label}`);
+      }
+      owner.set(installedId, pluginId);
+      map[installedId] = sourceId;
+    }
+    plugins[pluginId] = Object.freeze({ bindings: Object.freeze(map) });
+  }
+  return Object.freeze(plugins);
+}
+
 export function validateHostsConfig(rawConfig, { providers: registry = PROVIDERS } = {}) {
   if (!rawConfig || typeof rawConfig !== 'object' || Array.isArray(rawConfig)) {
     throw new Error('hosts.json must be a JSON object');
@@ -609,16 +785,6 @@ export function validateHostsConfig(rawConfig, { providers: registry = PROVIDERS
   const notifications = rawConfig.notifications ?? true;
 
   if (rawConfig.providers === undefined) {
-    const hasLegacyBindingSecret =
-      rawConfig.bindings &&
-      typeof rawConfig.bindings === 'object' &&
-      !Array.isArray(rawConfig.bindings) &&
-      Object.values(rawConfig.bindings).some(
-        (b) => b && typeof b === 'object' && !Array.isArray(b) && (b.vault !== undefined || b.itemId !== undefined || b.account !== undefined),
-      );
-    if (hasLegacyBindingSecret) {
-      throw new Error('hosts.json requires "providers" (e.g. providers.1password) and per-binding "secret" in v0.1.2; move vault/itemId/account under bindings.<id>.secret');
-    }
     throw new Error('hosts.json requires non-empty providers object');
   }
   if (!rawConfig.providers || typeof rawConfig.providers !== 'object' || Array.isArray(rawConfig.providers)) {
@@ -637,128 +803,52 @@ export function validateHostsConfig(rawConfig, { providers: registry = PROVIDERS
     }
     normalizedProviders[providerId] = provider.validateProviderConfig(rawProviderCfg, `providers.${providerId}`);
   }
-  const configuredProviderIds = Object.keys(normalizedProviders);
 
   if (!rawConfig.bindings || typeof rawConfig.bindings !== 'object' || Array.isArray(rawConfig.bindings)) {
     throw new Error('hosts.json requires bindings object');
   }
+  if (rawConfig.secrets !== undefined) assertPlainObjectValue(rawConfig.secrets, 'hosts.json secrets');
+  const rawSecrets = rawConfig.secrets ?? {};
 
   const bindings = Object.create(null);
   for (const [id, b] of Object.entries(rawConfig.bindings)) {
-    if (!BINDING_ID_RE.test(id)) {
-      throw new Error(`Invalid binding id "${id}": must match /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/`);
-    }
-    if (!b || typeof b !== 'object' || Array.isArray(b)) throw new Error(`bindings.${id} must be an object`);
-    if (b.basePath !== undefined) {
-      throw new Error(`bindings.${id}.basePath was removed in v0.1.1; move the subpath prefix into bindings.${id}.policy paths`);
-    }
-    if (b.ceiling !== undefined) {
-      throw new Error(`bindings.${id}.ceiling was renamed to bindings.${id}.policy in v0.1.1`);
-    }
-    if (b.default !== undefined) {
-      throw new Error(`bindings.${id}.default is not supported; pass -b <bindingId> when multiple bindings share an origin`);
-    }
-    for (const legacyKey of ['vault', 'itemId', 'account']) {
-      if (b[legacyKey] !== undefined) {
-        throw new Error(`bindings.${id}.${legacyKey} moved under bindings.${id}.secret in v0.1.2`);
-      }
-    }
-    if (b.provider !== undefined) {
-      throw new Error(`bindings.${id}.provider must be configured under bindings.${id}.secret.provider`);
-    }
-    assertNoUnknownKeys(b, ALLOWED_BINDING_KEYS, `bindings.${id}`);
-
-    const origin = assertCanonicalHttpsOrigin(b.origin, `bindings.${id}.origin`);
-
-    const auth = b.auth;
-    if (!auth || typeof auth !== 'object' || Array.isArray(auth)) throw new Error(`bindings.${id}.auth required`);
-    let normalizedAuth;
-    if (auth.type === 'bearer') {
-      assertNoUnknownKeys(auth, ALLOWED_AUTH_KEYS.bearer, `bindings.${id}.auth`);
-      if (typeof auth.field !== 'string' || !auth.field || CONTROL_RE.test(auth.field)) {
-        throw new Error(`bindings.${id}.auth.field must be a valid non-empty string`);
-      }
-      normalizedAuth = { type: 'bearer', field: auth.field };
-    } else if (auth.type === 'basic') {
-      assertNoUnknownKeys(auth, ALLOWED_AUTH_KEYS.basic, `bindings.${id}.auth`);
-      if (
-        typeof auth.usernameField !== 'string' || !auth.usernameField || CONTROL_RE.test(auth.usernameField) ||
-        typeof auth.passwordField !== 'string' || !auth.passwordField || CONTROL_RE.test(auth.passwordField)
-      ) throw new Error(`bindings.${id}.auth basic fields must be valid non-empty strings`);
-      normalizedAuth = { type: 'basic', usernameField: auth.usernameField, passwordField: auth.passwordField };
-    } else if (auth.type === 'header') {
-      assertNoUnknownKeys(auth, ALLOWED_AUTH_KEYS.header, `bindings.${id}.auth`);
-      const hLower = typeof auth.headerName === 'string' ? auth.headerName.toLowerCase() : '';
-      const prefix = auth.prefix !== undefined ? auth.prefix : '';
-      if (
-        !hLower || !HEADER_NAME_RE.test(hLower) || DISALLOWED_AUTH_HEADERS.has(hLower) ||
-        hLower.startsWith('proxy-') || hLower.startsWith('x-forwarded-') || hLower.startsWith('x-sap-') ||
-        typeof auth.field !== 'string' || !auth.field || CONTROL_RE.test(auth.field) ||
-        typeof prefix !== 'string' || CONTROL_RE.test(prefix)
-      ) throw new Error(`bindings.${id}.auth header config invalid`);
-      normalizedAuth = { type: 'header', headerName: hLower, field: auth.field, prefix };
-    } else if (auth.type === 'oauth') {
-      normalizedAuth = validateOAuthConfig(auth, `bindings.${id}.auth`);
-    } else if (auth.type === 'cookie') {
-      normalizedAuth = validateCookieAuthConfig(auth, origin, `bindings.${id}.auth`);
-    } else {
-      throw new Error(`bindings.${id}.auth.type unsupported: ${auth.type}`);
-    }
-
-    if (!b.secret || typeof b.secret !== 'object' || Array.isArray(b.secret)) {
-      throw new Error(`bindings.${id}.secret must be an object`);
-    }
-    let providerId;
-    if (b.secret.provider !== undefined) {
-      if (typeof b.secret.provider !== 'string' || !b.secret.provider) {
-        throw new Error(`bindings.${id}.secret.provider must be a non-empty string`);
-      }
-      if (!getProvider(b.secret.provider, registry)) {
-        throw new Error(`Unknown secret provider "${b.secret.provider}" in bindings.${id}.secret.provider`);
-      }
-      if (!Object.hasOwn(normalizedProviders, b.secret.provider)) {
-        throw new Error(`Secret provider "${b.secret.provider}" referenced by bindings.${id} is not configured under providers`);
-      }
-      providerId = b.secret.provider;
-    } else if (configuredProviderIds.length === 1) {
-      providerId = configuredProviderIds[0];
-    } else {
-      throw new Error(
-        `Multiple providers configured (${configuredProviderIds.slice().sort().join(', ')}); specify bindings.${id}.secret.provider`,
+    const def = validateBindingDefinition(id, b);
+    if (!Object.hasOwn(rawSecrets, id)) {
+      const err = new Error(
+        `bindings.${id} has no secret mapping; add ${SECRET_MAPPING_SHAPE} (or run: sap setup <fragment>)`,
       );
+      err.code = 'secret_mapping_missing';
+      throw err;
     }
-
-    const provider = getProvider(providerId, registry);
-    if (normalizedAuth.type === 'oauth' && typeof provider.writeItem !== 'function') {
-      throw new Error(
-        `Secret provider "${providerId}" is read-only and cannot be used with auth.type "oauth" in bindings.${id} (provider lacks writeItem support)`,
-      );
-    }
-    const secret = provider.validateSecretConfig(
-      b.secret,
-      normalizedProviders[providerId],
-      `bindings.${id}.secret`,
-      { auth: Object.freeze({ ...normalizedAuth }) },
-    );
-
-    const posInt = (v, def, name) => {
-      if (v === undefined) return def;
-      if (!Number.isInteger(v) || v <= 0) throw new Error(`bindings.${id}.${name} must be a positive integer`);
-      return v;
-    };
-
+    const { ttlSeconds, secret } = validateSecretMapping(id, rawSecrets[id], normalizedProviders, {
+      providers: registry,
+      auth: def.auth,
+    });
     bindings[id] = {
       id,
-      origin,
+      origin: def.origin,
       secret,
-      secretTtlSeconds: posInt(b.secretTtlSeconds, 600, 'secretTtlSeconds'),
-      maxRequestBodyBytes: posInt(b.maxRequestBodyBytes, 2 * 1024 * 1024, 'maxRequestBodyBytes'),
-      maxResponseBodyBytes: posInt(b.maxResponseBodyBytes, 10 * 1024 * 1024, 'maxResponseBodyBytes'),
-      auth: normalizedAuth,
-      policy: validatePolicy(b.policy, `bindings.${id}.policy`),
+      secretTtlSeconds: ttlSeconds,
+      maxRequestBodyBytes: def.maxRequestBodyBytes,
+      maxResponseBodyBytes: def.maxResponseBodyBytes,
+      auth: def.auth,
+      policy: def.policy,
     };
   }
-  return { providers: normalizedProviders, bindings, notifications };
+
+  const warnings = [];
+  for (const [id, rawMapping] of Object.entries(rawSecrets)) {
+    if (Object.hasOwn(bindings, id)) continue;
+    validateSecretMapping(id, rawMapping, normalizedProviders, { providers: registry });
+    warnings.push({
+      code: 'secret_mapping_orphaned',
+      bindingId: id,
+      message: `secrets.${id} has no matching binding and is ignored`,
+    });
+  }
+
+  const plugins = validatePluginsRecord(rawConfig.plugins, new Set(Object.keys(bindings)));
+  return { providers: normalizedProviders, bindings, notifications, plugins, warnings };
 }
 
 export function loadRouterConfig(

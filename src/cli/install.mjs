@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -218,7 +219,7 @@ export function resolveHardenedMarker(entryRealPath, { expectedRootUid = 0, plat
 
 const VALUE_TAKING_FLAGS = new Set([
   '-b', '--binding', '-H', '--header', '-d', '--data', '--json',
-  '--config', '--prefix', '--plist-dir', '--seatbelt-out', '--user',
+  '--config', '--prefix', '--plist-dir', '--seatbelt-out', '--user', '--expect-base', '--expect-config', '--as', '--remove',
 ]);
 
 export function resolveHardenedCliConfig({ hardenedMeta, argv = [], env = process.env, defaults }) {
@@ -270,6 +271,58 @@ function hasDialogConfirm(loadedState) {
   return false;
 }
 
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+function sha256Hex(bytes) {
+  return crypto.createHash('sha256').update(bytes).digest('hex');
+}
+
+// Runs before any filesystem mutation (and in --dry-run) so a stale user copy can never overwrite root-side changes.
+function assertExpectedBase(destHostsPath, expectBaseHash, { expectedRootUid, platform }) {
+  const remediation = 'Re-run: sap setup <fragment> to rebase on the active root config, then use the newly printed apply command';
+  let rawBytes;
+  try {
+    ({ rawBytes } = verifyHardenedConfigFile(destHostsPath, { expectedRootUid, platform }));
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      throw Object.assign(
+        makeCodedError('config_base_mismatch', `--expect-base given but no active root config exists at ${destHostsPath}`, { remediation }),
+        { expectedBaseHash: expectBaseHash, actualBaseHash: null },
+      );
+    }
+    throw makeCodedError('config_base_untrusted', `Cannot verify active root config ${destHostsPath}: ${err.message}`, {
+      remediation: 'Repair the Hardened install (sudo sap install --hardened) before applying a new config',
+    });
+  }
+  const actual = sha256Hex(rawBytes);
+  if (actual !== expectBaseHash) {
+    throw Object.assign(
+      makeCodedError(
+        'config_base_mismatch',
+        `Active root config ${destHostsPath} changed since sap setup (expected base ${expectBaseHash}, actual ${actual})`,
+        { remediation },
+      ),
+      { expectedBaseHash: expectBaseHash, actualBaseHash: actual },
+    );
+  }
+  return actual;
+}
+
+const INSTALL_LOCK_NAME = '.install.lock';
+
+function acquireRootInstallLock(destEtcDir) {
+  const lockDir = path.join(destEtcDir, INSTALL_LOCK_NAME);
+  try {
+    fs.mkdirSync(lockDir, { mode: 0o700 });
+  } catch (err) {
+    if (err.code !== 'EEXIST') throw err;
+    throw makeCodedError('install_in_progress', `Another sap install holds ${lockDir}`, {
+      remediation: `Wait for it to finish; if no install is running, remove the stale lock: sudo rmdir ${lockDir}`,
+    });
+  }
+  return { release() { try { fs.rmdirSync(lockDir); } catch {} } };
+}
+
 export async function installHardened({
   prefix = DEFAULT_HARDENED_PREFIX,
   plistDir = DEFAULT_PLIST_DIR,
@@ -290,10 +343,41 @@ export async function installHardened({
   probeHealthImpl = probeHealth,
   lookupUserImpl = null,
   realpathImpl = fs.realpathSync,
+  expectBaseHash = null,
+  expectConfigHash = null,
 } = {}) {
   const cleanPrefix = assertSafeHardenedPath(prefix, '--prefix');
   const cleanPlistDir = assertSafeHardenedPath(plistDir, '--plist-dir');
   const cleanSeatbeltOut = seatbeltOut ? assertSafeHardenedPath(seatbeltOut, '--seatbelt-out') : null;
+  if (expectBaseHash !== null && expectBaseHash !== undefined) {
+    if (typeof expectBaseHash !== 'string' || !SHA256_HEX_RE.test(expectBaseHash)) {
+      throw makeCodedError('invalid_expect_base', '--expect-base must be a lowercase 64-character hex sha256', {
+        remediation: 'Copy the exact apply command printed by sap setup',
+        exitCode: 2,
+      });
+    }
+    if (!configSourcePath) {
+      throw makeCodedError('expect_base_requires_config', '--expect-base requires --config <path/to/hosts.json>', {
+        remediation: 'Run: sudo sap install --hardened --config ~/.config/skill-auth-proxy/hosts.json --expect-base <sha256>',
+        exitCode: 2,
+      });
+    }
+  }
+
+  if (expectConfigHash !== null && expectConfigHash !== undefined) {
+    if (typeof expectConfigHash !== 'string' || !SHA256_HEX_RE.test(expectConfigHash)) {
+      throw makeCodedError('invalid_expect_config', '--expect-config must be a lowercase 64-character hex sha256', {
+        remediation: 'Copy the exact apply command printed by sap setup',
+        exitCode: 2,
+      });
+    }
+    if (!configSourcePath) {
+      throw makeCodedError('expect_config_requires_config', '--expect-config requires --config <path/to/hosts.json>', {
+        remediation: 'Copy the exact apply command printed by sap setup',
+        exitCode: 2,
+      });
+    }
+  }
 
   if (!dryRun) {
     if (platform !== 'darwin') {
@@ -376,6 +460,20 @@ export async function installHardened({
     throw makeCodedError('invalid_config', `Invalid JSON in ${resolvedConfigSource}: ${err.message}`);
   }
   const validatedState = validateHostsConfig(parsedConfig, { providers });
+  const installedConfigHash = sha256Hex(Buffer.from(rawConfigText, 'utf8'));
+  if (expectConfigHash && installedConfigHash !== expectConfigHash) {
+    throw Object.assign(
+      makeCodedError(
+        'config_candidate_mismatch',
+        `${resolvedConfigSource} changed since sap setup reviewed it (expected ${expectConfigHash}, actual ${installedConfigHash})`,
+        { remediation: 'Re-run: sap setup <fragment> and review the changes again, then use the newly printed apply command' },
+      ),
+      { expectedConfigHash: expectConfigHash, actualConfigHash: installedConfigHash },
+    );
+  }
+  const baseHash = expectBaseHash
+    ? assertExpectedBase(destHostsPath, expectBaseHash, { expectedRootUid, platform })
+    : null;
 
   // 2. Root-owned binary preflight checks
   const warnings = [];
@@ -488,6 +586,8 @@ export async function installHardened({
       launchdStatus: 'dry_run',
       plistXml,
       seatbeltProfile,
+      configHash: installedConfigHash,
+      ...(baseHash ? { baseHash } : {}),
       warnings,
     };
   }
@@ -498,124 +598,167 @@ export async function installHardened({
   if (cleanSeatbeltOut) checkNoSymlinkAtTarget(cleanSeatbeltOut, platform);
   assertSafeAncestors(runtimeDir, { platform });
 
-  // Validate existing runtimeDir BEFORE writing anything else
-  let runtimeDirExists = false;
-  try {
-    const rtStat = fs.lstatSync(runtimeDir);
-    if (rtStat.isSymbolicLink() || !rtStat.isDirectory()) {
-      throw makeCodedError('symlink_detected', `Target runtime directory must not be a symlink: ${runtimeDir}`);
-    }
-    if (rtStat.uid !== target.uid) {
-      throw makeCodedError('untrusted_runtime_dir', `Runtime directory ${runtimeDir} is not owned by uid ${target.uid}`);
-    }
-    if ((rtStat.mode & 0o777) !== 0o700) {
-      throw makeCodedError('untrusted_runtime_dir', `Runtime directory ${runtimeDir} must have mode 0700`);
-    }
-    runtimeDirExists = true;
-  } catch (err) {
-    if (err.code !== 'ENOENT') throw err;
-  }
-
   const applyChown = process.getuid?.() === 0;
-
-  // 4. Create root-owned 0755 directories
+  // The lock lives in the trusted root-owned etc dir, so create and verify that chain first.
   ensureRootDir(cleanPrefix, { expectedRootUid, applyChown });
-  ensureRootDir(destBinDir, { expectedRootUid, applyChown });
-  ensureRootDir(path.join(cleanPrefix, 'lib'), { expectedRootUid, applyChown });
-  ensureRootDir(destLibDir, { expectedRootUid, applyChown });
   ensureRootDir(path.join(cleanPrefix, 'etc'), { expectedRootUid, applyChown });
   ensureRootDir(destEtcDir, { expectedRootUid, applyChown });
-  ensureRootDir(cleanPlistDir, { expectedRootUid, applyChown });
-  if (cleanSeatbeltOut) {
-    ensureRootDir(path.dirname(cleanSeatbeltOut), { expectedRootUid, applyChown });
-  }
 
-  // 5. Install runtime code with pinned #!<resolvedNodeBin> shebang
-  if (!sourceEntryPath) {
-    throw makeCodedError('install_error', 'sourceEntryPath is required for installation');
-  }
-  const realSource = fs.realpathSync(sourceEntryPath);
-  if (isBundledSource) {
-    const bundledCode = rewriteShebang(fs.readFileSync(realSource, 'utf8'), resolvedNodeBin);
-    atomicWriteRootFile(destEntryPath, bundledCode, { mode: 0o755, expectedRootUid, applyChown });
-  } else {
-    const srcRoot = path.basename(path.dirname(realSource)) === 'bin'
-      ? path.dirname(path.dirname(realSource))
-      : path.dirname(realSource);
-    copyUnbundledTree(srcRoot, destLibDir, { nodeBin: resolvedNodeBin, expectedRootUid, applyChown });
-  }
-
-  // 6. Write hardened.json marker, hosts.json, agent-sandbox.sb, and LaunchAgent plist atomically
-  const markerObj = {
-    hardened: true,
-    version: SAP_VERSION,
-    prefix: cleanPrefix,
-    configPath: destHostsPath,
-    socketPath,
-    targetUser: target.username,
-    targetUid: target.uid,
-    nodeBin: resolvedNodeBin,
-    plistPath: destPlistPath,
-    label: HARDENED_LAUNCHD_LABEL,
-  };
-  atomicWriteRootFile(destMarkerPath, JSON.stringify(markerObj, null, 2) + '\n', {
-    mode: 0o644,
-    expectedRootUid,
-    applyChown,
-  });
-  atomicWriteRootFile(destHostsPath, rawConfigText, { mode: 0o644, expectedRootUid, applyChown });
-  atomicWriteRootFile(destSbPath, seatbeltProfile, { mode: 0o644, expectedRootUid, applyChown });
-  if (cleanSeatbeltOut && cleanSeatbeltOut !== destSbPath) {
-    atomicWriteRootFile(cleanSeatbeltOut, seatbeltProfile, { mode: 0o644, expectedRootUid, applyChown });
-  }
-  atomicWriteRootFile(destPlistPath, plistXml, { mode: 0o644, expectedRootUid, applyChown });
-
-  // 7. Atomic <prefix>/bin/sap relative symlink
-  atomicReplaceSymlink(destSymlinkPath, relativeBinTarget, { expectedRootUid, applyChown });
-
-  // 8. Prepare per-user runtime directory (0700) using O_DIRECTORY | O_NOFOLLOW + fchown/fchmod
-  if (!runtimeDirExists) {
-    fs.mkdirSync(runtimeDir, { mode: 0o700 });
-    fchownChmodDirNoFollow(runtimeDir, { mode: 0o700, uid: target.uid, gid: target.gid, applyChown });
-  }
-
-  // 9. launchctl activation
-  const runLaunchctl = launchctlImpl || ((args) => defaultLaunchctlRunner(args, { strictRoot: true, expectedRootUid }));
-  let launchdStatus = 'installed_pending_login';
-  const domain = `gui/${target.uid}`;
-  const printRes = runLaunchctl(['print', domain]);
-  if (printRes.status === 0) {
-    try { runLaunchctl(['bootout', domain, destPlistPath]); } catch {}
-    const bootRes = runLaunchctl(['bootstrap', domain, destPlistPath]);
-    if (bootRes.status !== 0) {
-      throw makeCodedError('launchd_error', `launchctl bootstrap failed: ${bootRes.stderr || bootRes.stdout}`);
+  // Serialize concurrent root-side applies; everything read before the lock is re-checked under it.
+  const installLock = acquireRootInstallLock(destEtcDir);
+  try {
+    if (expectBaseHash) assertExpectedBase(destHostsPath, expectBaseHash, { expectedRootUid, platform });
+    if (resolvedConfigSource === destHostsPath) {
+      // Reinstall without --config replays the active root config: it must not have changed since it was read.
+      const current = sha256Hex(Buffer.from(readSourceConfigNoFollow(destHostsPath), 'utf8'));
+      if (current !== installedConfigHash) {
+        throw makeCodedError('config_changed', `${destHostsPath} changed during install; nothing was written`, {
+          remediation: 'Re-run the install command',
+        });
+      }
     }
-    const kickRes = runLaunchctl(['kickstart', '-k', `${domain}/${HARDENED_LAUNCHD_LABEL}`]);
-    if (kickRes.status !== 0) {
-      throw makeCodedError('launchd_error', `launchctl kickstart failed: ${kickRes.stderr || kickRes.stdout}`);
-    }
-    const deadline = Date.now() + 5000;
-    let healthy = null;
-    while (Date.now() < deadline) {
-      healthy = await probeHealthImpl(socketPath, 500);
-      if (healthy?.ok && healthy.hardened === true) break;
-      await new Promise((r) => setTimeout(r, 100));
-    }
-    if (!healthy?.ok || healthy.hardened !== true) {
-      throw makeCodedError('daemon_unhealthy', `Hardened daemon did not become healthy at ${socketPath}`);
-    }
-    launchdStatus = 'active';
-  }
 
-  return {
-    ok: true,
-    dryRun: false,
-    prefix: cleanPrefix,
-    targetUser: target.username,
-    targetUid: target.uid,
-    paths,
-    launchdStatus,
-  };
+    // Validate existing runtimeDir BEFORE writing anything else
+    let runtimeDirExists = false;
+    try {
+      const rtStat = fs.lstatSync(runtimeDir);
+      if (rtStat.isSymbolicLink() || !rtStat.isDirectory()) {
+        throw makeCodedError('symlink_detected', `Target runtime directory must not be a symlink: ${runtimeDir}`);
+      }
+      if (rtStat.uid !== target.uid) {
+        throw makeCodedError('untrusted_runtime_dir', `Runtime directory ${runtimeDir} is not owned by uid ${target.uid}`);
+      }
+      if ((rtStat.mode & 0o777) !== 0o700) {
+        throw makeCodedError('untrusted_runtime_dir', `Runtime directory ${runtimeDir} must have mode 0700`);
+      }
+      runtimeDirExists = true;
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
+
+    // 4. Create root-owned 0755 directories
+    ensureRootDir(cleanPrefix, { expectedRootUid, applyChown });
+    ensureRootDir(destBinDir, { expectedRootUid, applyChown });
+    ensureRootDir(path.join(cleanPrefix, 'lib'), { expectedRootUid, applyChown });
+    ensureRootDir(destLibDir, { expectedRootUid, applyChown });
+    ensureRootDir(path.join(cleanPrefix, 'etc'), { expectedRootUid, applyChown });
+    ensureRootDir(destEtcDir, { expectedRootUid, applyChown });
+    ensureRootDir(cleanPlistDir, { expectedRootUid, applyChown });
+    if (cleanSeatbeltOut) {
+      ensureRootDir(path.dirname(cleanSeatbeltOut), { expectedRootUid, applyChown });
+    }
+
+    // 5. Install runtime code with pinned #!<resolvedNodeBin> shebang
+    if (!sourceEntryPath) {
+      throw makeCodedError('install_error', 'sourceEntryPath is required for installation');
+    }
+    const realSource = fs.realpathSync(sourceEntryPath);
+    if (isBundledSource) {
+      const bundledCode = rewriteShebang(fs.readFileSync(realSource, 'utf8'), resolvedNodeBin);
+      atomicWriteRootFile(destEntryPath, bundledCode, { mode: 0o755, expectedRootUid, applyChown });
+    } else {
+      const srcRoot = path.basename(path.dirname(realSource)) === 'bin'
+        ? path.dirname(path.dirname(realSource))
+        : path.dirname(realSource);
+      copyUnbundledTree(srcRoot, destLibDir, { nodeBin: resolvedNodeBin, expectedRootUid, applyChown });
+    }
+
+    // 6. Write hardened.json marker, hosts.json, agent-sandbox.sb, and LaunchAgent plist atomically
+    const markerObj = {
+      hardened: true,
+      version: SAP_VERSION,
+      prefix: cleanPrefix,
+      configPath: destHostsPath,
+      socketPath,
+      targetUser: target.username,
+      targetUid: target.uid,
+      nodeBin: resolvedNodeBin,
+      plistPath: destPlistPath,
+      label: HARDENED_LAUNCHD_LABEL,
+    };
+    atomicWriteRootFile(destMarkerPath, JSON.stringify(markerObj, null, 2) + '\n', {
+      mode: 0o644,
+      expectedRootUid,
+      applyChown,
+    });
+    atomicWriteRootFile(destHostsPath, rawConfigText, { mode: 0o644, expectedRootUid, applyChown });
+    atomicWriteRootFile(destSbPath, seatbeltProfile, { mode: 0o644, expectedRootUid, applyChown });
+    if (cleanSeatbeltOut && cleanSeatbeltOut !== destSbPath) {
+      atomicWriteRootFile(cleanSeatbeltOut, seatbeltProfile, { mode: 0o644, expectedRootUid, applyChown });
+    }
+    atomicWriteRootFile(destPlistPath, plistXml, { mode: 0o644, expectedRootUid, applyChown });
+
+    // 7. Atomic <prefix>/bin/sap relative symlink
+    atomicReplaceSymlink(destSymlinkPath, relativeBinTarget, { expectedRootUid, applyChown });
+
+    // 8. Prepare per-user runtime directory (0700) using O_DIRECTORY | O_NOFOLLOW + fchown/fchmod
+    if (!runtimeDirExists) {
+      fs.mkdirSync(runtimeDir, { mode: 0o700 });
+      fchownChmodDirNoFollow(runtimeDir, { mode: 0o700, uid: target.uid, gid: target.gid, applyChown });
+    }
+
+    // 9. launchctl activation
+    const runLaunchctl = launchctlImpl || ((args) => defaultLaunchctlRunner(args, { strictRoot: true, expectedRootUid }));
+    let launchdStatus = 'installed_pending_login';
+    let activeConfigHash = null;
+    const domain = `gui/${target.uid}`;
+    const printRes = runLaunchctl(['print', domain]);
+    if (printRes.status === 0) {
+      try { runLaunchctl(['bootout', domain, destPlistPath]); } catch {}
+      const bootRes = runLaunchctl(['bootstrap', domain, destPlistPath]);
+      if (bootRes.status !== 0) {
+        throw makeCodedError('launchd_error', `launchctl bootstrap failed: ${bootRes.stderr || bootRes.stdout}`);
+      }
+      const kickRes = runLaunchctl(['kickstart', '-k', `${domain}/${HARDENED_LAUNCHD_LABEL}`]);
+      if (kickRes.status !== 0) {
+        throw makeCodedError('launchd_error', `launchctl kickstart failed: ${kickRes.stderr || kickRes.stdout}`);
+      }
+      const deadline = Date.now() + 5000;
+      let healthy = null;
+      let lastHealthy = null;
+      while (Date.now() < deadline) {
+        healthy = await probeHealthImpl(socketPath, 500);
+        if (healthy?.ok && healthy.hardened === true) {
+          lastHealthy = healthy;
+          // Keep polling while a previous daemon instance may still be answering with the old config
+          if (healthy.configHash === installedConfigHash) break;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      if (!lastHealthy) {
+        throw makeCodedError('daemon_unhealthy', `Hardened daemon did not become healthy at ${socketPath}`);
+      }
+      activeConfigHash = typeof lastHealthy.configHash === 'string' ? lastHealthy.configHash : null;
+      if (activeConfigHash !== installedConfigHash) {
+        throw Object.assign(
+          makeCodedError(
+            'config_not_active',
+            `hosts.json was written but the daemon is not serving it (daemon configHash ${activeConfigHash ?? 'unknown'}, installed ${installedConfigHash})`,
+            { remediation: `Run: launchctl kickstart -k gui/${target.uid}/${HARDENED_LAUNCHD_LABEL} and then sap doctor` },
+          ),
+          { configHash: installedConfigHash, activeConfigHash },
+        );
+      }
+      launchdStatus = 'active';
+    }
+
+    return {
+      ok: true,
+      dryRun: false,
+      prefix: cleanPrefix,
+      targetUser: target.username,
+      targetUid: target.uid,
+      paths,
+      launchdStatus,
+      configHash: installedConfigHash,
+      ...(baseHash ? { baseHash } : {}),
+      activeConfigHash,
+      configActive: activeConfigHash === null ? null : true,
+      warnings,
+    };
+  } finally {
+    installLock.release();
+  }
 }
 
 export async function uninstallHardened({

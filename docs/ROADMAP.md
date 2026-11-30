@@ -148,3 +148,15 @@ To keep the security core small, auditable, and empirically verified (~2,300 LOC
   - `auth.type: "cookie"` (`login` POST config in `json` or `form` format, same-origin `login.url`, `extraParams`, `headers`, `successStatuses`, `requiredCookies`) with unconditional vault-origin verification, 2-tier singleflight session locking, `401` re-auth, and `>= 8`-byte session cookie enforcement.
   - Host-only in-memory cookie jar partitioned strictly by `${bindingId}\0${origin}` (`res.headers.getSetCookie()`, mandatory `Secure`, duplicate-attribute and case-insensitive `__Host-`/`__Secure-` checks, no `Domain` widening, RFC 6265 §5.1.4 slash-boundary `Path` matching, `hasValidSession()` mid-TTL re-login, `secretTtlSeconds` ceiling, and `4096B` / `32`-cookie / `8192B` caps) plus multi-encoding scrubbing of active/retired/rejected `Set-Cookie` values, `name=value` composites, and login-response JSON tokens.
   - Opt-in `policy.redirects` (`mode: "same-origin"`, `maxHops: 1..5`) with grammar-first `Location` parsing, pre-seeded loop detection, RFC 9110 `301`/`302`/`303`/`307`/`308` transitions (blocking `PUT`/`PATCH`/`DELETE` replay on `301`/`302`), full per-hop RFC 3986 + `policy` + GraphQL + `confirm: "dialog"` cache validation, and fail-closed cross-origin `upstream_redirect` handling (`test/v05-hardened.test.mjs`, `test/v05-cookies.test.mjs`).
+
+---
+
+## Phase 6: `v0.6` — Plugin Binding Fragments, Provider-Neutral Secret Mappings, & `sap setup` (`ADR-0009`)
+**Goal:** Consumer plugins ship reviewable binding fragments that a human installs and upgrades with `sap setup`, while per-user secret mappings live in a provider-neutral `secrets` section that survives upgrades. Clean `hosts.json` schema break.
+
+### Deliverables
+- [x] **Schema (`src/proxy/config.mjs`):** top-level `secrets` (`{ provider?, ttlSeconds?, ref }`, `ref` passed verbatim to the provider) and `plugins` ownership records; fail-closed rejection of inline `secret`/`secretTtlSeconds`; `secret_mapping_missing` (fail) / `secret_mapping_orphaned` (warn).
+- [x] **Provider contract (`src/proxy/providers/`):** static, I/O-free `setup` descriptor (`itemLabel`, `fields` with `required`/`hintable`).
+- [x] **`sap setup` (`src/cli/`):** strict fragment validation, TTY-only flow, provider-driven prompts, credential-use remap detection, complete semantic diff with escalation highlighting and control-character neutralisation, all-or-nothing locked commit with base-hash recheck, `--as` (single-binding fragments), `--remove`, OAuth `sap login` and `-b` guidance.
+- [x] **Hardened apply (`src/cli/install.mjs`):** `--expect-base` / `--expect-config <sha256>` guards, root-side apply lock, and post-apply daemon `configHash` verification (fails with `config_not_active`).
+- [x] **Diagnostics & docs:** `doctor` plugin/mapping/`config_not_active` reporting; `docs/EMBEDDING.md` §4 rewritten around fragments and `sap setup`; `hosts.example.json` migrated.

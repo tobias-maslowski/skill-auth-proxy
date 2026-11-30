@@ -28,6 +28,7 @@ import {
   uninstallHardened,
 } from '../src/cli/install.mjs';
 import { runLogin } from '../src/cli/login.mjs';
+import { runSetup } from '../src/cli/setup.mjs';
 
 const HTTP_VERBS = new Set(['get', 'head', 'post', 'put', 'patch', 'delete']);
 const CONTROL_COMMANDS = new Set(['doctor', 'status', 'stop', 'restart', 'unlock', 'version']);
@@ -213,7 +214,8 @@ async function main() {
     process.stderr.write(
       'Usage: sap [--socket <path>] [-b <binding>] <get|head|post|put|patch|delete> <https://host/path> [-H "Key: Val"] [-d <body|@->] [--json <json>]\n' +
         '       sap [--socket <path>] login [--device | --no-browser] <binding>\n' +
-        '       sap install --hardened [--config <path>] [--prefix <absPath>] [--plist-dir <absPath>] [--seatbelt-out <path>] [--user <username>] [--dry-run]\n' +
+        '       sap setup <fragment.json> [--as <bindingId>] | sap setup --remove <pluginId>\n' +
+        '       sap install --hardened [--config <path> [--expect-base <sha256>] [--expect-config <sha256>]] [--prefix <absPath>] [--plist-dir <absPath>] [--seatbelt-out <path>] [--user <username>] [--dry-run]\n' +
         '       sap uninstall --hardened [--prefix <absPath>] [--plist-dir <absPath>] [--user <username>] [--purge-config] [--dry-run]\n' +
         '       sap [--socket <path>] <unlock [--all | binding...]|doctor [--hardened] [--prefix <absPath>] [--vault] [--probe] [binding...]|status|stop|restart|version>\n',
     );
@@ -237,6 +239,8 @@ async function main() {
     let prefix = DEFAULT_HARDENED_PREFIX;
     let plistDir = DEFAULT_PLIST_DIR;
     let configSourcePath = null;
+    let expectBaseHash = null;
+    let expectConfigHash = null;
     let seatbeltOut = null;
     let user = null;
     const seen = new Set();
@@ -258,7 +262,7 @@ async function main() {
         seen.add(a);
         purgeConfig = true;
         i++;
-      } else if (a === '--prefix' || a === '--plist-dir' || a === '--user' || (cmd === 'install' && (a === '--config' || a === '--seatbelt-out'))) {
+      } else if (a === '--prefix' || a === '--plist-dir' || a === '--user' || (cmd === 'install' && (a === '--config' || a === '--seatbelt-out' || a === '--expect-base' || a === '--expect-config'))) {
         if (seen.has(a)) return exitErr({ error: 'invalid_argument', reason: `Duplicate ${a} flag` }, 2);
         if (i + 1 >= argv.length || !argv[i + 1]) {
           return exitErr({ error: 'invalid_argument', reason: `${a} requires a non-empty value` }, 2);
@@ -269,6 +273,8 @@ async function main() {
         else if (a === '--plist-dir') plistDir = assertSafeHardenedPath(val, '--plist-dir');
         else if (a === '--seatbelt-out') seatbeltOut = assertSafeHardenedPath(val, '--seatbelt-out');
         else if (a === '--config') configSourcePath = val;
+        else if (a === '--expect-base') expectBaseHash = val;
+        else if (a === '--expect-config') expectConfigHash = val;
         else if (a === '--user') {
           if (!USERNAME_RE.test(val) || val === 'root') {
             return exitErr({ error: 'invalid_argument', reason: `Invalid --user value: ${val}` }, 2);
@@ -290,6 +296,8 @@ async function main() {
           prefix,
           plistDir,
           configSourcePath,
+          expectBaseHash,
+          expectConfigHash,
           seatbeltOut,
           user,
           dryRun,
@@ -303,6 +311,57 @@ async function main() {
           dryRun,
         });
     return writeAndExit(process.stdout, JSON.stringify(result, null, 2) + '\n', 0);
+  }
+
+  if (cmd === 'setup') {
+    if (binding !== null || hadLeadingSocket) {
+      return exitErr({ error: 'invalid_argument', reason: '-b/--binding and --socket are not valid for "setup"' }, 2);
+    }
+    let fragmentPath = null;
+    let asId = null;
+    let removePlugin = null;
+    while (i < argv.length) {
+      const a = argv[i];
+      if (a === '--as' || a === '--remove') {
+        if ((a === '--as' ? asId : removePlugin) !== null) {
+          return exitErr({ error: 'invalid_argument', reason: `Duplicate ${a} flag` }, 2);
+        }
+        const val = argv[i + 1];
+        if (i + 1 >= argv.length || !BINDING_ID_RE.test(val)) {
+          return exitErr({ error: 'invalid_argument', reason: `${a} requires an ID matching ${BINDING_ID_RE}` }, 2);
+        }
+        if (a === '--as') asId = val;
+        else removePlugin = val;
+        i += 2;
+      } else if (a.startsWith('-') || fragmentPath !== null) {
+        return exitErr({ error: 'invalid_argument', reason: `Unexpected argument for setup: ${a}` }, 2);
+      } else {
+        fragmentPath = a;
+        i++;
+      }
+    }
+    try {
+      const result = await runSetup({
+        fragmentPath,
+        asId,
+        removePlugin,
+        hardened: Boolean(defaults.hardened),
+        hardenedConfigPath: defaults.hardened ? defaults.configPath : null,
+        hardenedInstall: hardenedMeta
+          ? { prefix: hardenedMeta.prefix, plistDir: typeof hardenedMeta.plistPath === 'string' ? path.dirname(hardenedMeta.plistPath) : DEFAULT_PLIST_DIR }
+          : null,
+        defaultHardenedMarkerPath: path.join(DEFAULT_HARDENED_PREFIX, 'lib/skill-auth-proxy/hardened.json'),
+        userConfigPath: baseDefaults.configPath,
+      });
+      return writeAndExit(process.stdout, JSON.stringify(result, null, 2) + '\n', 0);
+    } catch (err) {
+      const code = err.code === 'setup_cancelled' ? 130 : err.code === 'invalid_argument' || err.code === 'setup_requires_tty' ? 2 : 1;
+      return exitErr({
+        error: typeof err.code === 'string' && /^[a-z_]+$/.test(err.code) ? err.code : 'setup_failed',
+        reason: err.message,
+        ...(err.remediation ? { remediation: err.remediation } : {}),
+      }, code);
+    }
   }
 
   if (CONTROL_COMMANDS.has(cmd)) {

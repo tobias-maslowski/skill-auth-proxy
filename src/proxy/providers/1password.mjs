@@ -7,7 +7,7 @@ const OP_BIN = 'op';
 const OP_TIMEOUT_MS = 45_000;
 const MIN_OP_WRITE_VERSION = '2.23.0';
 const ALLOWED_PROVIDER_KEYS = new Set(['account']);
-const ALLOWED_SECRET_KEYS = new Set(['provider', 'account', 'vault', 'itemId']);
+const ALLOWED_SECRET_KEYS = new Set(['account', 'vault', 'itemId']);
 
 function classifyOpError(err, stderr) {
   if (err.code === 'ABORT_ERR' || err.killed || err.signal === 'SIGTERM') {
@@ -179,6 +179,16 @@ export function normalizeOpItem(rawItem) {
 export const onePasswordProvider = Object.freeze({
   id: '1password',
   mayPromptUser: true,
+
+  // Static, I/O-free descriptor consumed by `sap setup` (ADR-0009 §3). Keys must match validateSecretConfig().
+  setup: Object.freeze({
+    itemLabel: '1Password item',
+    fields: Object.freeze([
+      Object.freeze({ key: 'account', label: '1Password account (sign-in address or ID)', required: false, hintable: true }),
+      Object.freeze({ key: 'vault', label: 'Vault name or ID', required: true, hintable: false }),
+      Object.freeze({ key: 'itemId', label: 'Item name or ID', required: true, hintable: false }),
+    ]),
+  }),
 
   validateProviderConfig(rawCfg, label = 'providers.1password') {
     assertPlainObject(rawCfg, label);
