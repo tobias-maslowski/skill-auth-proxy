@@ -2,6 +2,52 @@
 
 `skill-auth-proxy` (`sap`) is a standalone, zero-dependency Node.js CLI and Unix Domain Socket (UDS) authentication daemon. Consumer plugins (such as an internal company skill suite) do **not** need users to install `skill-auth-proxy` as a second plugin—instead, vendor the single-file `dist/sap.mjs` bundle directly inside your plugin.
 
+> **Agents:** when asked to onboard a plugin to `sap`, work through [§0](#0-onboarding-checklist-for-agents) top to bottom inside the plugin repository. §1–§6 are the reference for each step.
+
+---
+
+## 0. Onboarding Checklist (for Agents)
+
+> [!IMPORTANT]
+> **Human-only boundary.** Only edit files in the plugin repository. Never run `sap setup`, `sap login`, or `sap install`. Never edit `hosts.json`, run `op`, or read, print, or ask for secrets. Never put secret values or vault, item, or account references into the plugin. Those steps belong to the user; list them in the hand-off (step 9).
+
+1. **Inventory credentialed calls.** Search skills, scripts, and MCP configs for `Authorization`, `Bearer`, `curl -u`, custom token headers, `op run`, `op read`, `op://`, credential wrappers (e.g. `creds-run.sh`), and `*_TOKEN`/`*_API_KEY`/`*_PASSWORD`/`*_SECRET` env vars. For each call, record the origin, auth scheme, HTTP methods, path patterns, and whether it writes or uses GraphQL.
+2. **Check fit.** Migrate only calls to `https://` origins whose auth is `bearer`, `basic`, `header`, `oauth`, or `cookie`. For MCP servers, first decide whether to migrate at all ([§7](#7-replacing-mcp-servers-with-sap-skills)); by default, migrate only local servers that hold credentials. Leave everything else (mTLS, signed requests, non-HTTP CLIs, MCP servers kept or failing §7) unchanged, and list it as *not migrated* in the hand-off.
+3. **Vendor the runtime** ([§1](#1-build--vendor-the-single-file-runtime)) and **add the wrapper** ([§2](#2-add-a-plugin-anchored-wrapper-scriptssap)). Both must be mode `0755`, and the vendored version must be `>= 0.7.0` (needed for `sap ready` and `csrf`). Do not add `bin.sap` to `plugin.json`.
+4. **Write `config/sap-fragment.json`** ([§4](#4-ship-a-binding-fragment--authmd-v06-adr-0009)):
+   - Use one binding per origin and credential, with binding IDs prefixed by the plugin ID.
+   - Apply least privilege: `allow` only the methods and paths from step 1. Prefer allow-lists to `deny` rules: servers may map other URL forms (selectors, extensions, aliases) to a denied resource.
+   - Add `"confirm": "dialog"` on write rules.
+   - Use `policy.graphql` for GraphQL endpoints (see `hosts.example.json`).
+   - If writes need an anti-CSRF token, add a `csrf` block ([§4](#4-ship-a-binding-fragment--authmd-v06-adr-0009)) instead of fetching the token in the skill.
+   - In `hints`, describe a **dedicated, least-privilege credential** whose server-side permissions match the policy (not an admin account), plus its scopes. `sap` limits which requests are sent, not what the server lets the credential do: targets the server reads from the body or query values (e.g. batch endpoints, `?path=`, GraphQL variables) are outside the policy ([ADR-0012](adr/0012-credential-scoped-authority-and-request-review.md)).
+   - Never include `secret`, `secrets`, `ttlSeconds`, or provider item references.
+5. **Rewrite the calls:**
+
+   | Before | After |
+   | :--- | :--- |
+   | `curl -sf -H "Authorization: Bearer $TOKEN" https://api.example.com/v1/items` | `"${PLUGIN_ROOT}/scripts/sap" get 'https://api.example.com/v1/items' \| jq -e .` |
+   | `curl -X POST -H 'Content-Type: application/json' -d '{"a":1}' <url>` | `"${PLUGIN_ROOT}/scripts/sap" post '<url>' --json '{"a":1}'` |
+   | `curl -X PUT --data-binary @file <url>` | `"${PLUGIN_ROOT}/scripts/sap" put '<url>' -d @- < file` |
+   | `op run -- <cmd>` / `creds-run.sh <cmd>` | Drop the wrapper; call `sap` directly |
+   | Several credentials for one origin | `"${PLUGIN_ROOT}/scripts/sap" -b <bindingId> get '<url>'` |
+
+   Single-quote URLs. Never pass `Authorization`, `Cookie`, or `X-SAP-*` headers (`sap` rejects them). Use `-H` only for non-auth headers.
+6. **Add the [§6](#6-skillmd-snippet-calling-apis-with-sap) block** to every `SKILL.md` that calls `sap`.
+7. **Write `AUTH.md`** from the [§4](#4-ship-a-binding-fragment--authmd-v06-adr-0009) template. Remove obsolete token env vars, credential setup scripts, and `op run` instructions.
+8. **Verify** (agent-runnable):
+   - Repeating the step 1 search finds no leftovers in migrated skills or scripts.
+   - `"${PLUGIN_ROOT}/scripts/sap" version` prints `{"version":"0.7.x",...}`.
+   - `config/sap-fragment.json` parses as JSON and contains no secret keys.
+9. **Hand off to the user.** Report what was migrated and what was not. Then give them the exact commands from the `AUTH.md` template to run themselves in a terminal:
+   - `scripts/sap setup <abs path>/config/sap-fragment.json`
+   - add the printed `sap_allowed_origin` field to each vault item
+   - `sap login <binding>` for OAuth bindings
+   - `sap doctor --vault <binding>` (plus `sap doctor --probe <binding>` for bindings with `csrf`)
+   - a smoke-test call
+
+   `sap setup` is the authoritative fragment validator. If it rejects the fragment, ask the user to paste the error (it contains no secrets) and fix the fragment.
+
 ---
 
 ## 1. Build & Vendor the Single-File Runtime
@@ -127,6 +173,17 @@ Plugins no longer ask users to hand-merge JSON. Ship a **binding fragment** (plu
 
 `hints` are display-only text; `providerHints` may only suggest fields a provider marks as `hintable` (for 1Password: `account`); `sap setup` asks the user to accept each suggestion explicitly.
 
+**Anti-CSRF tokens (`v0.7+`, [ADR-0011](adr/0011-anti-csrf-token-injection.md)).** A fragment binding may carry a `csrf` block. The daemon fetches the token after policy and confirmation, injects it on write methods, and scrubs it, so the agent never sees it. Minimal AEM example (basic or cookie auth):
+
+```json
+"csrf": {
+  "source": { "type": "json", "path": "/libs/granite/csrf/token.json", "pointer": "/token" },
+  "header": "CSRF-Token"
+}
+```
+
+`source.type` is `json` (`path` + RFC 6901 `pointer`), `header` (`path` + response header `name`), or `cookie` (jar cookie `name`; requires `auth.type: "cookie"`, see `hosts.example.json`); `json`/`header` sources may add static non-secret `source.headers`. Optional: `methods` (default all of `POST`/`PUT`/`PATCH`/`DELETE`), `ttlSeconds` (`30`–`3600`, default `300`), `refreshOnStatus` (subset of `400`/`403`/`419`, default `[403]`). `header` must not be an auth, forbidden, baseline, or `policy.allowHeaders` header. Callers can no longer set that header, and a `json` token `path` is `policy_denied` to callers. `sap setup` shows an added `csrf` block, or a changed `source`/`header`, as an escalation.
+
 ````markdown
 ## Authentication Setup
 
@@ -137,6 +194,8 @@ This plugin uses `sap` (bundled in `vendor/sap.mjs`, system Node >= 22.14 requir
 ./scripts/sap setup "$PLUGIN_DIR/config/sap-fragment.json"
 ```
 Review the shown policy, enter your vault/item when asked, and confirm. Re-run the same command after plugin updates; your item mapping is kept unless the origin or auth changed. Remove with `./scripts/sap setup --remove acme`.
+
+Map a dedicated credential with only the server-side permissions described in the hints, not an admin account: `sap` limits which requests are sent, not what the server lets the credential do.
 
 ### 2. Bind the vault item to its origin
 `sap setup` prints the exact `sap_allowed_origin` value; add it as a custom text field on the item.
@@ -157,3 +216,81 @@ In the Hardened Profile, run `/usr/local/bin/sap setup ...` instead of the vendo
 
 - **Standard Profile (`v0.1.x`):** Ensure your consumer plugin is installed in a user-owned, non-workspace-writable directory (outside `$PWD`).
 - **Hardened Profile (`v0.5`):** When root-owned `/usr/local/bin/sap` is installed on the host, the wrapper in §2 automatically delegates to it with zero changes to your skills.
+
+---
+
+## 6. `SKILL.md` Snippet: Calling APIs with `sap`
+
+Paste this block (adjusting the plugin ID) into every skill that calls `sap`. It gives the agent the runtime contract at the moment it needs it:
+
+````markdown
+## Calling APIs
+Call APIs only through `"${PLUGIN_ROOT}/scripts/sap" [-b <bindingId>] <get|head|post|put|patch|delete> '<https URL>' [-H 'Key: Val'] [--json '<json>' | -d @-]` and pipe JSON output to `jq -e`. `sap` injects credentials. Never add `Authorization`/`Cookie` headers, read tokens, or run `op`.
+
+Before a multi-step workflow, run `"${PLUGIN_ROOT}/scripts/sap" [-b <bindingId>] ready '<https origin>'` once per origin. If it fails, stop and give the user its `remediation`. `"state":"cold"` is fine; a biometric prompt may follow. Do not run `ready` before every request.
+
+On failure, `sap` writes nothing to stdout and prints `{"error","reason","remediation"}` JSON to stderr:
+- `host_not_configured`, `unknown_binding`, `auth_required`, `origin_mismatch`, `vault_*`, `daemon_upgrade_required`: setup is needed. Stop and show the user the `remediation` and `AUTH.md`. Never run `sap setup`/`sap login` or edit config yourself.
+- `ambiguous_binding`: retry with `-b <bindingId>` (one of `acme-*`).
+- `policy_denied`: this plugin does not permit the call. Do not work around it.
+- `confirmation_denied`, `confirmation_timeout`: the user declined or ignored the write dialog. Do not retry unless asked.
+- `csrf_fetch_failed`, `csrf_token_missing`, `csrf_token_invalid`: the proxy could not obtain the anti-CSRF token. Usually the write was not sent; but if the `reason` says the original request was already sent and rejected (a token refresh after an upstream rejection), the write may have reached the API, so do not blindly retry. Show the user the `remediation`; never fetch or pass the token yourself.
+- `upstream_http_error`, `upstream_redirect`: the API's own response. Handle it like a normal HTTP error.
+````
+
+---
+
+## 7. Replacing MCP Servers with `sap` Skills
+
+An MCP server that only wraps a remote HTTPS API can be replaced by a `SKILL.md` that calls the API through `sap`. Types move into per-operation reference files that the agent loads only when needed. `sap` itself stays untyped: it enforces origin, auth, and policy, while the upstream API validates payloads.
+
+### 7.1 Should You Migrate?
+
+Migration is a trade, not an upgrade. You give up typed tool calls and vendor maintenance; in return you gain credential isolation and policy. Decide per server:
+
+| Migrate | Keep the MCP server |
+| :--- | :--- |
+| **Local (`stdio`) server holding credentials** in env vars, config, or a wrapper the agent's shell can reach (the main case) | **Vendor-hosted remote server with OAuth**: it already keeps tokens out of the shell, and the vendor maintains it |
+| You need path-level `allow`/`deny`, write-confirmation dialogs, or to restrict it to a few operations | Rich or heavily used tools where typed calls and server-side multi-step logic make the agent more reliable |
+| Thin, rarely used server whose process, startup, and auth upkeep outweigh its value | The client already loads tools on demand and the server holds no local secrets |
+
+If the "keep" column applies, stop here and list the server as *kept (by choice)* in the hand-off.
+
+### 7.2 Fit Checklist
+
+Migrate a server only if **every** item holds; otherwise keep it and list it as *not migrated*.
+
+1. **Remote HTTPS API only.** Every tool maps to calls against a remote API. Tools that drive local state (browser automation, local files, IDE, desktop apps) cannot move.
+2. **Fixed `https://` origins**, known when the fragment is written. Hosts chosen at runtime, or plain `http://`, are not supported. Use one binding per environment (e.g. `acme-aem-uat`, `acme-aem-prod`).
+3. **Supported auth:** `bearer`, `basic`, `header`, `oauth` (2.1 + PKCE / device grant), or `cookie` (declarative login). Request signing (AWS SigV4, HMAC), mTLS, and client-minted JWTs are not supported. Writes that need an anti-CSRF token use a binding `csrf` block (§4, `v0.7+`, [ADR-0011](adr/0011-anti-csrf-token-injection.md)) with a `json`, `header`, or `cookie` source; HTML-embedded and per-response rotating tokens are not supported. Whether a server enforces one depends on its configuration (e.g. AEM author UAT accepted basic-auth writes without `CSRF-Token`), so verify with one sandbox write.
+4. **Thin tools.** Each tool is one or a few HTTP calls, and any orchestration (pagination, chaining IDs) fits in skill instructions plus `jq`. Tools with heavy client-side logic stay MCP.
+5. **Plain request/response.** No SSE, streaming, or WebSockets. Bodies fit `maxRequestBodyBytes` (default 2 MiB) and `maxResponseBodyBytes` (default 10 MiB).
+6. **Accepted paths.** No path segment contains an encoded `/`, `\`, `;`, or `%`, or is `.`/`..`; e.g. GitLab `projects/group%2Fproject` must use the numeric project ID. Auth or override query keys are blocked.
+7. **Same-origin redirects only** (opt in with `policy.redirects`). Cross-origin redirects (e.g. to pre-signed storage URLs) fail with `upstream_redirect`.
+8. **Policy-expressible.** Reads and writes map to `policy.allow` method + path rules, with `confirm` on writes. For GraphQL, use `policy.graphql` (`allowOperations`, `allowMutations`, `trustedDocuments`). If tools take target paths or IDs in the body or query values (e.g. AEM Sling POST `:applyTo`, QueryBuilder `path=`), the policy cannot confine them: require a least-privilege credential and keep `confirmTtlSeconds: 0` on those write rules ([ADR-0012](adr/0012-credential-scoped-authority-and-request-review.md)).
+
+### 7.3 Migration Steps
+
+1. **List the server's tools.** For each tool, record the HTTP method, path template, query parameters, body shape, and response fields used, taken from the server's source or the API's OpenAPI/GraphQL schema. Drop tools that are unused or fail §7.2.
+2. **Write the fragment** (§4) with `allow` rules covering exactly the listed operations.
+3. **Write one reference file per operation**, e.g. `skills/<name>/references/<operation>.md`:
+
+   ````markdown
+   # updatePageProperty
+   `POST https://author.example.com/content/<site>/<page>/jcr:content` (write, confirm dialog)
+
+   | Param | In | Type | Required | Notes |
+   | :--- | :--- | :--- | :--- | :--- |
+   | `site`, `page` | path | string | yes | No `/`, `;`, `%` in a segment |
+   | `jcr:title` | body (form) | string | no | |
+
+   ```bash
+   "${PLUGIN_ROOT}/scripts/sap" post 'https://author.example.com/content/acme/home/jcr:content' \
+     -H 'Content-Type: application/x-www-form-urlencoded' -d 'jcr:title=Home' | jq -e .
+   ```
+   Response: JSON status object; failure = non-zero exit (see §6).
+   ````
+
+   Keep each file small: only the fields the skill needs, taken from the MCP tool's `inputSchema` or the OpenAPI operation. Never include secrets or real tenant data.
+4. **Write `SKILL.md`** containing the §6 block and an operation index: one line per operation with a short description and a link to its reference file. The agent reads a reference file only when it uses that operation.
+5. **Verify parity.** For each read operation, compare the `sap` output with the MCP tool's output on the same input. The user runs the writes, approving each confirm dialog. Then remove the MCP server from the plugin's MCP config and its credential setup from `AUTH.md`.

@@ -248,6 +248,10 @@ export async function forwardUpstream({
   fetchImpl = fetch,
   timeoutMs = 30_000,
   confirmationManager = null,
+  reviewApproved = false,
+  signal = null,
+  csrfInjection = null,
+  captureResponseHeaders = [],
 }) {
   const controller = new AbortController();
   let timedOut = false;
@@ -255,6 +259,9 @@ export async function forwardUpstream({
     timedOut = true;
     controller.abort();
   }, timeoutMs);
+  const onClientAbort = () => controller.abort();
+  if (signal?.aborted) controller.abort();
+  else signal?.addEventListener('abort', onClientAbort, { once: true });
 
   const redirectPolicy = routed.binding?.policy?.redirects?.mode === 'same-origin'
     ? routed.binding.policy.redirects
@@ -269,15 +276,39 @@ export async function forwardUpstream({
   let currentBody = reqBody;
   const visitedSet = new Set([`${currentMethod} ${currentUrl}`]);
   const dynamicSecrets = [...(cred?.secrets ?? []), ...activeSecrets];
+  // ADR-0011: response headers that may carry a freshly minted anti-CSRF token (header sources of any
+  // binding on this origin). Their values are captured before scrubbing and never forwarded.
+  const capturedHeaderNames = Array.from(new Set(captureResponseHeaders.map((h) => String(h).toLowerCase())));
+  const capturedSecrets = [];
+  let finalCsrfToken = null;
 
   try {
     for (let hops = 0; ; hops++) {
       const reqHeaders = { ...currentHeaders };
+      // Cookie path-matching (RFC 6265 §5.1.4) and the cookie-sourced CSRF token use the encoded path actually sent.
+      const wirePathname = new URL(currentUrl).pathname;
+      const sentGeneration =
+        cred?.type === 'cookie'
+          ? (cred.cookieJar.getPartitionMeta(routed.binding.id, routed.binding.origin)?.generation ?? null)
+          : null;
       if (cred?.type === 'cookie') {
-        const cookieHdr = cred.cookieJar.getCookieHeader(routed.binding.id, routed.binding.origin, currentPathname);
+        const cookieHdr = cred.cookieJar.getCookieHeader(routed.binding.id, routed.binding.origin, wirePathname);
         if (cookieHdr !== null) reqHeaders.cookie = cookieHdr;
       } else {
         reqHeaders[cred.headerName] = cred.headerValue;
+      }
+      // ADR-0011: inject the anti-CSRF token per hop, only while the outbound method is a configured CSRF method
+      // (a 301/302/303 downgrade to GET must not carry it).
+      if (csrfInjection) {
+        if (csrfInjection.methods.includes(currentMethod)) {
+          const tok = csrfInjection.valueFor(wirePathname);
+          dynamicSecrets.push(tok);
+          reqHeaders[csrfInjection.header] = tok;
+          finalCsrfToken = tok;
+        } else {
+          delete reqHeaders[csrfInjection.header];
+          finalCsrfToken = null;
+        }
       }
 
       const res = await fetchImpl(currentUrl, {
@@ -295,11 +326,26 @@ export async function forwardUpstream({
         if (rawScSecrets.length > 0) {
           dynamicSecrets.push(...rawScSecrets);
         }
-        if (cred?.type === 'cookie') {
+        // Only the session that sent this hop may absorb its Set-Cookie (re-checked after the fetch await).
+        const sameSession =
+          cred?.type === 'cookie' &&
+          (cred.cookieJar.getPartitionMeta(routed.binding.id, routed.binding.origin)?.generation ?? null) === sentGeneration;
+        if (sameSession) {
           cred.cookieJar.ingestSetCookies(routed.binding.id, routed.binding.origin, rawSetCookies, {
-            reqPathname: currentPathname,
+            reqPathname: wirePathname,
           });
           dynamicSecrets.push(...cred.cookieJar.getPartitionSecrets(routed.binding.id, routed.binding.origin));
+        }
+      }
+
+      for (const name of capturedHeaderNames) {
+        const v = res.headers.get(name);
+        if (v === null || v === '') continue;
+        // Headers.get() joins repeated fields with ", ": scrub every piece as well as the combined value.
+        for (const piece of new Set([v, ...v.split(',').map((x) => x.trim())])) {
+          if (piece === '') continue;
+          capturedSecrets.push(piece);
+          dynamicSecrets.push(piece);
         }
       }
 
@@ -370,10 +416,12 @@ export async function forwardUpstream({
             visitedSet.add(visitedKey);
 
             if (hopCheck.confirm?.mode === 'dialog') {
+              // ADR-0012 §7: one interactive Allow covers the reviewed request's same-origin redirect hops.
               const approved =
-                confirmationManager &&
+                reviewApproved ||
+                (confirmationManager &&
                 typeof confirmationManager.isCacheApproved === 'function' &&
-                confirmationManager.isCacheApproved(routed.binding.id, nextMethod, hopCheck.confirm.matchedPatterns);
+                confirmationManager.isCacheApproved(routed.binding.id, nextMethod, hopCheck.confirm.matchedPatterns));
               if (!approved) {
                 await res.body?.cancel?.().catch(() => {});
                 throw Object.assign(
@@ -388,7 +436,8 @@ export async function forwardUpstream({
                 ?.sendNotification?.({
                   title: 'skill-auth-proxy',
                   subtitle: `${routed.binding.id}: ${nextMethod}`,
-                  message: `${routed.binding.origin}${hopCheck.pathname}`,
+                  // The hop path comes from upstream: scrub it before it reaches the notifier's argv.
+                  message: `${routed.binding.origin}${scrubString(hopCheck.pathname, buildRedactionPatterns(dynamicSecrets).strings)}`,
                 })
                 .catch(() => {});
             }
@@ -420,7 +469,7 @@ export async function forwardUpstream({
       const outHeaders = Object.create(null);
       for (const [k, v] of res.headers.entries()) {
         const lower = k.toLowerCase();
-        if (STRIPPED_RESPONSE_HEADERS.has(lower)) continue;
+        if (STRIPPED_RESPONSE_HEADERS.has(lower) || capturedHeaderNames.includes(lower)) continue;
         outHeaders[lower] = scrubString(v, patterns.strings);
       }
 
@@ -437,13 +486,26 @@ export async function forwardUpstream({
         status: res.status,
         headers: outHeaders,
         body: scrubbedBody,
-        finalPathname: currentPathname,
-        finalQueryKeys: currentQueryKeys,
+        // Redirect targets come from upstream: scrub them before they reach the audit log.
+        finalPathname: scrubString(currentPathname, patterns.strings),
+        finalQueryKeys: currentQueryKeys.map((k) => scrubString(k, patterns.strings)),
+        // The status above was produced by this hop and method (S2: only the original method may trigger a replay).
+        finalMethod: currentMethod,
+        finalHop: hops,
+        // Partition generation that sent the final hop, so a 401 evicts only that session.
+        cookieGeneration: sentGeneration,
+        // Value of the injected anti-CSRF token on the final hop (null if none was sent).
+        sentCsrfToken: finalCsrfToken,
+        finalWirePathname: wirePathname,
         redirectCount: hops,
+        capturedSecrets,
       };
     }
   } catch (err) {
     const patterns = buildRedactionPatterns(dynamicSecrets);
+    if (signal?.aborted && !timedOut) {
+      throw Object.assign(new Error('Client disconnected; upstream request aborted'), { status: 499, code: 'client_disconnected' });
+    }
     if (PRESERVED_FORWARD_ERROR_CODES.has(err?.code)) {
       err.message = scrubString(err.message || err.code, patterns.strings);
       throw err;
@@ -462,9 +524,11 @@ export async function forwardUpstream({
     throw Object.assign(new Error(msg), {
       status: err?.status || 502,
       code: err?.code || 'upstream_error',
+      ...(typeof err?.remediation === 'string' ? { remediation: err.remediation } : {}),
     });
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener('abort', onClientAbort);
   }
 }
 
@@ -480,6 +544,7 @@ export function appendAuditLog(auditPath, entry) {
     if ((st.mode & 0o777) !== 0o600) fs.fchmodSync(fd, 0o600);
     const record = {
       timestamp: new Date().toISOString(),
+      ...(entry.type === 'csrf_fetch' ? { type: 'csrf_fetch' } : {}),
       bindingId: entry.bindingId ?? null,
       origin: entry.origin ?? null,
       method: entry.method ?? null,
@@ -519,7 +584,17 @@ export function appendAuditLog(auditPath, entry) {
     }
     if (Number.isInteger(entry.redirectCount) && entry.redirectCount > 0) {
       record.redirectCount = entry.redirectCount;
+      if (typeof entry.finalMethod === 'string') record.finalMethod = entry.finalMethod;
     }
+    if (typeof entry.reviewedPathname === 'string') {
+      record.reviewedPathname = entry.reviewedPathname;
+      record.reviewedQueryKeys = Array.isArray(entry.reviewedQueryKeys) ? entry.reviewedQueryKeys : [];
+    }
+    if (Number.isInteger(entry.bodyBytes) && entry.bodyBytes > 0 && typeof entry.bodySha256 === 'string') {
+      record.bodyBytes = entry.bodyBytes;
+      record.bodySha256 = entry.bodySha256;
+    }
+    if (entry.reviewOpened === true) record.reviewOpened = true;
     fs.writeSync(fd, JSON.stringify(record) + '\n', undefined, 'utf8');
   } catch (err) {
     process.stderr.write(`audit_log_warning: ${err.message}\n`);

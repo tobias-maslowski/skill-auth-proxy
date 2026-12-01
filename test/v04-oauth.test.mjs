@@ -2587,7 +2587,7 @@ test('TC-18 upstream 401 single auto-retry, confirm: "dialog" non-reprompt, & Va
     auditLogPath: fx.auditLogPath,
     confirmImpl: async () => {
       confirmCalls++;
-      return { outcome: 'approved' };
+      return { outcome: 'allow', ttlInput: '0' };
     },
     fetchImpl: async (url, init) => {
       assert.equal(url, 'https://api.linear.app/graphql');

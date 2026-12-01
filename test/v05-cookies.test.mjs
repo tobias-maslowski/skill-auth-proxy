@@ -1222,7 +1222,7 @@ test('TC-09 daemon.mjs & doctor.mjs: 401 single re-login & POST replay without r
     auditLogPath: fx.auditLogPath,
     confirmImpl: async () => {
       confirmCalls++;
-      return { outcome: 'approved' };
+      return { outcome: 'allow', ttlInput: '0' };
     },
     idleTimeoutMs: 0,
   });
@@ -1856,9 +1856,9 @@ test('TC-14 forward.mjs & confirm.mjs: per-hop policy deny, query guards, GraphQ
   let dialogPrompts = 0;
   const notifications = [];
   const mgr = createConfirmationManager({
-    confirmImpl: async () => {
+    confirmImpl: async ({ effectiveTtlSeconds }) => {
       dialogPrompts++;
-      return { outcome: 'approved_cached' };
+      return { outcome: 'allow', ttlInput: String(effectiveTtlSeconds) };
     },
     notifyImpl: async (n) => {
       notifications.push(n);

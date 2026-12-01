@@ -89,13 +89,26 @@
       },
       "policy": {
         "allow": [
-          { "methods": ["GET"], "paths": ["/api/v1/reports", "/api/v1/reports/**"] }
+          { "methods": ["GET"], "paths": ["/api/v1/reports", "/api/v1/reports/**"] },
+          {
+            "methods": ["POST"],
+            "paths": ["/api/v1/reports/*/comments"],
+            "confirm": "dialog",
+            "confirmTtlSeconds": 0
+          }
         ],
         "deny": ["/api/v1/admin/**"],
         "redirects": {
           "mode": "same-origin",
           "maxHops": 3
         }
+      },
+      "csrf": {
+        "source": { "type": "cookie", "name": "XSRF-TOKEN" },
+        "header": "X-XSRF-TOKEN",
+        "methods": ["POST"],
+        "ttlSeconds": 300,
+        "refreshOnStatus": [403]
       }
     }
   },

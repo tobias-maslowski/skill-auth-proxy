@@ -119,6 +119,7 @@ export function createCookieJar({ now = () => Date.now(), onRetireSecret = null 
   const partitions = new Map();
 
   const partKey = (bindingId, origin) => `${bindingId}\0${origin}`;
+  let nextGeneration = 1;
 
   function retire(secrets) {
     if (!Array.isArray(secrets) || secrets.length === 0) return;
@@ -174,6 +175,7 @@ export function createCookieJar({ now = () => Date.now(), onRetireSecret = null 
       loginTokens: new Set(loginTokens.filter((s) => typeof s === 'string' && Buffer.byteLength(s, 'utf8') >= 8)),
       vaultSecrets: new Set(vaultSecrets.filter((s) => typeof s === 'string' && Buffer.byteLength(s, 'utf8') >= 8)),
       nextSeq: 1,
+      generation: nextGeneration++,
     };
     partitions.set(key, partition);
     return partition;
@@ -490,6 +492,7 @@ export function createCookieJar({ now = () => Date.now(), onRetireSecret = null 
       cookieCount: partition.cookies.size,
       originSource: partition.originSource,
       sessionExpiresAt: partition.sessionExpiresAt,
+      generation: partition.generation,
       hasNonEmptyCookie(name) {
         for (const c of partition.cookies.values()) {
           if (c.name === name && c.value.length > 0) return true;
@@ -503,6 +506,29 @@ export function createCookieJar({ now = () => Date.now(), onRetireSecret = null 
         return false;
       },
     };
+  }
+
+  // With reqPathname, returns the value of the first `name` cookie that getCookieHeader() would send for that path.
+  function getCookieValue(bindingId, origin, name, reqPathname = null) {
+    const partition = partitions.get(partKey(bindingId, origin));
+    if (!partition) return null;
+    const t = now();
+    if (t >= partition.sessionExpiresAt) {
+      evictPartition(bindingId, origin);
+      return null;
+    }
+    purgeExpiredInPartition(partition, t);
+    let best = null;
+    for (const c of partition.cookies.values()) {
+      if (c.name !== name) continue;
+      if (reqPathname !== null) {
+        if (!pathMatches(reqPathname, c.path)) continue;
+        if (!best || c.path.length > best.path.length || (c.path.length === best.path.length && c.createdSeq < best.createdSeq)) best = c;
+      } else if (c.value.length > 0 && (!best || c.createdSeq > best.createdSeq)) {
+        best = c;
+      }
+    }
+    return best && best.value.length > 0 ? best.value : null;
   }
 
   function evictExpired() {
@@ -526,6 +552,7 @@ export function createCookieJar({ now = () => Date.now(), onRetireSecret = null 
     getPartitionSecrets,
     getAllActiveSecrets,
     getPartitionMeta,
+    getCookieValue,
     evictPartition,
     evictExpired,
   };

@@ -31,6 +31,7 @@ export function createOAuthCredentialFlow(ctx) {
     emitAudit,
     positiveCache,
     negativeCache,
+    loginRequired,
     unpersistedRotatedTokens,
     lastOAuth401Retry,
     retireSecrets,
@@ -80,6 +81,7 @@ export function createOAuthCredentialFlow(ctx) {
 
     if (force) {
       negativeCache.delete(cacheKey);
+      loginRequired.delete(cacheKey);
       evictPositiveCache(cacheKey, binding.secretTtlSeconds);
     } else if (!forceRefreshAccessToken) {
       const cached = positiveCache.get(cacheKey);
@@ -92,7 +94,7 @@ export function createOAuthCredentialFlow(ctx) {
     }
 
     try {
-      return await withOAuthRefreshLock(itemKey, async () => {
+      const resolved = await withOAuthRefreshLock(itemKey, async () => {
         if (!force) {
           const cached = positiveCache.get(cacheKey);
           if (cached && now() < cached.expiresAt) {
@@ -252,9 +254,12 @@ export function createOAuthCredentialFlow(ctx) {
         });
         return nextCred;
       });
+      loginRequired.delete(cacheKey);
+      return resolved;
     } catch (err) {
       const vErr = err instanceof VaultError ? err : new VaultError('vault_error', err.message, 502);
       negativeCache.set(cacheKey, { error: vErr, expiresAt: now() + NEGATIVE_CACHE_MS });
+      if (vErr.code === 'auth_required') loginRequired.set(cacheKey, vErr);
       throw vErr;
     }
   }

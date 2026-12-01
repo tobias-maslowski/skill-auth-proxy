@@ -66,11 +66,27 @@ export function createCookieCredentialFlow(ctx) {
     return { resolvedFields, vaultSecrets };
   }
 
-  async function resolveCookieCredentials(binding, { force = false, notify = true } = {}) {
+  // A healthy session newer than the one that received a 401 (e.g. a concurrent re-login) is reused, never evicted.
+  function hasReplacementSession(binding, failedGeneration) {
+    if (failedGeneration === undefined || failedGeneration === null) return false;
+    const meta = cookieJar.getPartitionMeta(binding.id, binding.origin);
+    return (
+      meta !== null &&
+      meta.generation !== failedGeneration &&
+      cookieJar.hasValidSession(binding.id, binding.origin, binding.auth.login.requiredCookies)
+    );
+  }
+
+  /**
+   * `failedGeneration`: the partition generation that received the 401. With `force`, re-login happens only while
+   * the current session is still that one (checked again inside the session lock); a replacement is reused.
+   */
+  async function resolveCookieCredentials(binding, { force = false, notify = true, failedGeneration = undefined } = {}) {
     const t = now();
     const cacheKey = binding.id;
     const login = binding.auth.login;
 
+    if (force && hasReplacementSession(binding, failedGeneration)) return buildCookieCred(binding);
     if (force) {
       negativeCache.delete(cacheKey);
     } else {
@@ -84,7 +100,9 @@ export function createCookieCredentialFlow(ctx) {
 
     try {
       return await withCookieSessionLock(binding.id, async () => {
-        if (force) {
+        if (force && hasReplacementSession(binding, failedGeneration)) {
+          return buildCookieCred(binding);
+        } else if (force) {
           cookieJar.evictPartition(binding.id, binding.origin);
         } else if (cookieJar.hasValidSession(binding.id, binding.origin, login.requiredCookies)) {
           return buildCookieCred(binding);
@@ -273,7 +291,11 @@ export function createCookieCredentialFlow(ctx) {
     return { ok: true, originSource };
   }
 
-  function evictCookiePartition(bindingId, origin) {
+  function evictCookiePartition(bindingId, origin, { expectedGeneration } = {}) {
+    if (expectedGeneration !== undefined) {
+      const meta = cookieJar.getPartitionMeta(bindingId, origin);
+      if (!meta || meta.generation !== expectedGeneration) return false;
+    }
     return cookieJar.evictPartition(bindingId, origin);
   }
 
@@ -289,6 +311,7 @@ export function createCookieCredentialFlow(ctx) {
     resolveCookieCredentials,
     verifyCookieBinding,
     evictCookiePartition,
+    hasReplacementCookieSession: hasReplacementSession,
     claimCookie401Retry,
   };
 }

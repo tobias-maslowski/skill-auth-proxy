@@ -15,6 +15,7 @@ import {
 } from './graphql.mjs';
 import { PROVIDERS, getProvider } from './providers/index.mjs';
 import { COOKIE_NAME_RE } from './cookies.mjs';
+import { attachCsrfOriginGuards, validateCsrfConfig } from './csrf.mjs';
 import {
   ALLOWED_METHODS,
   BINDING_ID_RE,
@@ -56,7 +57,7 @@ function assertPolicyPath(p, label) {
 }
 
 const ALLOWED_TOP_LEVEL_KEYS = new Set(['providers', 'bindings', 'secrets', 'plugins', 'notifications']);
-const ALLOWED_BINDING_KEYS = new Set(['origin', 'maxRequestBodyBytes', 'maxResponseBodyBytes', 'auth', 'policy']);
+const ALLOWED_BINDING_KEYS = new Set(['origin', 'maxRequestBodyBytes', 'maxResponseBodyBytes', 'auth', 'policy', 'csrf']);
 const ALLOWED_SECRET_MAPPING_KEYS = new Set(['provider', 'ttlSeconds', 'ref']);
 const ALLOWED_PLUGIN_KEYS = new Set(['bindings']);
 const ALLOWED_POLICY_KEYS = new Set(['allow', 'deny', 'allowHeaders', 'allowQueryParams', 'graphql', 'redirects']);
@@ -679,13 +680,18 @@ export function validateBindingDefinition(id, b, label = `bindings.${id}`) {
     throw new Error(`${label}.auth.type unsupported: ${auth.type}`);
   }
 
+  const policy = validatePolicy(b.policy, `${label}.policy`);
+  const csrf = b.csrf === undefined
+    ? null
+    : validateCsrfConfig(b.csrf, { origin, auth: normalizedAuth, policy, label: `${label}.csrf` });
   return {
     id,
     origin,
     maxRequestBodyBytes: positiveIntOr(b.maxRequestBodyBytes, 2 * 1024 * 1024, `${label}.maxRequestBodyBytes`),
     maxResponseBodyBytes: positiveIntOr(b.maxResponseBodyBytes, 10 * 1024 * 1024, `${label}.maxResponseBodyBytes`),
     auth: normalizedAuth,
-    policy: validatePolicy(b.policy, `${label}.policy`),
+    policy,
+    ...(csrf ? { csrf } : {}),
   };
 }
 
@@ -833,8 +839,11 @@ export function validateHostsConfig(rawConfig, { providers: registry = PROVIDERS
       maxResponseBodyBytes: def.maxResponseBodyBytes,
       auth: def.auth,
       policy: def.policy,
+      ...(def.csrf ? { csrf: def.csrf } : {}),
     };
   }
+
+  attachCsrfOriginGuards(bindings);
 
   const warnings = [];
   for (const [id, rawMapping] of Object.entries(rawSecrets)) {

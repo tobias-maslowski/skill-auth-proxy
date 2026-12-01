@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { createCookieJar } from './cookies.mjs';
 import { getProvider, PROVIDERS } from './providers/index.mjs';
 import { VaultError } from './vault-error.mjs';
@@ -10,6 +11,7 @@ import {
   verifyVaultItemOrigin,
 } from './vault-items.mjs';
 import { createOAuthCredentialFlow } from './vault-oauth.mjs';
+import { createReadinessPeek } from './vault-readiness.mjs';
 
 export { VaultError, parseCanonicalHttpsOrigin, verifyVaultItemOrigin };
 
@@ -46,6 +48,8 @@ export function createVaultResolver({
   const last401Evict = new Map();
   const lastOAuth401Retry = new Map();
   const lastCookie401Retry = new Map();
+  // ADR-0010: bindingId -> last auth_required VaultError; in-memory only, never persisted.
+  const loginRequired = new Map();
   let pendingLocks = 0;
 
   function retireSecrets(secrets, ttlSeconds = DEFAULT_RETIRED_TTL_SECONDS) {
@@ -133,6 +137,7 @@ export function createVaultResolver({
     for (const id of seenIds) {
       evictPositiveCache(id, ttlSeconds);
       negativeCache.delete(id);
+      loginRequired.delete(id);
     }
   }
 
@@ -245,6 +250,7 @@ export function createVaultResolver({
     cookieJar,
     positiveCache,
     negativeCache,
+    loginRequired,
     unpersistedRotatedTokens,
     lastOAuth401Retry,
     lastCookie401Retry,
@@ -268,15 +274,20 @@ export function createVaultResolver({
     resolveCookieCredentials,
     verifyCookieBinding,
     evictCookiePartition,
+    hasReplacementCookieSession,
     claimCookie401Retry,
   } = createCookieCredentialFlow(ctx);
+  const { peekReadiness } = createReadinessPeek(ctx);
 
-  async function resolveCredentials(binding, { force = false, notify = true, forceRefreshAccessToken = null } = {}) {
+  async function resolveCredentials(
+    binding,
+    { force = false, notify = true, forceRefreshAccessToken = null, failedCookieGeneration = undefined } = {},
+  ) {
     if (binding?.auth?.type === 'oauth') {
       return resolveOAuthCredentials(binding, { force, notify, forceRefreshAccessToken });
     }
     if (binding?.auth?.type === 'cookie') {
-      return resolveCookieCredentials(binding, { force, notify });
+      return resolveCookieCredentials(binding, { force, notify, failedGeneration: failedCookieGeneration });
     }
     const t = now();
     const cacheKey = binding.id;
@@ -306,12 +317,34 @@ export function createVaultResolver({
     }
   }
 
-  function evictOn401(bindingId) {
+  // In-memory only (keyed HMAC, never logged or persisted): identifies credential material without storing it.
+  const credFingerprintKey = crypto.randomBytes(32);
+  function credentialFingerprint(cred) {
+    if (!cred || !Array.isArray(cred.secrets)) return null;
+    return crypto.createHmac('sha256', credFingerprintKey).update(JSON.stringify(cred.secrets)).digest('base64url');
+  }
+
+  /**
+   * Evicts a static credential after an upstream 401. With `expectedCredential` (the credential that was sent),
+   * eviction happens only if the cached credential is still that one, and the at-most-once-per-60s cooldown is
+   * scoped to that credential's identity: a delayed 401 for an old credential never evicts a newer one, and a
+   * newer credential's own first 401 evicts it even inside the old credential's cooldown.
+   */
+  function evictOn401(bindingId, { expectedCredential = null } = {}) {
     const t = now();
-    const last = last401Evict.get(bindingId);
+    for (const [k, at] of last401Evict) {
+      if (t - at >= EVICT_401_WINDOW_MS) last401Evict.delete(k);
+    }
+    const fp = credentialFingerprint(expectedCredential);
+    const key = fp === null ? bindingId : `${bindingId}\0${fp}`;
+    const last = last401Evict.get(key);
     if (last !== undefined && t - last < EVICT_401_WINDOW_MS) return false;
+    if (fp !== null) {
+      const entry = positiveCache.get(bindingId);
+      if (!entry || credentialFingerprint(entry.value) !== fp) return false;
+    }
     evictPositiveCache(bindingId);
-    last401Evict.set(bindingId, t);
+    last401Evict.set(key, t);
     return true;
   }
 
@@ -359,11 +392,13 @@ export function createVaultResolver({
     retireSecrets,
     evictPositiveCache,
     evictCookiePartition,
+    hasReplacementCookieSession,
     evictOn401,
     claimOAuth401Retry,
     claimCookie401Retry,
     getAllActiveSecrets,
     evictExpired,
+    peekReadiness,
     setAuditIfUnset: (fn) => {
       if (!auditFn && typeof fn === 'function') auditFn = fn;
     },

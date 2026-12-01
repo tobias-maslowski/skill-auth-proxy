@@ -29,6 +29,7 @@ import {
 } from '../shared/version.mjs';
 import { evaluatePolicy, loadRouterConfig } from '../proxy/router.mjs';
 import { PROVIDERS, getProvider } from '../proxy/providers/index.mjs';
+import { runCsrfProbeCheck } from './doctor-csrf.mjs';
 
 const OS_ROOT_SYMLINKS = new Set(['/var', '/tmp', '/etc']);
 
@@ -586,6 +587,11 @@ export async function runDoctorChecks({
         ok: probeRes.ok,
         detail: probeRes.results,
       });
+      const csrfCheck = await runCsrfProbeCheck({ loadedState, bindings, socketPath: effectiveSocketPath, health, ensureDaemon, hardened });
+      if (csrfCheck) {
+        if (!csrfCheck.ok) ok = false;
+        checks.push(csrfCheck);
+      }
     }
   }
 

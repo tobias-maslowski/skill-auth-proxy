@@ -23,6 +23,9 @@ import {
 
 const MAX_FIELD_ATTEMPTS = 3;
 const SETUP_LOCK_NAME = '.setup.lock';
+// ADR-0012 §2: shown for every added or changed binding, before the credential mapping prompt.
+export const LEAST_PRIVILEGE_NOTICE =
+  'sap limits which requests are sent, not what the server lets this credential do. Map a credential whose server-side permissions match this policy (not an admin account), and check that an out-of-scope request is denied by the server.';
 
 function codedError(code, message, remediation) {
   return Object.assign(new Error(message), { code, ...(remediation ? { remediation } : {}) });
@@ -290,7 +293,10 @@ export async function runSetup({
     }
 
     prompter.write(`\n${removePlugin !== null ? 'Removing' : 'Installing'} plugin "${pluginId}":\n`);
-    for (const c of changes) prompter.write(renderChange(c).join('\n') + '\n');
+    for (const c of changes) {
+      prompter.write(renderChange(c).join('\n') + '\n');
+      if (c.kind === 'add' || c.kind === 'update') prompter.write(`  ! ${LEAST_PRIVILEGE_NOTICE}\n`);
+    }
     const installedIds = changes.filter((c) => c.kind !== 'remove').map((c) => c.installedId);
     for (const note of findSharedOrigins(candidate, installedIds)) prompter.write(`  ! ${note}\n`);
 

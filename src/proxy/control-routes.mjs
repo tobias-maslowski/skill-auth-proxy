@@ -1,7 +1,32 @@
 import { getRequiredOriginsForBinding, OAuthError, verifyLoginToken } from './oauth.mjs';
 import { VaultError } from './vault.mjs';
+import { resolveBinding } from './router.mjs';
+import { assertCanonicalHttpsOrigin, BINDING_ID_RE } from './url-guards.mjs';
 import { readRequestBody } from './forward.mjs';
 import { sendJson, sendProxyError } from './http-response.mjs';
+
+const READY_PUBLIC_REASONS = Object.freeze({
+  auth_required: 'OAuth authentication required for binding "{id}"',
+  origin_mismatch: 'The vault item for binding "{id}" is not bound to this origin',
+  op_failed: 'The 1Password CLI failed while reading the vault item for binding "{id}"',
+  op_not_found: 'The 1Password CLI was not found',
+  op_invalid_json: 'The 1Password CLI returned an invalid item for binding "{id}"',
+  vault_timeout: 'The secret provider timed out for binding "{id}"',
+  secret_missing: 'A required field is missing from the vault item for binding "{id}"',
+  secret_too_short: 'A secret in the vault item for binding "{id}" is too short',
+  ambiguous_field: 'The vault item for binding "{id}" has duplicate fields',
+  unknown_provider: 'Binding "{id}" uses an unknown secret provider',
+  cookie_login_failed: 'The cookie login for binding "{id}" failed',
+  cookie_login_rejected: 'The cookie login for binding "{id}" was rejected by the upstream',
+  cookie_login_timeout: 'The cookie login for binding "{id}" timed out',
+  cookie_login_no_cookies: 'The cookie login for binding "{id}" returned no session cookies',
+  cookie_login_missing_cookie: 'The cookie login for binding "{id}" did not set a required cookie',
+  cookie_login_weak_cookie: 'The cookie login for binding "{id}" returned no strong session cookie',
+  cookie_login_response_too_large: 'The cookie login response for binding "{id}" was too large',
+  oauth_refresh_failed: 'The OAuth token refresh for binding "{id}" failed',
+  oauth_corrupt_token_state: 'The stored OAuth token state for binding "{id}" is corrupt',
+  vault_error: 'The secret provider failed for binding "{id}"',
+});
 
 // ctx: { state, vaultResolver, mgr, oauthManager, version, protocolVersion, isHardened, startedAt,
 //        getInFlightRequests(), getBoundLoginToken() }.
@@ -214,15 +239,75 @@ export function createControlRoutes(ctx) {
     return sendJson(res, allOk ? 200 : 502, { ok: allOk, results }, allOk ? {} : { 'x-skill-proxy-error': '1' });
   }
 
+  // ADR-0010: cache-only readiness pre-flight. Never reads the vault, prompts, or touches the network.
+  function parseReadyQuery(url) {
+    const qIdx = url.indexOf('?');
+    const raw = qIdx === -1 ? '' : url.slice(qIdx + 1);
+    if (!raw) return { error: 'Missing required "origin" parameter' };
+    const params = Object.create(null);
+    for (const pair of raw.split('&')) {
+      const eq = pair.indexOf('=');
+      const key = eq === -1 ? pair : pair.slice(0, eq);
+      if (key !== 'origin' && key !== 'binding') return { error: 'Unknown query parameter' };
+      if (Object.hasOwn(params, key)) return { error: `Duplicate "${key}" parameter` };
+      if (eq === -1) return { error: `Parameter "${key}" requires a value` };
+      let value;
+      try { value = decodeURIComponent(pair.slice(eq + 1)); } catch {
+        return { error: `Malformed percent-encoding in "${key}"` };
+      }
+      if (!value || `${key}=${encodeURIComponent(value)}` !== pair) {
+        return { error: `Parameter "${key}" must be non-empty and canonically percent-encoded` };
+      }
+      params[key] = value;
+    }
+    if (!Object.hasOwn(params, 'origin')) return { error: 'Missing required "origin" parameter' };
+    try {
+      assertCanonicalHttpsOrigin(params.origin, 'origin');
+    } catch {
+      return { error: 'Parameter "origin" must be a canonical https:// origin' };
+    }
+    if (Object.hasOwn(params, 'binding') && !BINDING_ID_RE.test(params.binding)) {
+      return { error: 'Parameter "binding" must be a valid binding ID' };
+    }
+    return { origin: params.origin, bindingId: params.binding ?? null };
+  }
+
+  function handleReady(req, res, url) {
+    const remediation = 'Use: sap [-b <bindingId>] ready https://<host>';
+    if (Number(req.headers['content-length'] || 0) > 0 || req.headers['transfer-encoding'] !== undefined) {
+      return sendProxyError(res, 400, 'invalid_request', 'GET /__ready must not carry a body', remediation);
+    }
+    const q = parseReadyQuery(url);
+    if (q.error) return sendProxyError(res, 400, 'invalid_ready_query', q.error, remediation);
+    const routed = resolveBinding(state, q.origin, q.bindingId);
+    if (!routed.ok) {
+      const extra = routed.candidates ? { candidates: routed.candidates } : {};
+      return sendProxyError(res, routed.status, routed.error, routed.reason, routed.remediation, extra);
+    }
+    const b = routed.binding;
+    const peek = vaultResolver.peekReadiness(b);
+    if (!peek.ready) {
+      const err = peek.error;
+      const status = err instanceof VaultError ? err.status : 502;
+      const code = err instanceof VaultError ? err.code : 'vault_error';
+      // Cached exception text may echo vault field values; /__ready only ever returns fixed text.
+      const reason = READY_PUBLIC_REASONS[code] ?? `The last credential resolution for binding "${b.id}" failed (${code})`;
+      return sendProxyError(res, status, code, reason.replaceAll('{id}', b.id), err.remediation || 'Run: sap unlock');
+    }
+    return sendJson(res, 200, { ready: true, bindingId: b.id, origin: b.origin, authType: b.auth.type, state: peek.state });
+  }
+
   // Returns the handler for a control route, or null to fall through to the proxied path.
   // Caller must have already verified the request carries no X-SAP-* headers.
   // Single entry point: control routes are reachable only when no X-SAP-* header is present.
   function matchControlRoute(method, url, headers) {
     if (Object.keys(headers).some((k) => k.toLowerCase().startsWith('x-sap-'))) return null;
     if (method === 'GET' && url === '/__health') return (req, res) => handleHealth(req, res);
+    if (method === 'GET' && (url === '/__ready' || url.startsWith('/__ready?'))) return (req, res) => handleReady(req, res, url);
     if (method === 'POST' && url.startsWith('/__oauth/')) return (req, res) => handleOAuth(req, res, url);
     if (method === 'POST' && url === '/__unlock') return (req, res) => handleUnlock(req, res);
     if (method === 'POST' && url === '/__verify') return (req, res) => handleVerify(req, res);
+    if (method === 'POST' && url === '/__csrf/probe' && ctx.csrfProbe) return (req, res) => ctx.csrfProbe(req, res);
     return null;
   }
 

@@ -334,7 +334,10 @@ export function validateExistingSocketPath(sockPath, { expectedOwnerUid = curren
   return { exists: true, socketPath: sockPath };
 }
 
-export function udsRequest({ socketPath, method = 'GET', reqPath, headers = {}, body = null, timeoutMs = 220_000 }) {
+// ADR-0012 §6: above decision (180s) + credential fetch (45s) + upstream (30s) + margin.
+export const DEFAULT_UDS_TIMEOUT_MS = 330_000;
+
+export function udsRequest({ socketPath, method = 'GET', reqPath, headers = {}, body = null, timeoutMs = DEFAULT_UDS_TIMEOUT_MS }) {
   return new Promise((resolve, reject) => {
     const reqHeaders = Object.create(null);
     for (const [k, v] of Object.entries(headers)) {

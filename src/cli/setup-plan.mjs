@@ -350,10 +350,43 @@ export function detectEscalations(before, after) {
   for (const [key, dflt] of [['maxRequestBodyBytes', 2 * 1024 * 1024], ['maxResponseBodyBytes', 10 * 1024 * 1024]]) {
     if ((after[key] ?? dflt) > (before[key] ?? dflt)) notes.push(`${key} increased`);
   }
+  notes.push(...detectCsrfEscalations(before.csrf, after.csrf));
   if (before.origin !== after.origin) notes.push(`origin changed: ${displaySafe(before.origin)} -> ${displaySafe(after.origin)}`);
   if (JSON.stringify(canonicalize(before.auth)) !== JSON.stringify(canonicalize(after.auth))) {
     notes.push('auth configuration changed (endpoints, client, scopes, login target, or vault fields)');
   }
+  return notes;
+}
+
+function describeCsrf(csrf) {
+  const src = csrf?.source ?? {};
+  const from = src.type === 'cookie' ? `cookie ${src.name}` : `${src.type} GET ${src.path}`;
+  return displaySafe(`header ${csrf?.header} from ${from}`);
+}
+
+/** ADR-0011 §4: adding anti-CSRF injection or changing where the token is fetched or sent is an escalation. */
+function detectCsrfEscalations(before, after) {
+  if (!isPlainObject(after)) return [];
+  if (!isPlainObject(before)) return [`anti-CSRF token injection added: ${describeCsrf(after)}`];
+  const notes = [];
+  const lower = (v) => (typeof v === 'string' ? v.toLowerCase() : v);
+  if (before.source?.type !== after.source?.type || before.source?.path !== after.source?.path || before.source?.name !== after.source?.name) {
+    notes.push(`anti-CSRF token source changed: ${describeCsrf(before)} -> ${describeCsrf(after)}`);
+  }
+  if (lower(before.header) !== lower(after.header)) {
+    notes.push(`anti-CSRF header changed: ${displaySafe(before.header)} -> ${displaySafe(after.header)}`);
+  }
+  if (before.source?.pointer !== after.source?.pointer) {
+    notes.push(`anti-CSRF token pointer changed: ${displaySafe(String(before.source?.pointer))} -> ${displaySafe(String(after.source?.pointer))}`);
+  }
+  const headerMap = (h) => (isPlainObject(h) ? Object.entries(h).map(([k, v]) => [k.toLowerCase(), v]).sort() : []);
+  if (JSON.stringify(headerMap(before.source?.headers)) !== JSON.stringify(headerMap(after.source?.headers))) {
+    notes.push(`anti-CSRF token fetch headers changed: ${displaySafe(JSON.stringify(Object.fromEntries(headerMap(after.source?.headers))))}`);
+  }
+  const ALL = ['POST', 'PUT', 'PATCH', 'DELETE'];
+  const bMethods = new Set(Array.isArray(before.methods) ? before.methods : ALL);
+  const added = (Array.isArray(after.methods) ? after.methods : ALL).filter((m) => !bMethods.has(m));
+  if (added.length > 0) notes.push(`anti-CSRF methods widened: ${displaySafe(Array.from(new Set(added)).join(', '))}`);
   return notes;
 }
 
@@ -376,6 +409,9 @@ export function renderChange(change) {
       if (b !== undefined) out.push(`  - ${k}: ${b}`);
       if (a !== undefined) out.push(`  + ${k}: ${a}`);
     }
+  }
+  if (change.kind === 'add' && isPlainObject(change.after?.csrf)) {
+    out.push(`  ! anti-CSRF token injection: ${describeCsrf(change.after.csrf)}`);
   }
   if (change.kind === 'update') {
     for (const note of detectEscalations(change.before, change.after)) out.push(`  ! ${note}`);

@@ -451,13 +451,13 @@ test('v0.3 confirmation integration: queries skip dialog, mutations prompt per-f
   }));
 
   const prompts = [];
-  let nextOutcome = 'approved_cached';
+  let nextOutcome = 'allow';
   await withProxyServer(
     state,
     {
       confirmImpl: async (args) => {
         prompts.push(args);
-        return { outcome: nextOutcome };
+        return nextOutcome === 'allow' ? { outcome: 'allow', ttlInput: '120' } : { outcome: nextOutcome };
       },
     },
     async ({ socketPath, auditLogPath, getVaultCalls }) => {
@@ -483,7 +483,7 @@ test('v0.3 confirmation integration: queries skip dialog, mutations prompt per-f
       assert.equal(m1.status, 200);
       assert.equal(prompts.length, 1);
       assert.match(prompts[0].message, /GraphQL: mutation CreateIt \(issueCreate\)/);
-      assert.match(prompts[0].message, /Cache scope if allowed: POST \/graphql#mutation:issueCreate \(120s\)/);
+      assert.match(prompts[0].message, /A value above 0 covers: POST \/graphql#mutation:issueCreate\n/);
       assert.equal(prompts[0].message.includes('\0'), false);
 
       // 3. Second issueCreate hits cache (no new prompt)
@@ -630,7 +630,7 @@ test('v0.3 adversarial gaps: deny precedence over 405, error headers & audit log
   const prompts = [];
   await withProxyServer(
     manyMutState,
-    { confirmImpl: async (args) => { prompts.push(args); return { outcome: 'approved' }; } },
+    { confirmImpl: async (args) => { prompts.push(args); return { outcome: 'allow' }; } },
     async ({ socketPath, auditLogPath }) => {
       const mutBody = JSON.stringify({ query: `mutation Many { ${fields18.join(' ')} }` });
       const res = await udsRequest({

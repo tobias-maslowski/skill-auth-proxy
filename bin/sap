@@ -160,6 +160,47 @@ async function sendWithAutoStart(opts, defaults) {
   }
 }
 
+// ADR-0010: cache-only readiness pre-flight; 0 stdout bytes on every not-ready result.
+async function runReady(socketPath, defaults, socketOwnerOpts, rawUrl, binding) {
+  let target;
+  try {
+    target = parseTargetUrl(rawUrl);
+  } catch (err) {
+    return exitErr({ error: 'invalid_url', reason: err.message }, 2);
+  }
+  let reqPath = `/__ready?origin=${encodeURIComponent(target.origin)}`;
+  if (binding !== null) reqPath += `&binding=${encodeURIComponent(binding)}`;
+  const res = await sendWithAutoStart({ socketPath, method: 'GET', reqPath, headers: {} }, defaults);
+  let parsed = null;
+  try { parsed = JSON.parse(res.body.toString('utf8')); } catch {}
+  if (res.status === 200 && parsed?.ready === true) {
+    const out = {
+      ready: true,
+      bindingId: parsed.bindingId,
+      origin: parsed.origin,
+      authType: parsed.authType,
+      state: parsed.state,
+    };
+    return writeAndExit(process.stdout, JSON.stringify(out) + '\n', 0);
+  }
+  // Daemons without /__ready route it as a proxied request (missing_origin) or answer 404 not_found.
+  const legacy =
+    (res.status === 404 && (!parsed || parsed.error === 'not_found')) ||
+    (res.status === 400 && parsed?.error === 'missing_origin');
+  if (legacy) {
+    const sock = validateExistingSocketPath(socketPath, socketOwnerOpts);
+    const health = sock.exists ? await probeHealth(socketPath) : null;
+    const hardened = health?.hardened === true || Boolean(defaults.hardened);
+    return exitErr({
+      error: 'daemon_upgrade_required',
+      reason: 'Running daemon does not support sap ready',
+      remediation: hardened ? 'Run: sudo sap install --hardened' : 'Run: sap restart',
+    }, 1);
+  }
+  if (res.headers['x-skill-proxy-error'] && parsed) return writeAndExit(process.stderr, JSON.stringify(parsed) + '\n', 1);
+  return exitErr({ error: 'ready_failed', status: res.status, reason: 'Unexpected response from daemon', remediation: 'Run: sap doctor' }, 1);
+}
+
 async function main() {
   const selfRealPath = fs.realpathSync(fileURLToPath(import.meta.url));
   const hardenedMeta = resolveHardenedMarker(selfRealPath, { expectedRootUid: 0 });
@@ -213,6 +254,7 @@ async function main() {
   if (!rawCmd || rawCmd === '-h' || rawCmd === '--help') {
     process.stderr.write(
       'Usage: sap [--socket <path>] [-b <binding>] <get|head|post|put|patch|delete> <https://host/path> [-H "Key: Val"] [-d <body|@->] [--json <json>]\n' +
+        '       sap [--socket <path>] [-b <binding>] ready <https://host>\n' +
         '       sap [--socket <path>] login [--device | --no-browser] <binding>\n' +
         '       sap setup <fragment.json> [--as <bindingId>] | sap setup --remove <pluginId>\n' +
         '       sap install --hardened [--config <path> [--expect-base <sha256>] [--expect-config <sha256>]] [--prefix <absPath>] [--plist-dir <absPath>] [--seatbelt-out <path>] [--user <username>] [--dry-run]\n' +
@@ -547,6 +589,31 @@ async function main() {
       { error: res.error, reason: res.reason, ...(res.remediation ? { remediation: res.remediation } : {}) },
       res.exitCode || 1,
     );
+  }
+
+  if (cmd === 'ready') {
+    let rawUrl = null;
+    while (i < argv.length) {
+      const a = argv[i];
+      if (a === '--socket') {
+        if (i + 1 >= argv.length || !argv[i + 1]) return exitErr({ error: 'invalid_argument', reason: '--socket requires a non-empty path' }, 2);
+        socketPath = argv[i + 1];
+        i += 2;
+      } else if (a === '-b' || a === '--binding') {
+        if (i + 1 >= argv.length) return exitErr({ error: 'invalid_binding', reason: `${a} requires a binding ID` }, 2);
+        if (binding !== null) return exitErr({ error: 'invalid_binding', reason: 'Duplicate -b/--binding flag' }, 2);
+        const val = argv[i + 1];
+        if (!BINDING_ID_RE.test(val)) return exitErr({ error: 'invalid_binding', reason: `Invalid binding ID: ${val}` }, 2);
+        binding = val;
+        i += 2;
+      } else if (a.startsWith('-') || rawUrl !== null) {
+        return exitErr({ error: 'invalid_argument', reason: `Unexpected argument: ${a}` }, 2);
+      } else {
+        rawUrl = a;
+        i++;
+      }
+    }
+    return runReady(socketPath, defaults, socketOwnerOpts, rawUrl, binding);
   }
 
   if (!HTTP_VERBS.has(cmd)) return exitErr({ error: 'unknown_command', reason: `Unknown command: ${rawCmd}` }, 2);

@@ -83,7 +83,7 @@ Three successive blind red-team architecture reviews evaluated our design:
     - `"header"`: `{ "type": "header", "headerName": "X-API-Key", "field": "credential", "prefix": "" }` $\rightarrow$ `<headerName>: <prefix><secret>`
 * **Unconditional Vault-Carried Origin Check & Singleflight:**
   - The resolver executes `op item get <itemId> --vault <vault> --account <account> --format json --reveal` under a two-level singleflight mutex (keyed by `account` for biometric authorization and `account:vault:itemId` for item fetches, with a 45s child-process timeout decoupled from caller socket disconnect and a 30s negative-cache backoff on error/rejection).
-  - At-most-once `401` cache eviction per binding per 60s window prevents attacker-induced TouchID prompt loops.
+  - At-most-once `401` cache eviction per credential identity per 60s window (only when the rejected credential is still the cached one; see ADR-0011 §7) prevents attacker-induced TouchID prompt loops.
   - Origin Extraction Rule:
     1. If the 1Password item has a custom field labeled `sap_allowed_origin`, parse its comma/whitespace-separated origins and require one to canonicalize to `binding.origin`. If the field exists on the item but is empty or malformed, **fail closed** (do **not** fall back to `urls[].href`).
     2. Only when `sap_allowed_origin` is absent, require at least one entry in the item's `urls[].href` array to canonicalize to `binding.origin`.

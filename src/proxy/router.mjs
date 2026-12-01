@@ -1,6 +1,7 @@
 import { CONTROL_RE, QUERY_VALUE_CONTROL_RE } from '../shared/runtime.mjs';
 import { DEFAULT_CONFIRM_TTL_SECONDS } from './confirm.mjs';
 import { FORBIDDEN_GRAPHQL_QUERY_PARAMS, validateGraphqlTransportHeaders } from './graphql.mjs';
+import { checkCsrfCallerRequest } from './csrf.mjs';
 import {
   ALLOWED_METHODS,
   BASELINE_SAFE_HEADERS,
@@ -131,6 +132,48 @@ function getSingleHeader(headers, targetLower) {
   return { present: true, duplicate: false, value: found };
 }
 
+// Origin (+ optional -b binding ID) -> binding resolution shared by request routing and /__ready.
+// targetOrigin must already be canonical; bindingId must be null or a BINDING_ID_RE-valid string.
+export function resolveBinding(state, targetOrigin, bindingId = null) {
+  if (bindingId !== null) {
+    if (!Object.hasOwn(state.bindings, bindingId)) {
+      return errRes(404, 'unknown_binding', `Binding "${bindingId}" not found`, 'Check configured bindings with: sap doctor', { origin: targetOrigin });
+    }
+    const binding = state.bindings[bindingId];
+    if (binding.origin !== targetOrigin) {
+      return errRes(
+        400,
+        'origin_mismatch',
+        `Binding "${bindingId}" is pinned to ${binding.origin}, not ${targetOrigin}`,
+        'Use the matching origin or select the right binding with -b.',
+        { origin: targetOrigin, bindingId },
+      );
+    }
+    return { ok: true, binding };
+  }
+  const matches = Object.values(state.bindings).filter((b) => b.origin === targetOrigin);
+  if (matches.length === 0) {
+    return errRes(
+      404,
+      'host_not_configured',
+      `No binding configured for origin ${targetOrigin}`,
+      'Add a binding for this origin in hosts.json or run: sap doctor',
+      { origin: targetOrigin },
+    );
+  }
+  if (matches.length > 1) {
+    const candidates = matches.map((b) => b.id).sort();
+    return errRes(
+      409,
+      'ambiguous_binding',
+      `Multiple bindings match ${targetOrigin}: ${candidates.join(', ')}`,
+      `Re-run with -b <bindingId> (candidates: ${candidates.join(', ')})`,
+      { origin: targetOrigin, candidates },
+    );
+  }
+  return { ok: true, binding: matches[0] };
+}
+
 export function routeRequest({ method, url, headers = {}, rawHeaders = null, hasBody = false }, state) {
   if (!ALLOWED_METHODS.has(method)) return errRes(405, 'method_not_allowed', `Method ${method} is not allowed`, 'Use GET, HEAD, POST, PUT, PATCH, or DELETE.');
   if ((method === 'GET' || method === 'HEAD') && hasBody) return errRes(400, 'invalid_request', `${method} requests must not carry a body`, 'Remove the request body or use POST/PUT/PATCH.');
@@ -152,49 +195,13 @@ export function routeRequest({ method, url, headers = {}, rawHeaders = null, has
     return errRes(400, 'invalid_origin', err.message, 'Pass a canonical https:// origin.');
   }
 
-  let binding;
   const bindingHdr = getSingleHeader(headers, 'x-sap-binding');
-  if (bindingHdr.present) {
-    if (bindingHdr.duplicate || typeof bindingHdr.value !== 'string' || !BINDING_ID_RE.test(bindingHdr.value)) {
-      return errRes(400, 'invalid_binding', 'X-SAP-Binding must be a valid non-empty binding ID', 'Pass a valid binding ID with -b <bindingId>.', { origin: targetOrigin });
-    }
-    const bindingId = bindingHdr.value;
-    if (!Object.hasOwn(state.bindings, bindingId)) {
-      return errRes(404, 'unknown_binding', `Binding "${bindingId}" not found`, 'Check configured bindings with: sap doctor', { origin: targetOrigin });
-    }
-    binding = state.bindings[bindingId];
-    if (binding.origin !== targetOrigin) {
-      return errRes(
-        400,
-        'origin_mismatch',
-        `Binding "${bindingId}" is pinned to ${binding.origin}, not ${targetOrigin}`,
-        'Use the matching origin or select the right binding with -b.',
-        { origin: targetOrigin, bindingId },
-      );
-    }
-  } else {
-    const matches = Object.values(state.bindings).filter((b) => b.origin === targetOrigin);
-    if (matches.length === 0) {
-      return errRes(
-        404,
-        'host_not_configured',
-        `No binding configured for origin ${targetOrigin}`,
-        'Add a binding for this origin in hosts.json or run: sap doctor',
-        { origin: targetOrigin },
-      );
-    }
-    if (matches.length > 1) {
-      const candidates = matches.map((b) => b.id).sort();
-      return errRes(
-        409,
-        'ambiguous_binding',
-        `Multiple bindings match ${targetOrigin}: ${candidates.join(', ')}`,
-        `Re-run with -b <bindingId> (candidates: ${candidates.join(', ')})`,
-        { origin: targetOrigin, candidates },
-      );
-    }
-    binding = matches[0];
+  if (bindingHdr.present && (bindingHdr.duplicate || typeof bindingHdr.value !== 'string' || !BINDING_ID_RE.test(bindingHdr.value))) {
+    return errRes(400, 'invalid_binding', 'X-SAP-Binding must be a valid non-empty binding ID', 'Pass a valid binding ID with -b <bindingId>.', { origin: targetOrigin });
   }
+  const resolved = resolveBinding(state, targetOrigin, bindingHdr.present ? bindingHdr.value : null);
+  if (!resolved.ok) return resolved;
+  const { binding } = resolved;
 
   const meta = { origin: binding.origin, bindingId: binding.id };
   const qIdx = url.indexOf('?');
@@ -251,6 +258,11 @@ export function routeRequest({ method, url, headers = {}, rawHeaders = null, has
       'Verify allowed methods and paths in hosts.json.',
       meta,
     );
+  }
+
+  const csrfViolation = checkCsrfCallerRequest(binding, segments, headers);
+  if (csrfViolation) {
+    return errRes(csrfViolation.status, csrfViolation.error, csrfViolation.reason, csrfViolation.remediation, meta);
   }
 
   const rebuiltParams = new URLSearchParams();
@@ -359,7 +371,7 @@ export function validateRedirectHopTarget(binding, method, rawTarget) {
   }
 
   const policyEval = evaluatePolicy(binding.policy, method, segments);
-  if (!policyEval.allowed) {
+  if (!policyEval.allowed || checkCsrfCallerRequest(binding, segments, {})) {
     return {
       ok: false,
       status: 403,

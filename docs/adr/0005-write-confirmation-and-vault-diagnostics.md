@@ -1,6 +1,7 @@
 # ADR 0005: Out-of-Band Write Confirmation & Vault Diagnostics
 
 - **Status:** Accepted (Implemented in `v0.2.0`)
+- **Superseded in part by:** `ADR-0012` (`v0.7.0`): the dialog now has `Deny` · `View Request…` · `Allow` buttons with a `0`-default duration field (replacing `Allow Once` / `Allow (<ttl>s)`), shows the rendered request content (query values and body) instead of query keys and body size, passes the message via a `0600` file instead of `argv`, and uses one 180s decision deadline per request covering queue wait, dialogs, and the viewer (replacing the separate 45s queue and dialog caps; CLI UDS timeout 330s). The approval TTL is the whole number of seconds the user enters (`0` = this request only, max = the effective `confirmTtlSeconds`). Pipeline order, the bounded FIFO queue (`MAX_PENDING_CONFIRMATIONS = 8`), approval cache keys, and vault diagnostics below are unchanged.
 - **Date:** 2026-11-28
 - **Builds On:** `ADR-0001` (UDS & Host-Pinned Auth), `ADR-0002` (Host-Direct Routing), `ADR-0003` (Pluggable Secret Providers), `ADR-0004` (Embeddable Single-File Distribution)
 

@@ -1,6 +1,6 @@
 {
   "name": "skill-auth-proxy",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Zero-dependency Node.js Unix-socket authentication reverse proxy and embeddable CLI client",
   "type": "module",
   "bin": {

@@ -18,9 +18,12 @@ import { evaluateGraphqlRequest, GraphqlPolicyError } from './graphql.mjs';
 import { createOAuthManager } from './oauth.mjs';
 import { loadRouterConfig, routeRequest } from './router.mjs';
 import { createVaultResolver, VaultError } from './vault.mjs';
-import { appendAuditLog, forwardUpstream, readRequestBody } from './forward.mjs';
+import { appendAuditLog, buildRedactionPatterns, forwardUpstream, readRequestBody, scrubString } from './forward.mjs';
+import { buildReviewSnapshot, sha256Hex } from './review-render.mjs';
+import { sweepReviewDir } from './review-viewer.mjs';
 import { createControlRoutes } from './control-routes.mjs';
-import { sendProxyError } from './http-response.mjs';
+import { createCsrfManager, createReplayBudget, detachableWait } from './csrf.mjs';
+import { sendJson, sendProxyError } from './http-response.mjs';
 
 export function createProxyServer({
   state,
@@ -40,7 +43,22 @@ export function createProxyServer({
   const isHardened = Boolean(hardened);
   const effectiveIdleTimeoutMs = isHardened ? 0 : idleTimeoutMs;
   const effectiveOnIdle = isHardened ? null : onIdle;
-  const audit = (entry) => appendAuditLog(auditLogPath, entry);
+  // Single serialization boundary: every audit target field (incl. denials and errors) is scrubbed against
+  // the vault's active secrets and all live/retired anti-CSRF tokens before it is written.
+  const scrubAuditTargets = (entry) => {
+    const secrets = [...(vaultResolver?.getAllActiveSecrets?.() ?? []), ...(csrf?.getSecrets?.() ?? [])];
+    if (secrets.length === 0) return entry;
+    const { strings } = buildRedactionPatterns(secrets);
+    const out = { ...entry };
+    for (const k of ['pathname', 'reviewedPathname']) {
+      if (typeof out[k] === 'string') out[k] = scrubString(out[k], strings);
+    }
+    for (const k of ['queryKeys', 'reviewedQueryKeys']) {
+      if (Array.isArray(out[k])) out[k] = out[k].map((q) => (typeof q === 'string' ? scrubString(q, strings) : q));
+    }
+    return out;
+  };
+  const audit = (entry) => appendAuditLog(auditLogPath, scrubAuditTargets(entry));
   const mgr = confirmationManager ?? createConfirmationManager({ confirmImpl, notifyImpl, strictRoot });
   const vaultResolver = vault ?? createVaultResolver({
     strictRoot,
@@ -73,6 +91,19 @@ export function createProxyServer({
         })
       : null,
   });
+  // A 401 from a token endpoint rejects the credential just like a 401 on a proxied request (no replay).
+  const csrf = createCsrfManager({
+    fetchImpl,
+    audit,
+    onAuthRejected: (binding, cred) => {
+      if (binding.auth.type === 'oauth') {
+        vaultResolver.evictPositiveCache?.(binding.id, { expectedAccessToken: cred?.accessToken });
+      } else if (binding.auth.type !== 'cookie') {
+        vaultResolver.evictOn401(binding.id, { expectedCredential: cred });
+      }
+    },
+  });
+  const forwardWithCsrf = (opts) => csrf.forward(opts, forwardUpstream);
   const startedAt = Date.now();
   let inFlightRequests = 0;
   let boundSocketPath = null;
@@ -112,6 +143,13 @@ export function createProxyServer({
     startedAt,
     getInFlightRequests: () => inFlightRequests,
     getBoundLoginToken: () => boundLoginToken,
+    csrfProbe: csrf.createProbeHandler({
+      state,
+      vaultResolver,
+      sendJson,
+      redact: (msg, csrfSecrets) =>
+        scrubString(msg, buildRedactionPatterns([...vaultResolver.getAllActiveSecrets(), ...csrfSecrets]).strings),
+    }),
   });
 
   const server = http.createServer(async (req, res) => {
@@ -199,7 +237,13 @@ export function createProxyServer({
         }
       }
 
+      if (reqBody.length > 0) {
+        baseAudit.bodyBytes = reqBody.length;
+        baseAudit.bodySha256 = sha256Hex(reqBody);
+      }
+
       let confirmAudit = {};
+      let reviewApproved = false;
       if (effectiveConfirm) {
         if (!res.writableEnded && (res.destroyed || res.closed || req.socket?.destroyed)) {
           reqAbort.abort('client_disconnected');
@@ -215,10 +259,27 @@ export function createProxyServer({
             contentType: routed.forwardHeaders['content-type'] ?? null,
             confirm: effectiveConfirm,
             graphql: graphqlMeta,
+            // ADR-0012 §3: the review snapshot is built from exactly what will be forwarded.
+            ...(effectiveConfirm.mode === 'dialog'
+              ? {
+                  targetUrl: routed.upstreamUrl,
+                  review: buildReviewSnapshot({ method, url: routed.upstreamUrl, headers: routed.forwardHeaders, body: reqBody }),
+                  redaction: buildRedactionPatterns([...vaultResolver.getAllActiveSecrets(), ...csrf.getSecrets()]),
+                }
+              : {}),
           },
           { signal: reqAbort.signal },
         );
         confirmAudit = { confirmMode: conf.mode, confirmOutcome: conf.outcome };
+        if (conf.mode === 'dialog') {
+          confirmAudit.reviewedPathname = routed.pathname;
+          confirmAudit.reviewedQueryKeys = routed.queryKeys;
+        }
+        if (conf.reviewOpened) confirmAudit.reviewOpened = true;
+        // Only an interactive Allow ('approved', or 'approved_cached' = Allow that also recorded a TTL) covers
+        // redirect hops wholesale. A TTL cache hit ('cached') covers a hop only through isCacheApproved() for
+        // that hop's own patterns (forward.mjs).
+        reviewApproved = conf.ok && (conf.outcome === 'approved' || conf.outcome === 'approved_cached');
         if (!conf.ok) {
           audit({ ...baseAudit, ...confirmAudit, status: conf.status, decision: 'deny', errorCode: conf.code });
           if (!res.writableEnded && !res.destroyed) {
@@ -228,60 +289,81 @@ export function createProxyServer({
         }
       }
 
+      const auditDisconnected = () =>
+        audit({ ...baseAudit, ...confirmAudit, status: 499, decision: 'deny', errorCode: 'client_disconnected' });
+      if (reqAbort.signal.aborted) return auditDisconnected();
+
       let cred;
       try {
-        cred = await vaultResolver.resolveCredentials(routed.binding);
+        // ADR-0012 §6: a disconnected client stops waiting; shared provider work is left to its other waiters.
+        cred = await detachableWait(vaultResolver.resolveCredentials(routed.binding), reqAbort.signal);
       } catch (err) {
+        if (err?.code === 'client_disconnected') return auditDisconnected();
         const status = err instanceof VaultError ? err.status : 502;
         const code = err instanceof VaultError ? err.code : 'vault_error';
         audit({ ...baseAudit, ...confirmAudit, status, decision: 'deny', errorCode: code });
         return sendProxyError(res, status, code, err.message, err.remediation || 'Run: sap unlock');
       }
+      if (reqAbort.signal.aborted) return auditDisconnected();
 
+      // One approved request is replayed at most once in total (CSRF refresh or 401 re-auth, whichever comes first).
+      const replayBudget = createReplayBudget();
       const forwardOpts = {
         routed,
         reqBody,
         fetchImpl,
         confirmationManager: mgr,
+        reviewApproved,
+        signal: reqAbort.signal,
+        replayBudget,
       };
 
       let upstream;
       try {
-        upstream = await forwardUpstream({ ...forwardOpts, cred, activeSecrets: vaultResolver.getAllActiveSecrets() });
+        upstream = await forwardWithCsrf({ ...forwardOpts, cred, activeSecrets: vaultResolver.getAllActiveSecrets() });
       } catch (err) {
+        if (err?.code === 'client_disconnected') return auditDisconnected();
         const status = err.status || 502;
         const code = err.code || 'upstream_error';
         audit({ ...baseAudit, ...confirmAudit, status, decision: status < 500 ? 'deny' : 'error', errorCode: code });
-        return sendProxyError(res, status, code, err.message, 'Retry or check upstream availability.');
+        return sendProxyError(res, status, code, err.message, err.remediation || 'Retry or check upstream availability.');
       }
 
+      // S2: a 401 on a later redirect hop (e.g. POST -> 303 -> GET) evicts credentials but never replays the write.
+      const mayReplay401 = () =>
+        replayBudget.remaining > 0 && (upstream.finalMethod ?? method) === method && !reqAbort.signal.aborted;
       if (upstream.status === 401) {
         if (routed.binding.auth.type === 'oauth') {
           vaultResolver.evictPositiveCache?.(routed.binding.id, { expectedAccessToken: cred.accessToken });
-          if (cred.canRefresh && vaultResolver.claimOAuth401Retry?.(routed.binding.id)) {
+          if (reqAbort.signal.aborted) return auditDisconnected();
+          if (cred.canRefresh && mayReplay401() && vaultResolver.claimOAuth401Retry?.(routed.binding.id)) {
             let refreshed;
             try {
-              refreshed = await vaultResolver.resolveCredentials(routed.binding, {
-                forceRefreshAccessToken: cred.accessToken,
-              });
+              refreshed = await detachableWait(
+                vaultResolver.resolveCredentials(routed.binding, { forceRefreshAccessToken: cred.accessToken }),
+                reqAbort.signal,
+              );
             } catch (err) {
+              if (err?.code === 'client_disconnected') return auditDisconnected();
               const status = err instanceof VaultError ? err.status : 502;
               const code = err instanceof VaultError ? err.code : 'vault_error';
               audit({ ...baseAudit, ...confirmAudit, status, decision: 'deny', errorCode: code });
               return sendProxyError(res, status, code, err.message, err.remediation || `Run: sap login ${routed.binding.id}`);
             }
-            if (refreshed && refreshed.accessToken !== cred.accessToken) {
+            if (reqAbort.signal.aborted) return auditDisconnected();
+            if (refreshed && refreshed.accessToken !== cred.accessToken && replayBudget.take()) {
               try {
-                upstream = await forwardUpstream({
+                upstream = await forwardWithCsrf({
                   ...forwardOpts,
                   cred: refreshed,
                   activeSecrets: vaultResolver.getAllActiveSecrets(),
                 });
               } catch (err) {
+                if (err?.code === 'client_disconnected') return auditDisconnected();
                 const status = err.status || 502;
                 const code = err.code || 'upstream_error';
                 audit({ ...baseAudit, ...confirmAudit, status, decision: status < 500 ? 'deny' : 'error', errorCode: code });
-                return sendProxyError(res, status, code, err.message, 'Retry or check upstream availability.');
+                return sendProxyError(res, status, code, err.message, err.remediation || 'Retry or check upstream availability.');
               }
               if (upstream.status === 401) {
                 vaultResolver.evictPositiveCache?.(routed.binding.id, { expectedAccessToken: refreshed.accessToken });
@@ -289,42 +371,58 @@ export function createProxyServer({
             }
           }
         } else if (routed.binding.auth.type === 'cookie') {
-          vaultResolver.evictCookiePartition?.(routed.binding.id, routed.binding.origin);
-          if (vaultResolver.claimCookie401Retry?.(routed.binding.id)) {
+          // Only evict the session that received the 401. A healthy replacement (newer generation, e.g. a concurrent
+          // re-login) is neither evicted nor replaced by another login: the one permitted replay reuses it.
+          const failedGeneration = upstream.cookieGeneration;
+          vaultResolver.evictCookiePartition?.(routed.binding.id, routed.binding.origin, {
+            expectedGeneration: failedGeneration,
+          });
+          if (reqAbort.signal.aborted) return auditDisconnected();
+          const hasReplacement = vaultResolver.hasReplacementCookieSession?.(routed.binding, failedGeneration) === true;
+          if (mayReplay401() && (hasReplacement || vaultResolver.claimCookie401Retry?.(routed.binding.id))) {
             let relogged;
             try {
-              relogged = await vaultResolver.resolveCredentials(routed.binding, { force: true });
+              relogged = await detachableWait(
+                vaultResolver.resolveCredentials(routed.binding, { force: true, failedCookieGeneration: failedGeneration }),
+                reqAbort.signal,
+              );
             } catch (err) {
+              if (err?.code === 'client_disconnected') return auditDisconnected();
               const status = err instanceof VaultError ? err.status : 502;
               const code = err instanceof VaultError ? err.code : 'vault_error';
               audit({ ...baseAudit, ...confirmAudit, status, decision: 'deny', errorCode: code });
               return sendProxyError(res, status, code, err.message, err.remediation || 'Run: sap unlock');
             }
+            if (reqAbort.signal.aborted) return auditDisconnected();
+            replayBudget.take();
             try {
-              upstream = await forwardUpstream({
+              upstream = await forwardWithCsrf({
                 ...forwardOpts,
                 cred: relogged,
                 activeSecrets: vaultResolver.getAllActiveSecrets(),
               });
             } catch (err) {
+              if (err?.code === 'client_disconnected') return auditDisconnected();
               const status = err.status || 502;
               const code = err.code || 'upstream_error';
               audit({ ...baseAudit, ...confirmAudit, status, decision: status < 500 ? 'deny' : 'error', errorCode: code });
-              return sendProxyError(res, status, code, err.message, 'Retry or check upstream availability.');
+              return sendProxyError(res, status, code, err.message, err.remediation || 'Retry or check upstream availability.');
             }
             if (upstream.status === 401) {
-              vaultResolver.evictCookiePartition?.(routed.binding.id, routed.binding.origin);
+              vaultResolver.evictCookiePartition?.(routed.binding.id, routed.binding.origin, {
+                expectedGeneration: upstream.cookieGeneration,
+              });
             }
           }
         } else {
-          vaultResolver.evictOn401(routed.binding.id);
+          vaultResolver.evictOn401(routed.binding.id, { expectedCredential: cred });
         }
       }
       audit({
         ...baseAudit,
         pathname: upstream.finalPathname ?? baseAudit.pathname,
         queryKeys: upstream.finalQueryKeys ?? baseAudit.queryKeys,
-        ...(upstream.redirectCount > 0 ? { redirectCount: upstream.redirectCount } : {}),
+        ...(upstream.redirectCount > 0 ? { redirectCount: upstream.redirectCount, finalMethod: upstream.finalMethod } : {}),
         ...confirmAudit,
         status: upstream.status,
         decision: 'allow',
@@ -379,11 +477,19 @@ export function createProxyServer({
           return;
         }
 
+        // ADR-0012 §5: review files live under the runtime dir; leftovers are swept only once the socket is ours.
+        const runtimeDir = path.dirname(path.resolve(sockPath));
+        mgr.setRuntimeDir?.(runtimeDir);
+        try { sweepReviewDir(runtimeDir); } catch (err) {
+          process.stderr.write(`warning: review_sweep_failed: ${err.message}\n`);
+        }
+
         resetIdleTimer();
         evictTimer = setInterval(() => {
           vaultResolver.evictExpired();
           mgr.evictExpired();
           oauthManager.evictExpired();
+          csrf.evictExpired();
         }, 60_000);
         evictTimer.unref();
         resolve({ socketPath: sockPath, inode: boundSocketInode });

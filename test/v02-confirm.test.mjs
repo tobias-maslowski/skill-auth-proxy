@@ -149,7 +149,7 @@ test('v0.2 dialog sanitization: Content-Type MIME essence, Unicode fillers, comb
   });
   assert.ok(msg.includes('Body: 512 bytes (application/json)'));
   assert.ok(!msg.includes('Click Allow Now'));
-  assert.ok(msg.includes('Cache scope if allowed: POST /repos/*/*/issues (120s)'));
+  assert.ok(msg.includes('A value above 0 covers: POST /repos/*/*/issues\n'));
   assert.ok(msg.includes('…'));
 });
 
@@ -164,34 +164,36 @@ test('v0.2 defaultOsascriptDialog parses tokens & static argv safely (including 
   const resolveBin = () => '/usr/bin/osascript';
 
   const exec = fakeExec([
-    { stdout: 'ALLOW_ONCE\n' },
-    { stdout: 'ALLOW_TTL\n' },
+    { stdout: 'ALLOW\n0\n' },
+    { stdout: 'ALLOW\n90\n' },
     { stdout: 'DENIED\n' },
     { stdout: 'TIMEOUT\n' },
     { err: Object.assign(new Error('exit 1'), { code: 1 }), stderr: 'execution error: No user interaction allowed. (-1713)' },
   ]);
 
-  const payload = '" & do shell script "id" & "';
-  const r1 = await defaultOsascriptDialog({ message: payload, effectiveTtlSeconds: 0, platform: 'darwin', execFileImpl: exec, resolveBinaryImpl: resolveBin });
-  assert.equal(r1.outcome, 'approved');
+  // ADR-0012: the message travels via a private file; argv carries only its path, the TTL max and the timeout.
+  const payload = '/private/run/review/" & do shell script "id" & ".msg.txt';
+  const r1 = await defaultOsascriptDialog({ messagePath: payload, effectiveTtlSeconds: 0, platform: 'darwin', execFileImpl: exec, resolveBinaryImpl: resolveBin });
+  assert.deepEqual(r1, { outcome: 'allow', ttlInput: '0' });
   assert.equal(seenArgs[0].args[0], '-e');
   assert.ok(!seenArgs[0].args[1].includes(payload), 'Payload must never be interpolated into AppleScript source');
-  assert.equal(seenArgs[0].args[3], payload);
+  assert.deepEqual(seenArgs[0].args.slice(2), ['--', payload, '0', '180']);
 
-  const r2 = await defaultOsascriptDialog({ message: 'm', effectiveTtlSeconds: 120, platform: 'darwin', execFileImpl: exec, resolveBinaryImpl: resolveBin });
-  assert.equal(r2.outcome, 'approved_cached');
+  const r2 = await defaultOsascriptDialog({ messagePath: 'm', effectiveTtlSeconds: 120, platform: 'darwin', execFileImpl: exec, resolveBinaryImpl: resolveBin });
+  assert.deepEqual(r2, { outcome: 'allow', ttlInput: '90' });
+  assert.equal(seenArgs[1].args[4], '120');
 
-  const r3 = await defaultOsascriptDialog({ message: 'm', effectiveTtlSeconds: 120, platform: 'darwin', execFileImpl: exec, resolveBinaryImpl: resolveBin });
+  const r3 = await defaultOsascriptDialog({ messagePath: 'm', effectiveTtlSeconds: 120, platform: 'darwin', execFileImpl: exec, resolveBinaryImpl: resolveBin });
   assert.equal(r3.outcome, 'denied');
 
-  const r4 = await defaultOsascriptDialog({ message: 'm', effectiveTtlSeconds: 120, platform: 'darwin', execFileImpl: exec, resolveBinaryImpl: resolveBin });
+  const r4 = await defaultOsascriptDialog({ messagePath: 'm', effectiveTtlSeconds: 120, platform: 'darwin', execFileImpl: exec, resolveBinaryImpl: resolveBin });
   assert.equal(r4.outcome, 'timeout');
 
-  const r5 = await defaultOsascriptDialog({ message: 'm', effectiveTtlSeconds: 120, platform: 'darwin', execFileImpl: exec, resolveBinaryImpl: resolveBin });
+  const r5 = await defaultOsascriptDialog({ messagePath: 'm', effectiveTtlSeconds: 120, platform: 'darwin', execFileImpl: exec, resolveBinaryImpl: resolveBin });
   assert.equal(r5.outcome, 'unavailable');
 
   // Non-macOS fails closed
-  const r6 = await defaultOsascriptDialog({ message: 'm', effectiveTtlSeconds: 120, platform: 'linux' });
+  const r6 = await defaultOsascriptDialog({ messagePath: 'm', effectiveTtlSeconds: 120, platform: 'linux' });
   assert.equal(r6.outcome, 'unavailable');
 });
 
@@ -205,7 +207,7 @@ test('v0.2 confirmation manager: per-template cache, overlapping TTL math, FIFO 
   const mgr = createConfirmationManager({
     now: () => clock,
     maxPending: 2,
-    confirmImpl: async ({ signal }) => {
+    confirmImpl: async ({ signal, effectiveTtlSeconds }) => {
       dialogCalls++;
       if (dialogCalls === 1) {
         releaseFirst();
@@ -214,7 +216,7 @@ test('v0.2 confirmation manager: per-template cache, overlapping TTL math, FIFO 
           signal?.addEventListener('abort', () => resolve({ outcome: 'client_disconnected' }), { once: true });
         });
       }
-      return { outcome: 'approved_cached' };
+      return { outcome: 'allow', ttlInput: String(effectiveTtlSeconds) };
     },
   });
 
@@ -239,7 +241,7 @@ test('v0.2 confirmation manager: per-template cache, overlapping TTL math, FIFO 
   assert.equal(r3.code, 'confirmation_queue_full');
 
   // Approve request 1 with TTL -> queued request 2 should reuse cache without opening a 2nd dialog!
-  resolveFirstDialog({ outcome: 'approved_cached' });
+  resolveFirstDialog({ outcome: 'allow', ttlInput: '120' });
   const [r1, r2] = await Promise.all([p1, p2]);
   assert.equal(r1.outcome, 'approved_cached');
   assert.equal(r2.outcome, 'cached');
@@ -293,7 +295,7 @@ test('v0.2 E2E daemon: confirm runs BEFORE vault, audit logs confirmMode/Outcome
 
   let vaultCalls = 0;
   const notifications = [];
-  const dialogOutcomes = ['denied', 'timeout', 'approved'];
+  const dialogOutcomes = ['denied', 'timeout', 'allow'];
 
   const vault = createVaultResolver({
     executors: {
@@ -317,7 +319,7 @@ test('v0.2 E2E daemon: confirm runs BEFORE vault, audit logs confirmMode/Outcome
     state,
     vault,
     auditLogPath,
-    confirmImpl: async () => ({ outcome: dialogOutcomes.shift() || 'denied' }),
+    confirmImpl: async () => ({ outcome: dialogOutcomes.shift() || 'denied', ttlInput: '0' }),
     notifyImpl: async (payload) => {
       notifications.push({ kind: 'confirm_notify', ...payload });
       return { ok: true };
@@ -401,12 +403,12 @@ test('v0.2 E2E daemon: confirm runs BEFORE vault, audit logs confirmMode/Outcome
 test('v0.2 adversarial: Allow Once non-caching, cross-method/binding isolation, active shutdown, notify throttling, & client disconnect', async () => {
   // 1. Allow Once does NOT cache; cross-method & cross-binding caches are strictly isolated
   let calls = 0;
-  const outcomes = ['approved', 'approved_cached', 'approved_cached', 'approved_cached'];
+  const outcomes = ['0', '120', '120', '120'];
   const mgr = createConfirmationManager({
     maxConcurrentNotifications: 1,
     confirmImpl: async () => {
       calls++;
-      return { outcome: outcomes.shift() };
+      return { outcome: 'allow', ttlInput: outcomes.shift() };
     },
     notifyImpl: async () => {
       await new Promise((r) => setTimeout(r, 25));
