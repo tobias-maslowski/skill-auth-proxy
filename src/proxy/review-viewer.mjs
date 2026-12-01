@@ -8,6 +8,19 @@ import { buildCleanEnv, currentUid, resolveSystemBinary, verifyPrivateDir } from
 
 export const REVIEW_DIR_NAME = 'review';
 export const VIEWER_KILL_GRACE_MS = 1_000;
+export const VIEWER_ACTIVATE_TIMEOUT_MS = 5_000;
+// qlmanage started by the daemon opens behind the frontmost app; activate it by PID (argv, never interpolated).
+export const ACTIVATE_JXA = [
+  "ObjC['import']('AppKit');",
+  'function run(argv) {',
+  '  const pid = parseInt(argv[0], 10);',
+  '  for (let i = 0; i < 15; i++) {',
+  '    const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);',
+  '    if (!app.isNil()) { app.activateWithOptions($.NSApplicationActivateAllWindows); if (app.active) return; }',
+  '    delay(0.2);',
+  '  }',
+  '}',
+].join('\n');
 const REVIEW_FILE_RE = /^[0-9a-f]{32}(?:\.[a-z]+)?\.txt$/;
 
 /** Verify (and create on first use) `<runtimeDir>/review` with the runtime-dir rules: 0700, owner, realpath, no symlink. */
@@ -125,7 +138,21 @@ export function launchQuickLook(file, {
     let spawned = false;
     child.once('spawn', () => {
       spawned = true;
+      bringToFront(child.pid, { strictRoot, spawnImpl, resolveBinaryImpl });
       resolve({ pid: child.pid, exited: exitedP, kill });
     });
   });
+}
+
+/** Best effort: failure leaves the viewer open, just not focused. */
+function bringToFront(pid, { strictRoot, spawnImpl, resolveBinaryImpl }) {
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  try {
+    const bin = resolveBinaryImpl('osascript', { dirs: ['/usr/bin'], strictRoot });
+    const p = spawnImpl(bin, ['-l', 'JavaScript', '-e', ACTIVATE_JXA, String(pid)], { stdio: 'ignore', env: buildCleanEnv() });
+    p.once?.('error', () => {});
+    const timer = setTimeout(() => { try { p.kill('SIGKILL'); } catch {} }, VIEWER_ACTIVATE_TIMEOUT_MS);
+    timer.unref?.();
+    p.once?.('exit', () => clearTimeout(timer));
+  } catch {}
 }

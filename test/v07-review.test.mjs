@@ -593,6 +593,10 @@ test('ADR-0012 #6 viewer: dialog hidden while viewing; viewer killed and files r
     assert.equal(spawned[0].bin, '/usr/bin/qlmanage');
     assert.deepEqual(spawned[0].args, ['-p', '-c', 'public.plain-text', '/r/review/f.txt']);
     assert.equal(spawned[0].opts.env.PATH, undefined);
+    assert.deepEqual(spawned[1].args.slice(0, 2), ['-l', 'JavaScript']);
+    assert.equal(spawned[1].args.at(-1), '4242');
+    assert.ok(!spawned[1].args[3].includes('4242'), 'pid is passed as argv, not interpolated');
+    assert.equal(spawned[1].opts.env.PATH, undefined);
     viewer.kill();
     await viewer.exited;
     assert.deepEqual(spawned[0].child.signals, ['SIGTERM']);

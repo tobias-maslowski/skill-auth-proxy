@@ -88,7 +88,7 @@ Message order (trusted text outside the delimiters):
 1. Render the full snapshot (§3; uncapped up to 1 MiB of rendered text, then head and tail with an explicit gap marker; `⚠ NOT REVIEWABLE` labels always included) to `<runtimeDir>/review/<128-bit random>.txt`.
    - `review/` is verified like the runtime dir (`0700`, owner, `realpath`, no symlink) before every use; the file is `0600` and created with `O_CREAT | O_EXCL | O_NOFOLLOW`.
    - Always `.txt`, so the file never opens in a browser or an app chosen by content type.
-2. Spawn `/usr/bin/qlmanage -p -c public.plain-text <file>` with `stdio: 'ignore'` and the clean env. Resolve it via `resolveSystemBinary` with the profile's `strictRoot`.
+2. Spawn `/usr/bin/qlmanage -p -c public.plain-text <file>` with `stdio: 'ignore'` and the clean env. Resolve it via `resolveSystemBinary` with the profile's `strictRoot`. Because a daemon-spawned `qlmanage` opens behind the frontmost app, the daemon then runs a best-effort `osascript -l JavaScript` helper (same binary resolution and clean env, 5s kill timeout) that activates the viewer by PID, passed as an argument and never interpolated into the script. Failure leaves the viewer open but unfocused.
 3. The dialog is **not** re-shown while the viewer runs (avoids focus fights). It re-appears when the viewer exits, or is killed at the remaining decision deadline.
 4. If `qlmanage` fails to launch, the dialog re-appears with an error line.
 5. One viewer per request. The viewer (`SIGTERM`, then `SIGKILL`) and its file are removed on decision, deadline, client disconnect, and daemon shutdown. Leftover files in `review/` are swept after the daemon has bound its socket.
