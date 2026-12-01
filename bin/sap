@@ -256,7 +256,7 @@ async function main() {
       'Usage: sap [--socket <path>] [-b <binding>] <get|head|post|put|patch|delete> <https://host/path> [-H "Key: Val"] [-d <body|@->] [--json <json>]\n' +
         '       sap [--socket <path>] [-b <binding>] ready <https://host>\n' +
         '       sap [--socket <path>] login [--device | --no-browser] <binding>\n' +
-        '       sap setup <fragment.json> [--as <bindingId>] | sap setup --remove <pluginId>\n' +
+        '       sap setup <fragment.json> [--as <bindingId>] | sap setup --check <fragment.json> | sap setup --remove <pluginId>\n' +
         '       sap install --hardened [--config <path> [--expect-base <sha256>] [--expect-config <sha256>]] [--prefix <absPath>] [--plist-dir <absPath>] [--seatbelt-out <path>] [--user <username>] [--dry-run]\n' +
         '       sap uninstall --hardened [--prefix <absPath>] [--plist-dir <absPath>] [--user <username>] [--purge-config] [--dry-run]\n' +
         '       sap [--socket <path>] <unlock [--all | binding...]|doctor [--hardened] [--prefix <absPath>] [--vault] [--probe] [binding...]|status|stop|restart|version>\n',
@@ -362,9 +362,14 @@ async function main() {
     let fragmentPath = null;
     let asId = null;
     let removePlugin = null;
+    let check = false;
     while (i < argv.length) {
       const a = argv[i];
-      if (a === '--as' || a === '--remove') {
+      if (a === '--check') {
+        if (check) return exitErr({ error: 'invalid_argument', reason: 'Duplicate --check flag' }, 2);
+        check = true;
+        i++;
+      } else if (a === '--as' || a === '--remove') {
         if ((a === '--as' ? asId : removePlugin) !== null) {
           return exitErr({ error: 'invalid_argument', reason: `Duplicate ${a} flag` }, 2);
         }
@@ -387,6 +392,7 @@ async function main() {
         fragmentPath,
         asId,
         removePlugin,
+        check,
         hardened: Boolean(defaults.hardened),
         hardenedConfigPath: defaults.hardened ? defaults.configPath : null,
         hardenedInstall: hardenedMeta

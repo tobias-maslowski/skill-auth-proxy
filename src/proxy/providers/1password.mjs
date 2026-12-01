@@ -184,8 +184,8 @@ export const onePasswordProvider = Object.freeze({
   setup: Object.freeze({
     itemLabel: '1Password item',
     fields: Object.freeze([
-      Object.freeze({ key: 'account', label: '1Password account (sign-in address or ID)', required: false, hintable: true }),
-      Object.freeze({ key: 'vault', label: 'Vault name or ID', required: true, hintable: false }),
+      Object.freeze({ key: 'account', label: '1Password account (sign-in address or ID)', required: false, hintable: true, reusable: true }),
+      Object.freeze({ key: 'vault', label: 'Vault name or ID', required: true, hintable: false, reusable: true }),
       Object.freeze({ key: 'itemId', label: 'Item name or ID', required: true, hintable: false }),
     ]),
   }),

@@ -89,6 +89,19 @@ test('displaySafe neutralizes ANSI, bidi, and control characters', () => {
   assert.doesNotMatch(s, /[\x1b\u202E\n]/);
 });
 
+test('setup --check validates a fragment without a TTY and never touches hosts.json', async () => {
+  const { configPath, cfgDir } = tmpCfg();
+  const good = writeFragment(cfgDir + '-f', baseFragment());
+  const res = await runCli(['setup', '--check', good]);
+  assert.equal(res.status, 0);
+  assert.deepEqual(JSON.parse(res.stdout), { ok: true, checked: true, pluginId: 'acme', bindings: ['gh'] });
+  assert.equal(fs.existsSync(configPath), false);
+  const bad = writeFragment(cfgDir + '-f', baseFragment({ gh: { ...GH, secret: 'x' } }), 'bad.json');
+  const res2 = await runCli(['setup', '--check', bad]);
+  assert.notEqual(res2.status, 0);
+  assert.equal(res2.stdout, '');
+});
+
 test('setup refuses without a TTY and never writes', async () => {
   const { configPath, cfgDir } = tmpCfg();
   const frag = writeFragment(cfgDir + '-f', baseFragment());
@@ -165,6 +178,15 @@ test('origin change forces explicit remap confirmation', async () => {
   const { prompter } = await setup({ fragmentPath: v2, userConfigPath: configPath }, ['y', 'n', 'a.1password.com', 'V', 'I-new', 'y']);
   assert.match(prompter.text(), /credential use changed/);
   assert.equal(JSON.parse(fs.readFileSync(configPath)).secrets.gh.ref.itemId, 'I-new');
+});
+
+test('account and vault typed for one binding become the Enter default for the next binding', async () => {
+  const { configPath, cfgDir } = tmpCfg();
+  const frag = writeFragment(cfgDir + '-f', baseFragment({ gh: GH, x: { ...GH, origin: 'https://x.example.com' } }));
+  await setup({ fragmentPath: frag, userConfigPath: configPath }, ['y', 'a.1password.com', 'V', 'I1', '', '', 'I2', 'y']);
+  const raw = JSON.parse(fs.readFileSync(configPath));
+  assert.deepEqual(raw.secrets.gh.ref, { account: 'a.1password.com', vault: 'V', itemId: 'I1' });
+  assert.deepEqual(raw.secrets.x.ref, { account: 'a.1password.com', vault: 'V', itemId: 'I2' });
 });
 
 test('collisions with personal or other-plugin bindings fail closed; --as installs a second instance', async () => {

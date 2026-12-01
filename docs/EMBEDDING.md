@@ -11,13 +11,13 @@
 > [!IMPORTANT]
 > **Human-only boundary.** Only edit files in the plugin repository. Never run `sap setup`, `sap login`, or `sap install`. Never edit `hosts.json`, run `op`, or read, print, or ask for secrets. Never put secret values or vault, item, or account references into the plugin. Those steps belong to the user; list them in the hand-off (step 9).
 
-1. **Inventory credentialed calls.** Search skills, scripts, and MCP configs for `Authorization`, `Bearer`, `curl -u`, custom token headers, `op run`, `op read`, `op://`, credential wrappers (e.g. `creds-run.sh`), and `*_TOKEN`/`*_API_KEY`/`*_PASSWORD`/`*_SECRET` env vars. For each call, record the origin, auth scheme, HTTP methods, path patterns, and whether it writes or uses GraphQL.
+1. **Inventory credentialed calls.** Search skills, agents (`agents/*.agent.md`), scripts, MCP configs, `instructions.md`, and the README for `Authorization`, `Bearer`, `curl -u`, custom token headers, `op run`, `op read`, `op://`, credential wrappers (e.g. `creds-run.sh`), and `*_TOKEN`/`*_API_KEY`/`*_PASSWORD`/`*_SECRET` env vars. For each call, record the origin, auth scheme, HTTP methods, path patterns, and whether it writes or uses GraphQL.
 2. **Check fit.** Migrate only calls to `https://` origins whose auth is `bearer`, `basic`, `header`, `oauth`, or `cookie`. For MCP servers, first decide whether to migrate at all ([§7](#7-replacing-mcp-servers-with-sap-skills)); by default, migrate only local servers that hold credentials. Leave everything else (mTLS, signed requests, non-HTTP CLIs, MCP servers kept or failing §7) unchanged, and list it as *not migrated* in the hand-off.
 3. **Vendor the runtime** ([§1](#1-build--vendor-the-single-file-runtime)) and **add the wrapper** ([§2](#2-add-a-plugin-anchored-wrapper-scriptssap)). Both must be mode `0755`, and the vendored version must be `>= 0.7.0` (needed for `sap ready` and `csrf`). Do not add `bin.sap` to `plugin.json`.
 4. **Write `config/sap-fragment.json`** ([§4](#4-ship-a-binding-fragment--authmd-v06-adr-0009)):
    - Use one binding per origin and credential, with binding IDs prefixed by the plugin ID.
    - Apply least privilege: `allow` only the methods and paths from step 1. Prefer allow-lists to `deny` rules: servers may map other URL forms (selectors, extensions, aliases) to a denied resource.
-   - Add `"confirm": "dialog"` on write rules.
+   - Add `"confirm": "dialog"` on write rules. A read-only `POST` (e.g. a search endpoint) is not a write for this purpose: leave `confirm` off and say so in `hints`, otherwise users get a dialog per query.
    - Use `policy.graphql` for GraphQL endpoints (see `hosts.example.json`).
    - If writes need an anti-CSRF token, add a `csrf` block ([§4](#4-ship-a-binding-fragment--authmd-v06-adr-0009)) instead of fetching the token in the skill.
    - In `hints`, describe a **dedicated, least-privilege credential** whose server-side permissions match the policy (not an admin account), plus its scopes. `sap` limits which requests are sent, not what the server lets the credential do: targets the server reads from the body or query values (e.g. batch endpoints, `?path=`, GraphQL variables) are outside the policy ([ADR-0012](adr/0012-credential-scoped-authority-and-request-review.md)).
@@ -32,19 +32,32 @@
    | `op run -- <cmd>` / `creds-run.sh <cmd>` | Drop the wrapper; call `sap` directly |
    | Several credentials for one origin | `"${PLUGIN_ROOT}/scripts/sap" -b <bindingId> get '<url>'` |
 
+   Vendoring a bundle is a file copy (`cp` + `chmod 0755`); the create/edit-only rule applies to hand-written files. Bump the plugin version if the plugin's own rules require it for behaviour changes.
+
+   Plan for a **hybrid state**: calls that stay unmigrated (git over HTTPS, `basic` with empty password, MCP servers kept by choice) keep their credential env vars and wrappers. Keep their setup documented, remove only the credential setup of migrated sources, and say in the hand-off which tokens are still needed.
+
+   Constraints to plan for:
+   - **Binding IDs are not skill names.** If the plugin's skills share the binding prefix (e.g. a `acme-` plugin with a `acme-gitlab` binding), skill-reference linters may flag backticked binding IDs; adjust the linter or pick a distinct prefix.
+   - **Restrictions `policy` cannot express** (a Jira project key in a JQL query, a Kibana index in a body, a GitLab commit path) belong in `hints` as least-privilege credential requirements.
+   - **`-b` is mandatory** whenever several bindings share an origin (e.g. Jira and a wiki on one host); otherwise `409 ambiguous_binding`. Document it in the §6 block and every example.
+   - **Responses are body-only**: headers such as `Link` or `X-Next-Page` are not readable, so paginate with query parameters (`page=`, `startAt=`, cursors in the body).
+   - **`basic` auth needs both fields non-empty** (`usernameField` and `passwordField` items). APIs that take a token as username with an empty password (e.g. SonarQube) do not fit: list them as *not migrated* or use `bearer`/`header` if the server accepts it.
+
    Single-quote URLs. Never pass `Authorization`, `Cookie`, or `X-SAP-*` headers (`sap` rejects them). Use `-H` only for non-auth headers.
-6. **Add the [§6](#6-skillmd-snippet-calling-apis-with-sap) block** to every `SKILL.md` that calls `sap`.
+6. **Add the [§6](#6-skillmd-snippet-calling-apis-with-sap) block** to every `SKILL.md` that calls `sap`. If workflow skills delegate to per-service skills, put the full block in the service skills and have the workflow skills reference them instead of duplicating it.
 7. **Write `AUTH.md`** from the [§4](#4-ship-a-binding-fragment--authmd-v06-adr-0009) template. Remove obsolete token env vars, credential setup scripts, and `op run` instructions.
 8. **Verify** (agent-runnable):
    - Repeating the step 1 search finds no leftovers in migrated skills or scripts.
    - `"${PLUGIN_ROOT}/scripts/sap" version` prints `{"version":"0.7.x",...}`.
-   - `config/sap-fragment.json` parses as JSON and contains no secret keys.
+   - `config/sap-fragment.json` parses as JSON, has a top-level `"plugin"` ID, and contains no secret keys. Run `"${PLUGIN_ROOT}/scripts/sap" setup --check config/sap-fragment.json` (agent-safe: no TTY, reads/writes no `hosts.json`); it must print `{"ok":true,...}`. The real install (`sap setup`) stays human-only.
 9. **Hand off to the user.** Report what was migrated and what was not. Then give them the exact commands from the `AUTH.md` template to run themselves in a terminal:
-   - `scripts/sap setup <abs path>/config/sap-fragment.json`
+   - `<abs path>/scripts/sap setup <abs path>/config/sap-fragment.json` (`sap` is not on `PATH`: resolve `<abs path>` to the plugin's installed directory and print the full absolute command so the user can copy-paste it; never a bare `sap` or a relative `./scripts/sap`)
    - add the printed `sap_allowed_origin` field to each vault item
    - `sap login <binding>` for OAuth bindings
    - `sap doctor --vault <binding>` (plus `sap doctor --probe <binding>` for bindings with `csrf`)
    - a smoke-test call
+
+   In the Hardened Profile the user runs `/usr/local/bin/sap setup ...` instead (see §4); mention it in the hand-off.
 
    `sap setup` is the authoritative fragment validator. If it rejects the fragment, ask the user to paste the error (it contains no secrets) and fix the fragment.
 
@@ -124,7 +137,18 @@ else
 fi
 ```
 
-Make it executable (`chmod 0755 scripts/sap`). Your plugin's `SKILL.md` files then call:
+Make it executable (`chmod 0755 scripts/sap`).
+
+**`PLUGIN_ROOT`.** Neither Copilot CLI nor Claude Code guarantees a `PLUGIN_ROOT` variable to a skill's shell, so define how skills resolve it. Claude Code sets `CLAUDE_PLUGIN_ROOT`; Copilot CLI installs plugins under `${COPILOT_HOME:-$HOME/.copilot}/installed-plugins/<marketplace>/<plugin>/`, or `.../installed-plugins/_direct/<url-derived-name>/` for direct (git URL) installs. Document one resolution snippet in each skill's §6 block, e.g.:
+
+```bash
+PLUGIN_ROOT="${CLAUDE_PLUGIN_ROOT:-$(dirname "$(dirname "$(find "${COPILOT_HOME:-$HOME/.copilot}/installed-plugins" "$HOME/.claude/plugins" -path '*<plugin-name>*/scripts/sap' 2>/dev/null | head -1)")")}"
+```
+Use `find`, not shell globs: an unmatched glob aborts the command in zsh. Agent shell state does not persist between commands, so repeat the resolution line in the same command as every `sap` call (or in a small helper the §6 block tells the agent to source). Verify the Claude Code path layout on your install; the `find` above does not assume one.
+
+Wherever this guide writes `"${PLUGIN_ROOT}/scripts/sap"`, it means the resolved absolute path. Hand-off commands to the user must always contain the fully resolved absolute path, never the variable or a relative path.
+
+Your plugin's `SKILL.md` files then call:
 
 ```bash
 "${PLUGIN_ROOT}/scripts/sap" get 'https://api.github.com/user/repos?per_page=10' | jq -e '.[].full_name'
@@ -171,6 +195,17 @@ Plugins no longer ask users to hand-merge JSON. Ship a **binding fragment** (plu
 }
 ```
 
+Auth shapes (`auth` block; `field`/`usernameField`/`passwordField` name vault item fields, never values):
+
+| `type` | Keys |
+| :--- | :--- |
+| `bearer` | `field` |
+| `basic` | `usernameField`, `passwordField` (both non-empty at runtime) |
+| `header` | `headerName`, `field`, optional `prefix` (e.g. `PRIVATE-TOKEN`, `X-Figma-Token`) |
+| `cookie`, `oauth` | see `hosts.example.json` |
+
+Other binding keys: `maxRequestBodyBytes` / `maxResponseBodyBytes` (defaults 2 MiB / 10 MiB; raise the latter for large API responses), and `policy.allowHeaders` (extra caller headers to forward; auth, forbidden, and `X-SAP-*` headers are rejected).
+
 `hints` are display-only text; `providerHints` may only suggest fields a provider marks as `hintable` (for 1Password: `account`); `sap setup` asks the user to accept each suggestion explicitly.
 
 **Anti-CSRF tokens (`v0.7+`, [ADR-0011](adr/0011-anti-csrf-token-injection.md)).** A fragment binding may carry a `csrf` block. The daemon fetches the token after policy and confirmation, injects it on write methods, and scrubs it, so the agent never sees it. Minimal AEM example (basic or cookie auth):
@@ -191,9 +226,11 @@ This plugin uses `sap` (bundled in `vendor/sap.mjs`, system Node >= 22.14 requir
 
 ### 1. Install the plugin's bindings (run this yourself, in a terminal; agents cannot)
 ```bash
-./scripts/sap setup "$PLUGIN_DIR/config/sap-fragment.json"
+PLUGIN_DIR="$(dirname "$(dirname "$(find ~/.copilot/installed-plugins ~/.claude/plugins -path '*acme*/scripts/sap' 2>/dev/null | head -1)")")"
+"$PLUGIN_DIR/scripts/sap" setup "$PLUGIN_DIR/config/sap-fragment.json"
 ```
-Review the shown policy, enter your vault/item when asked, and confirm. Re-run the same command after plugin updates; your item mapping is kept unless the origin or auth changed. Remove with `./scripts/sap setup --remove acme`.
+`sap` is deliberately not on your `PATH`; the first line finds the installed plugin (replace `acme` with the plugin's directory name, which must be distinctive; check `echo "$PLUGIN_DIR"` prints an absolute path, not `.`, which means nothing matched, e.g. the plugin is not installed or not yet updated to the migrated version). Paste both lines as-is into a terminal: users never need to know the path. Agents that hit `host_not_configured` should print this same pair of lines with the real directory already resolved.
+Review the shown policy, enter your vault/item when asked, and confirm. Re-run the same command after plugin updates; your item mapping is kept unless the origin or auth changed. Remove with `"$PLUGIN_DIR/scripts/sap" setup --remove acme` (`acme` is the fragment's top-level `"plugin"` ID, not a binding ID).
 
 Map a dedicated credential with only the server-side permissions described in the hints, not an admin account: `sap` limits which requests are sent, not what the server lets the credential do.
 
@@ -201,11 +238,12 @@ Map a dedicated credential with only the server-side permissions described in th
 `sap setup` prints the exact `sap_allowed_origin` value; add it as a custom text field on the item.
 
 ### 3. Activate & verify
+(Same terminal session, so `PLUGIN_DIR` from step 1 is still set; otherwise repeat its first line.)
 ```bash
-./scripts/sap restart
-./scripts/sap login acme-github        # OAuth bindings only
-./scripts/sap doctor --vault acme-github
-./scripts/sap -b acme-github get 'https://api.github.com/user' | jq -e '.login'
+"$PLUGIN_DIR/scripts/sap" restart
+"$PLUGIN_DIR/scripts/sap" login acme-github        # OAuth bindings only
+"$PLUGIN_DIR/scripts/sap" doctor --vault acme-github
+"$PLUGIN_DIR/scripts/sap" -b acme-github get 'https://api.github.com/user' | jq -e '.login'
 ```
 In the Hardened Profile, run `/usr/local/bin/sap setup ...` instead of the vendored wrapper (the wrapper refuses with `hardened_profile_detected`); it prints the exact `sudo /usr/local/bin/sap install --hardened --user <you> --config ... --expect-base <sha256> --expect-config <sha256>` command that applies the change.
 ````
@@ -230,11 +268,11 @@ Call APIs only through `"${PLUGIN_ROOT}/scripts/sap" [-b <bindingId>] <get|head|
 Before a multi-step workflow, run `"${PLUGIN_ROOT}/scripts/sap" [-b <bindingId>] ready '<https origin>'` once per origin. If it fails, stop and give the user its `remediation`. `"state":"cold"` is fine; a biometric prompt may follow. Do not run `ready` before every request.
 
 On failure, `sap` writes nothing to stdout and prints `{"error","reason","remediation"}` JSON to stderr:
-- `host_not_configured`, `unknown_binding`, `auth_required`, `origin_mismatch`, `vault_*`, `daemon_upgrade_required`: setup is needed. Stop and show the user the `remediation` and `AUTH.md`. Never run `sap setup`/`sap login` or edit config yourself.
+- `host_not_configured`, `unknown_binding`, `auth_required`, `origin_mismatch`, `vault_*`, `daemon_upgrade_required`: setup is needed. Stop and show the user the `remediation` and `AUTH.md`, and print the fully resolved absolute `"${PLUGIN_ROOT}/scripts/sap" setup ...` command (the user has no `sap` on `PATH`). Never run `sap setup`/`sap login` or edit config yourself.
 - `ambiguous_binding`: retry with `-b <bindingId>` (one of `acme-*`).
 - `policy_denied`: this plugin does not permit the call. Do not work around it.
 - `confirmation_denied`, `confirmation_timeout`: the user declined or ignored the write dialog. Do not retry unless asked.
-- `csrf_fetch_failed`, `csrf_token_missing`, `csrf_token_invalid`: the proxy could not obtain the anti-CSRF token. Usually the write was not sent; but if the `reason` says the original request was already sent and rejected (a token refresh after an upstream rejection), the write may have reached the API, so do not blindly retry. Show the user the `remediation`; never fetch or pass the token yourself.
+- *(Include the next line only if a binding has a `csrf` block.)* `csrf_fetch_failed`, `csrf_token_missing`, `csrf_token_invalid`: the proxy could not obtain the anti-CSRF token. Usually the write was not sent; but if the `reason` says the original request was already sent and rejected (a token refresh after an upstream rejection), the write may have reached the API, so do not blindly retry. Show the user the `remediation`; never fetch or pass the token yourself.
 - `upstream_http_error`, `upstream_redirect`: the API's own response. Handle it like a normal HTTP error.
 ````
 
@@ -265,7 +303,7 @@ Migrate a server only if **every** item holds; otherwise keep it and list it as 
 3. **Supported auth:** `bearer`, `basic`, `header`, `oauth` (2.1 + PKCE / device grant), or `cookie` (declarative login). Request signing (AWS SigV4, HMAC), mTLS, and client-minted JWTs are not supported. Writes that need an anti-CSRF token use a binding `csrf` block (§4, `v0.7+`, [ADR-0011](adr/0011-anti-csrf-token-injection.md)) with a `json`, `header`, or `cookie` source; HTML-embedded and per-response rotating tokens are not supported. Whether a server enforces one depends on its configuration (e.g. AEM author UAT accepted basic-auth writes without `CSRF-Token`), so verify with one sandbox write.
 4. **Thin tools.** Each tool is one or a few HTTP calls, and any orchestration (pagination, chaining IDs) fits in skill instructions plus `jq`. Tools with heavy client-side logic stay MCP.
 5. **Plain request/response.** No SSE, streaming, or WebSockets. Bodies fit `maxRequestBodyBytes` (default 2 MiB) and `maxResponseBodyBytes` (default 10 MiB).
-6. **Accepted paths.** No path segment contains an encoded `/`, `\`, `;`, or `%`, or is `.`/`..`; e.g. GitLab `projects/group%2Fproject` must use the numeric project ID. Auth or override query keys are blocked.
+6. **Accepted paths.** No path segment contains an encoded `/`, `\`, `;`, or `%`, or is `.`/`..`. For GitLab, look up the numeric project ID once (`projects?search=<name>` or `groups/<id>/projects`) and use `projects/<id>`; instead of `repository/files/<a%2Fb>` use `repository/tree?path=<dir>` plus `repository/blobs/<sha>/raw`; a branch name containing `/` cannot be a path segment, so pass it as a query value (`?ref=`). Auth or override query keys are blocked.
 7. **Same-origin redirects only** (opt in with `policy.redirects`). Cross-origin redirects (e.g. to pre-signed storage URLs) fail with `upstream_redirect`.
 8. **Policy-expressible.** Reads and writes map to `policy.allow` method + path rules, with `confirm` on writes. For GraphQL, use `policy.graphql` (`allowOperations`, `allowMutations`, `trustedDocuments`). If tools take target paths or IDs in the body or query values (e.g. AEM Sling POST `:applyTo`, QueryBuilder `path=`), the policy cannot confine them: require a least-privilege credential and keep `confirmTtlSeconds: 0` on those write rules ([ADR-0012](adr/0012-credential-scoped-authority-and-request-review.md)).
 

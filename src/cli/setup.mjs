@@ -127,7 +127,8 @@ async function chooseProvider(candidate, { prompter, registry, needsWrite }) {
   throw codedError('setup_cancelled', 'Too many invalid answers; hosts.json was not changed');
 }
 
-async function collectMapping(installedId, change, candidate, fragment, { prompter, registry }) {
+// `remembered` holds the user's own earlier answers for this run; reusable fields (account, vault) become the Enter default.
+async function collectMapping(installedId, change, candidate, fragment, { prompter, registry, remembered = {} }) {
   const auth = change.afterDef.auth;
   const providerId = await chooseProvider(candidate, { prompter, registry, needsWrite: auth.type === 'oauth' });
   const provider = getProvider(providerId, registry);
@@ -149,7 +150,8 @@ async function collectMapping(installedId, change, candidate, fragment, { prompt
       if (hint && (await prompter.confirm(`  Use plugin-suggested ${field.label} "${displaySafe(hint)}"?`))) {
         value = hint;
       } else {
-        value = await prompter.ask(label);
+        const previous = field.reusable ? remembered[`${providerId}:${field.key}`] ?? '' : '';
+        value = await prompter.ask(label, { defaultValue: previous });
         while (field.required && !value) value = await prompter.ask(`${label} (required)`);
       }
       if (value) ref[field.key] = value;
@@ -157,6 +159,9 @@ async function collectMapping(installedId, change, candidate, fragment, { prompt
     const mapping = { provider: providerId, ref };
     try {
       validateSecretMapping(installedId, mapping, normalizedProviders, { providers: registry, auth });
+      for (const field of fields) {
+        if (field.reusable && ref[field.key]) remembered[`${providerId}:${field.key}`] = ref[field.key];
+      }
       if (!Object.hasOwn(candidate.providers, providerId)) candidate.providers[providerId] = {};
       return mapping;
     } catch (err) {
@@ -227,6 +232,7 @@ export async function runSetup({
   fragmentPath = null,
   asId = null,
   removePlugin = null,
+  check = false,
   interactive = Boolean(process.stdin.isTTY && process.stderr.isTTY),
   prompter: injectedPrompter = null,
   hardened = false,
@@ -238,6 +244,15 @@ export async function runSetup({
   platform = process.platform,
   registry = PROVIDERS,
 } = {}) {
+  if (check) {
+    // Read-only validation for agents and CI: no TTY, no hosts.json access, nothing written.
+    if (fragmentPath === null || asId !== null || removePlugin !== null) {
+      throw codedError('invalid_argument', 'Usage: sap setup --check <fragment.json>');
+    }
+    const fragment = validateFragment(parseJsonStrict(readFragmentFile(fragmentPath).toString('utf8'), 'fragment'), { providers: registry });
+    const { pluginId, changes } = planFragmentInstall(emptyBaseConfig(), fragment, {});
+    return { ok: true, checked: true, pluginId, bindings: changes.map((c) => c.installedId) };
+  }
   if (!interactive) {
     throw codedError(
       'setup_requires_tty',
@@ -305,6 +320,7 @@ export async function runSetup({
     }
 
     const oauthRelogin = [];
+    const remembered = {};
     for (const c of mappingTargets) {
       if (!c.needsMapping && c.credentialChange) {
         const existing = candidate.secrets[c.installedId];
@@ -315,7 +331,7 @@ export async function runSetup({
         }
       }
       const previousTtl = candidate.secrets[c.installedId]?.ttlSeconds;
-      candidate.secrets[c.installedId] = await collectMapping(c.installedId, c, candidate, fragment, { prompter, registry });
+      candidate.secrets[c.installedId] = await collectMapping(c.installedId, c, candidate, fragment, { prompter, registry, remembered });
       if (previousTtl !== undefined) candidate.secrets[c.installedId].ttlSeconds = previousTtl;
       if (c.afterDef.auth.type === 'oauth') oauthRelogin.push(c.installedId);
     }
