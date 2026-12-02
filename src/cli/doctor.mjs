@@ -28,6 +28,7 @@ import {
   SAP_VERSION,
 } from '../shared/version.mjs';
 import { evaluatePolicy, loadRouterConfig } from '../proxy/router.mjs';
+import { applyExtraCaCertificates } from '../proxy/config.mjs';
 import { PROVIDERS, getProvider } from '../proxy/providers/index.mjs';
 import { runCsrfProbeCheck } from './doctor-csrf.mjs';
 
@@ -335,6 +336,7 @@ export async function runDoctorChecks({
   const schemaOk = check('config_schema', () => {
     try {
       loadedState = loadRouterConfig(configPath, { verifyPermissions: false, providers });
+      applyExtraCaCertificates(loadedState.tls.extraCaPems);
     } catch (err) {
       schemaErr = err;
       throw err;

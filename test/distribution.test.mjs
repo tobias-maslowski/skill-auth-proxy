@@ -19,6 +19,8 @@ import {
   parseSemver,
   SAP_PROTOCOL_VERSION,
   SAP_VERSION,
+  SAP_REPO_URL,
+  SAP_UPDATE_HINT,
 } from '../src/shared/version.mjs';
 import { ensureProxy, probeHealth } from '../src/cli/ensure-proxy.mjs';
 import { runDoctorChecks } from '../src/cli/doctor.mjs';
@@ -66,7 +68,7 @@ test('SAP_VERSION matches package.json, semver comparison is integer-based, and 
   for (const args of [['--version'], ['-V'], ['version']]) {
     const r = await runAsync(process.execPath, [SAP_BIN, ...args]);
     assert.equal(r.status, 0);
-    assert.deepEqual(JSON.parse(r.stdout), { version: SAP_VERSION, protocolVersion: SAP_PROTOCOL_VERSION });
+    assert.deepEqual(JSON.parse(r.stdout), { version: SAP_VERSION, protocolVersion: SAP_PROTOCOL_VERSION, repository: SAP_REPO_URL, update: SAP_UPDATE_HINT });
     assert.equal(r.stderr, '');
   }
 

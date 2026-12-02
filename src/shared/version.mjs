@@ -1,6 +1,8 @@
-export const SAP_VERSION = '0.7.0';
+export const SAP_VERSION = '0.8.0';
 export const SAP_PROTOCOL_VERSION = 1;
 export const LEGACY_FALLBACK_VERSION = '0.1.2';
+export const SAP_REPO_URL = 'https://github.com/tobias-maslowski/skill-auth-proxy';
+export const SAP_UPDATE_HINT = `To update a plugin-vendored sap: replace vendor/sap.mjs with the latest release asset (or the npm run build output, dist/sap.mjs) from ${SAP_REPO_URL} (see docs/EMBEDDING.md \u00a71).`;
 
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
 const NUMERIC_ID_RE = /^\d+$/;
@@ -94,7 +96,7 @@ export function checkDaemonCompatibility(
       cliVersion,
       cliProtocolVersion,
       reason: `Running daemon uses protocol v${daemonProtocolVersion} (${daemonVersion}), which is newer than this CLI's protocol v${cliProtocolVersion} (${cliVersion})`,
-      remediation: 'Upgrade your bundled or installed sap CLI to match the running daemon.',
+      remediation: `Upgrade your bundled or installed sap CLI to match the running daemon. ${SAP_UPDATE_HINT}`,
     };
   }
   if (daemonProtocolVersion < cliProtocolVersion) {

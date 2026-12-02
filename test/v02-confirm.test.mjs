@@ -513,3 +513,11 @@ test('v0.2 adversarial: Allow Once non-caching, cross-method/binding isolation, 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('tls.extraCaFiles schema validation', () => {
+  assert.deepEqual(validateHostsConfig(makeBaseConfig([])).tls.extraCaFiles, []);
+  assert.deepEqual(validateHostsConfig(makeBaseConfig([], { tls: { extraCaFiles: ['/etc/ca.pem'] } })).tls.extraCaFiles, ['/etc/ca.pem']);
+  assert.throws(() => validateHostsConfig(makeBaseConfig([], { tls: { extraCaFiles: ['rel.pem'] } })), /absolute file paths/);
+  assert.throws(() => validateHostsConfig(makeBaseConfig([], { tls: { extraCaFiles: ['/a.pem', '/a.pem'] } })), /twice/);
+  assert.throws(() => validateHostsConfig(makeBaseConfig([], { tls: { insecure: true } })), /unknown|insecure/i);
+});

@@ -76,6 +76,8 @@ npm run build
 
 Copy `dist/sap.mjs` into your consumer plugin at `vendor/sap.mjs` (keep it executable: `chmod 0755 vendor/sap.mjs`).
 
+**Updating the vendored copy:** rebuild (or download the release asset), verify `dist/sap.mjs.sha256`, overwrite `vendor/sap.mjs`, and re-run `chmod 0755`. Then bump your plugin version and, if you ship a binding fragment, check it with `"$PLUGIN_DIR/scripts/sap" setup --check <fragment.json>`. Users get the new CLI with the plugin update. A newer Standard Profile daemon replaces an older one automatically (§3), and a Hardened Profile daemon only changes via `sudo sap install --hardened`. After a plugin update users re-run the same `sap setup` line, which keeps their item mapping unless the origin or auth changed.
+
 > [!IMPORTANT]
 > **Do NOT export `bin: { "sap": ... }` in your consumer `plugin.json`**, and **never invoke `./bin/sap` relative to `$PWD`** in skills.
 > - Exporting `bin.sap` from multiple plugins causes PATH collisions and can shadow a system-installed `/usr/local/bin/sap` (`v0.5` Hardened Profile).
@@ -269,6 +271,7 @@ Before a multi-step workflow, run `"${PLUGIN_ROOT}/scripts/sap" [-b <bindingId>]
 
 On failure, `sap` writes nothing to stdout and prints `{"error","reason","remediation"}` JSON to stderr:
 - `host_not_configured`, `unknown_binding`, `auth_required`, `origin_mismatch`, `vault_*`, `daemon_upgrade_required`: setup is needed. Stop and show the user the `remediation` and `AUTH.md`, and print the fully resolved absolute `"${PLUGIN_ROOT}/scripts/sap" setup ...` command (the user has no `sap` on `PATH`). Never run `sap setup`/`sap login` or edit config yourself.
+- Unexpected `sap` behavior (unknown command or flag, or a daemon/CLI version-skew error): the vendored `vendor/sap.mjs` may be outdated. Run `"${PLUGIN_ROOT}/scripts/sap" version`; a current build prints `repository` and `update` fields, an older one does not. Tell the user to update the plugin, or its maintainer to refresh the bundled `sap` from `https://github.com/tobias-maslowski/skill-auth-proxy`. Do not try to patch or replace it yourself.
 - `ambiguous_binding`: retry with `-b <bindingId>` (one of `acme-*`).
 - `policy_denied`: this plugin does not permit the call. Do not work around it.
 - `confirmation_denied`, `confirmation_timeout`: the user declined or ignored the write dialog. Do not retry unless asked.

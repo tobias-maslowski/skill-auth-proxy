@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
+import tls from 'node:tls';
 import { CONTROL_RE, verifyHardenedConfigFile, verifyPrivateFile } from '../shared/runtime.mjs';
 import { MAX_CONFIRM_TTL_SECONDS } from './confirm.mjs';
 import {
@@ -56,7 +58,7 @@ function assertPolicyPath(p, label) {
   }
 }
 
-const ALLOWED_TOP_LEVEL_KEYS = new Set(['providers', 'bindings', 'secrets', 'plugins', 'notifications']);
+const ALLOWED_TOP_LEVEL_KEYS = new Set(['providers', 'bindings', 'secrets', 'plugins', 'notifications', 'tls']);
 const ALLOWED_BINDING_KEYS = new Set(['origin', 'maxRequestBodyBytes', 'maxResponseBodyBytes', 'auth', 'policy', 'csrf']);
 const ALLOWED_SECRET_MAPPING_KEYS = new Set(['provider', 'ttlSeconds', 'ref']);
 const ALLOWED_PLUGIN_KEYS = new Set(['bindings']);
@@ -774,6 +776,63 @@ function validatePluginsRecord(rawPlugins, bindingIds) {
   return Object.freeze(plugins);
 }
 
+function validateTlsConfig(rawTls) {
+  if (rawTls === undefined) return { extraCaFiles: [] };
+  if (!rawTls || typeof rawTls !== 'object' || Array.isArray(rawTls)) {
+    throw new Error('hosts.json tls must be a JSON object');
+  }
+  assertNoUnknownKeys(rawTls, new Set(['extraCaFiles']), 'hosts.json tls');
+  const files = rawTls.extraCaFiles ?? [];
+  if (!Array.isArray(files)) throw new Error('hosts.json tls.extraCaFiles must be an array of absolute file paths');
+  const seen = new Set();
+  for (const f of files) {
+    if (typeof f !== 'string' || !path.isAbsolute(f) || CONTROL_RE.test(f)) {
+      throw new Error('hosts.json tls.extraCaFiles entries must be absolute file paths');
+    }
+    if (seen.has(f)) throw new Error(`hosts.json tls.extraCaFiles lists ${f} twice`);
+    seen.add(f);
+  }
+  return { extraCaFiles: [...files] };
+}
+
+/**
+ * Reads PEM files that supply missing intermediate CAs (servers that send only their leaf certificate).
+ * Files get the same ownership/mode checks as hosts.json; every certificate must be a CA certificate.
+ */
+export function loadExtraCaCertificates(files, { hardened = false, verifyPermissions = true, expectedRootUid = 0 } = {}) {
+  const pems = [];
+  for (const file of files) {
+    let raw;
+    if (hardened && verifyPermissions) raw = verifyHardenedConfigFile(file, { expectedRootUid }).rawBytes;
+    else {
+      if (verifyPermissions) verifyPrivateFile(file);
+      raw = fs.readFileSync(file);
+    }
+    const blocks = raw.toString('utf8').match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g);
+    if (!blocks) throw new Error(`tls.extraCaFiles: no PEM certificate found in ${file}`);
+    for (const pem of blocks) {
+      let cert;
+      try {
+        cert = new crypto.X509Certificate(pem);
+      } catch {
+        throw new Error(`tls.extraCaFiles: invalid certificate in ${file}`);
+      }
+      if (!cert.ca) throw new Error(`tls.extraCaFiles: ${file} contains a non-CA certificate (${cert.subject.replace(/\n/g, ', ')})`);
+      pems.push(pem);
+    }
+  }
+  return pems;
+}
+
+/** Adds the PEMs to this process's default TLS trust store (global fetch included). */
+export function applyExtraCaCertificates(pems) {
+  if (pems.length === 0) return;
+  if (typeof tls.setDefaultCACertificates !== 'function') {
+    throw new Error('tls.extraCaFiles requires a Node.js version with tls.setDefaultCACertificates (>= 22.19 or >= 24.5)');
+  }
+  tls.setDefaultCACertificates([...tls.getCACertificates('default'), ...pems]);
+}
+
 export function validateHostsConfig(rawConfig, { providers: registry = PROVIDERS } = {}) {
   if (!rawConfig || typeof rawConfig !== 'object' || Array.isArray(rawConfig)) {
     throw new Error('hosts.json must be a JSON object');
@@ -857,7 +916,8 @@ export function validateHostsConfig(rawConfig, { providers: registry = PROVIDERS
   }
 
   const plugins = validatePluginsRecord(rawConfig.plugins, new Set(Object.keys(bindings)));
-  return { providers: normalizedProviders, bindings, notifications, plugins, warnings };
+  const tlsConfig = validateTlsConfig(rawConfig.tls);
+  return { providers: normalizedProviders, bindings, notifications, plugins, tls: tlsConfig, warnings };
 }
 
 export function loadRouterConfig(
@@ -876,5 +936,7 @@ export function loadRouterConfig(
     rawBytes = fs.readFileSync(configPath);
   }
   const configHash = crypto.createHash('sha256').update(rawBytes).digest('hex');
-  return { ...validateHostsConfig(JSON.parse(rawBytes.toString('utf8')), { providers }), configHash };
+  const state = validateHostsConfig(JSON.parse(rawBytes.toString('utf8')), { providers });
+  state.tls.extraCaPems = loadExtraCaCertificates(state.tls.extraCaFiles, { hardened, verifyPermissions, expectedRootUid });
+  return { ...state, configHash };
 }

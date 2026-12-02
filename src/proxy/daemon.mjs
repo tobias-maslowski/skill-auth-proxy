@@ -17,6 +17,7 @@ import { createConfirmationManager, mergeConfirmConfigs } from './confirm.mjs';
 import { evaluateGraphqlRequest, GraphqlPolicyError } from './graphql.mjs';
 import { createOAuthManager } from './oauth.mjs';
 import { loadRouterConfig, routeRequest } from './router.mjs';
+import { applyExtraCaCertificates } from './config.mjs';
 import { createVaultResolver, VaultError } from './vault.mjs';
 import { appendAuditLog, buildRedactionPatterns, forwardUpstream, readRequestBody, scrubString } from './forward.mjs';
 import { buildReviewSnapshot, sha256Hex } from './review-render.mjs';
@@ -643,6 +644,7 @@ export async function runProxyDaemon(
 
     // Load & validate config and construct server BEFORE touching socketPath or proxy.lock
     const state = loadRouterConfig(configPath, { hardened, expectedRootUid });
+    applyExtraCaCertificates(state.tls.extraCaPems);
     for (const w of state.warnings ?? []) {
       process.stderr.write(`warning: ${w.code}: ${w.message}\n`);
     }

@@ -46,6 +46,8 @@ Threat model, security controls, and the macOS Hardened Profile for `skill-auth-
    - Scrubs vault credentials, OAuth tokens, active/retired anti-CSRF tokens, active/retired/rejected `Set-Cookie` values, `name=value` & Basic `user:pass` composites, and login-response JSON tokens (`>= 8` bytes) across raw, `base64`, `base64url`, `encodeURIComponent`, `formUrlEncodeComponent`, and JSON-escaped wire forms; strips `Content-Encoding` and `Set-Cookie*`.
    - On HTTP `>= 300`, `sap` writes **0 bytes to `stdout`**, emits structured JSON to `stderr`, and exits non-zero (`| jq -e` exits `4`).
 
+6. **Extra Intermediate CAs for Incomplete Chains:**
+   - For upstreams that send only their leaf certificate, `hosts.json` accepts `"tls": { "extraCaFiles": ["/abs/path/intermediate.pem"] }` (needs Node `>= 22.19` / `>= 24.5`). Files get the `hosts.json` ownership/mode checks (`0600` in the Standard Profile, root-owned in the Hardened Profile), must contain only CA certificates, and are added to the daemon's default trust store (global, not per-binding), so list only intermediates you trust. `sap doctor` applies them to its probes.
 ---
 
 ## Hardened Profile & macOS Seatbelt Sandbox (`v0.5`)

@@ -13,6 +13,8 @@ import {
   checkDaemonCompatibility,
   SAP_PROTOCOL_VERSION,
   SAP_VERSION,
+  SAP_REPO_URL,
+  SAP_UPDATE_HINT,
 } from '../src/shared/version.mjs';
 import { runProxyDaemon } from '../src/proxy/daemon.mjs';
 import { runDoctorChecks } from '../src/cli/doctor.mjs';
@@ -259,7 +261,8 @@ async function main() {
         '       sap setup <fragment.json> [--as <bindingId>] | sap setup --check <fragment.json> | sap setup --remove <pluginId>\n' +
         '       sap install --hardened [--config <path> [--expect-base <sha256>] [--expect-config <sha256>]] [--prefix <absPath>] [--plist-dir <absPath>] [--seatbelt-out <path>] [--user <username>] [--dry-run]\n' +
         '       sap uninstall --hardened [--prefix <absPath>] [--plist-dir <absPath>] [--user <username>] [--purge-config] [--dry-run]\n' +
-        '       sap [--socket <path>] <unlock [--all | binding...]|doctor [--hardened] [--prefix <absPath>] [--vault] [--probe] [binding...]|status|stop|restart|version>\n',
+        '       sap [--socket <path>] <unlock [--all | binding...]|doctor [--hardened] [--prefix <absPath>] [--vault] [--probe] [binding...]|status|stop|restart|version>\n' +
+        `Docs and updates: ${SAP_REPO_URL}\n`,
     );
     process.exit(rawCmd ? 0 : 2);
   }
@@ -267,7 +270,7 @@ async function main() {
     if (binding !== null || i + 1 < argv.length) {
       return exitErr({ error: 'invalid_argument', reason: `${rawCmd} does not accept additional arguments` }, 2);
     }
-    return writeAndExit(process.stdout, JSON.stringify({ version: SAP_VERSION, protocolVersion: SAP_PROTOCOL_VERSION }) + '\n', 0);
+    return writeAndExit(process.stdout, JSON.stringify({ version: SAP_VERSION, protocolVersion: SAP_PROTOCOL_VERSION, repository: SAP_REPO_URL, update: SAP_UPDATE_HINT }) + '\n', 0);
   }
   i++;
 
@@ -479,7 +482,7 @@ async function main() {
       return exitErr({ error: 'invalid_argument', reason: `Unexpected argument: ${restArgs[0]}` }, 2);
     }
     if (cmd === 'version') {
-      return writeAndExit(process.stdout, JSON.stringify({ version: SAP_VERSION, protocolVersion: SAP_PROTOCOL_VERSION }) + '\n', 0);
+      return writeAndExit(process.stdout, JSON.stringify({ version: SAP_VERSION, protocolVersion: SAP_PROTOCOL_VERSION, repository: SAP_REPO_URL, update: SAP_UPDATE_HINT }) + '\n', 0);
     }
     if (cmd === 'doctor') {
       return runDoctor(socketPath, defaults, {
