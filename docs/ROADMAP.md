@@ -170,3 +170,13 @@ To keep the security core small, auditable, and empirically verified (~2,300 LOC
 - [x] **Full request review (`ADR-0012`):** immutable review snapshot (encoded URL, forwarded headers, body); best-effort lossless rendering (lexical JSON, form, multipart, `⚠ NOT REVIEWABLE` labels) in a delimited untrusted section; single dialog (`Deny` · `View Request…` · `Allow`) with a `0`-default `confirmTtlSeconds` field, message passed via file not `argv`; awaited Quick Look viewer with defined lifecycle; 180s decision deadline incl. queue and 330s CLI timeout; `bodySha256`/`bodyBytes`/`reviewOpened` audit fields with reviewed vs final target; `sap setup` least-privilege notice for every added or changed binding.
 - [x] **Tests:** the Test Requirements in `ADR-0010`, `ADR-0011`, and `ADR-0012`, including against `dist/sap.mjs` (`npm run test:bundle`).
 - [x] **Manual verification (not covered by the automated suite; passed 2026-12-01 against AEM UAT):** the real macOS `osascript` dialog (layout, TTL field, `View Request…` round-trip) and the Quick Look (`qlmanage`) viewer on a desktop session, and a live AEM author write through `csrf` (token fetch, injection, `403` refresh). Tests use stub `osascript`/`qlmanage` binaries and a local stub upstream.
+
+## Phase 9: `v0.9` — Selective Binding Install (`ADR-0014`)
+**Goal:** Users of multi-service plugins install only the bindings they use, and plugin upgrades never add a credential or policy surface without an explicit choice.
+
+### Deliverables
+- [x] **`sap setup` selection (`src/cli/`):** repeatable `--binding <id>` (additive), `--all`, a no-default TTY chooser on first install, upgrades that update every installed binding and list new ones as *available, not installed* (with a rename note), `--remove <plugin> --binding <id>` partial removal, `--as` with one selected binding; selection derived from `plugins.<id>.bindings` (no `hosts.json` schema change).
+- [x] **`--check`:** `--binding` ID validation and `sharedOrigins` groups.
+- [x] **Docs:** `docs/EMBEDDING.md` §0 checklist, §4 `AUTH.md` template, and §6 per-service remediation.
+- [x] **Tests:** the Test Requirements in `ADR-0014`, including a Hardened selective install/add/partial-removal apply; version skew (requirement 8) is checked manually (see the ADR's Implementation Notes).
+

@@ -9,8 +9,11 @@ import { DEFAULT_HARDENED_PREFIX, DEFAULT_PLIST_DIR } from './hardened-common.mj
 import {
   displaySafe,
   emptyBaseConfig,
+  fragmentSharedOrigins,
   findSharedOrigins,
   parseJsonStrict,
+  assertFragmentSelection,
+  planBindingRemoval,
   planFragmentInstall,
   planPluginRemoval,
   readFragmentFile,
@@ -88,6 +91,16 @@ function parseBase(base) {
 
 function shellQuote(s) {
   return /^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : `'${String(s).replace(/'/g, `'\\''`)}'`;
+}
+
+/** Map the root-owned hardened.json marker to runSetup's `hardenedInstall` (prefix, plist dir, target user). */
+export function hardenedInstallFromMarker(meta) {
+  if (!meta) return null;
+  return {
+    prefix: meta.prefix,
+    plistDir: typeof meta.plistPath === 'string' ? path.dirname(meta.plistPath) : DEFAULT_PLIST_DIR,
+    targetUser: typeof meta.targetUser === 'string' ? meta.targetUser : null,
+  };
 }
 
 function hardenedApplyCommand({ prefix, plistDir, targetUser }, userConfigPath, baseHash, configHash) {
@@ -210,6 +223,57 @@ function writeCandidate(candidate, base, { userConfigPath, hardened, expectedRoo
   });
 }
 
+function describeFragmentBinding(fragment, id) {
+  const hint = fragment.hints[id] ? ` - ${displaySafe(fragment.hints[id])}` : '';
+  return `${displaySafe(id)}  ${displaySafe(fragment.definitions[id].origin)}${hint}`;
+}
+
+/** ADR-0014 §3: first install without selection flags. No default; empty or invalid input re-prompts. */
+async function chooseBindings(fragment, { prompter }) {
+  const ids = Object.keys(fragment.definitions);
+  // Menu numbers would be ambiguous if a binding ID is itself a number; then only IDs are accepted.
+  const numbered = !ids.some((id) => /^\d+$/.test(id));
+  prompter.write(`\nPlugin "${displaySafe(fragment.plugin)}" offers ${ids.length} bindings:\n`);
+  ids.forEach((id, i) => prompter.write(`  ${numbered ? `${i + 1}.` : '-'} ${describeFragmentBinding(fragment, id)}\n`));
+  const question = `Install which bindings? Enter ${numbered ? 'numbers or IDs' : 'IDs'} (comma-separated), or "all"`;
+  for (let attempt = 0; attempt < MAX_FIELD_ATTEMPTS; attempt++) {
+    const answer = (await prompter.ask(question)).trim();
+    // An exact binding ID wins over the "all" keyword.
+    if (answer.toLowerCase() === 'all' && !ids.includes(answer)) return ids;
+    const tokens = answer.split(/[\s,]+/).filter(Boolean);
+    const picked = [];
+    let bad = null;
+    for (const t of tokens) {
+      const isIndex = numbered && /^\d+$/.test(t) && Number(t) >= 1 && Number(t) <= ids.length;
+      const id = isIndex ? ids[Number(t) - 1] : t;
+      if (!ids.includes(id)) { bad = t; break; }
+      if (!picked.includes(id)) picked.push(id);
+    }
+    if (bad !== null) prompter.write(`  Unknown binding "${displaySafe(bad)}".\n`);
+    else if (picked.length) return picked;
+    else prompter.write('  Select at least one binding.\n');
+  }
+  throw codedError('setup_cancelled', 'Too many invalid answers; hosts.json was not changed');
+}
+
+// The plugin's sap wrapper path is unknown here (EMBEDDING.md §2), so name the flag rather than a full command line.
+function renderAvailable(fragment, plan) {
+  if (!plan.available.length) return [];
+  const lines = ['\nAvailable, not installed (no policy added):'];
+  for (const id of plan.available) {
+    lines.push(`  ${describeFragmentBinding(fragment, id)}`);
+    lines.push(`    add with: run setup for this fragment again with only --binding ${displaySafe(id)}`);
+  }
+  const removed = plan.changes.filter((c) => c.kind === 'remove').map((c) => displaySafe(c.installedId));
+  if (removed.length) {
+    lines.push(
+      `  ! ${removed.join(', ')} ${removed.length === 1 ? 'was' : 'were'} removed from the plugin and bindings are available that you have not installed.`,
+      '    If one of them replaces a removed binding, re-run with --binding <id>.',
+    );
+  }
+  return lines;
+}
+
 function renderItemInstructions(installedIds, candidate, validated, registry) {
   const lines = [];
   for (const id of installedIds) {
@@ -233,6 +297,8 @@ export async function runSetup({
   asId = null,
   removePlugin = null,
   check = false,
+  bindings = [],
+  all = false,
   interactive = Boolean(process.stdin.isTTY && process.stderr.isTTY),
   prompter: injectedPrompter = null,
   hardened = false,
@@ -244,14 +310,18 @@ export async function runSetup({
   platform = process.platform,
   registry = PROVIDERS,
 } = {}) {
+  if (all && (bindings.length || asId !== null || removePlugin !== null || check)) {
+    throw codedError('invalid_argument', '--all cannot be combined with --binding, --as, --remove, or --check');
+  }
   if (check) {
     // Read-only validation for agents and CI: no TTY, no hosts.json access, nothing written.
     if (fragmentPath === null || asId !== null || removePlugin !== null) {
-      throw codedError('invalid_argument', 'Usage: sap setup --check <fragment.json>');
+      throw codedError('invalid_argument', 'Usage: sap setup --check <fragment.json> [--binding <id>]...');
     }
     const fragment = validateFragment(parseJsonStrict(readFragmentFile(fragmentPath).toString('utf8'), 'fragment'), { providers: registry });
-    const { pluginId, changes } = planFragmentInstall(emptyBaseConfig(), fragment, {});
-    return { ok: true, checked: true, pluginId, bindings: changes.map((c) => c.installedId) };
+    assertFragmentSelection(fragment, bindings);
+    const { pluginId, changes } = planFragmentInstall(emptyBaseConfig(), fragment, { selection: 'all' });
+    return { ok: true, checked: true, pluginId, bindings: changes.map((c) => c.installedId), sharedOrigins: fragmentSharedOrigins(fragment) };
   }
   if (!interactive) {
     throw codedError(
@@ -261,7 +331,10 @@ export async function runSetup({
     );
   }
   if ((fragmentPath === null) === (removePlugin === null)) {
-    throw codedError('invalid_argument', 'Usage: sap setup <fragment.json> [--as <bindingId>] | sap setup --remove <pluginId>');
+    throw codedError(
+      'invalid_argument',
+      'Usage: sap setup <fragment.json> [--binding <id>]... [--as <bindingId>] | sap setup <fragment.json> --all | sap setup --remove <pluginId> [--binding <id>]...',
+    );
   }
   if (asId !== null && removePlugin !== null) throw codedError('invalid_argument', '--as cannot be combined with --remove');
 
@@ -293,27 +366,41 @@ export async function runSetup({
     let plan;
     let fragment = null;
     if (removePlugin !== null) {
-      plan = planPluginRemoval(baseRaw, removePlugin);
+      plan = bindings.length ? planBindingRemoval(baseRaw, removePlugin, bindings) : planPluginRemoval(baseRaw, removePlugin);
     } else {
       fragment = validateFragment(parseJsonStrict(readFragmentFile(fragmentPath).toString('utf8'), 'fragment'), { providers: registry });
-      plan = planFragmentInstall(baseRaw, fragment, { asId });
+      assertFragmentSelection(fragment, bindings);
+      const installedRecord = Object.hasOwn(baseRaw.plugins ?? {}, fragment.plugin) ? baseRaw.plugins[fragment.plugin]?.bindings : null;
+      const isUpgrade = Object.keys(installedRecord ?? {}).length > 0;
+      let selection;
+      if (all) selection = 'all';
+      else if (bindings.length || asId !== null || isUpgrade) selection = bindings;
+      else if (Object.keys(fragment.definitions).length === 1) selection = 'all';
+      else selection = await chooseBindings(fragment, { prompter });
+      plan = planFragmentInstall(baseRaw, fragment, { asId, selection });
     }
     const { candidate, changes, pluginId } = plan;
+    const ownRecord = (cfg) => (Object.hasOwn(cfg?.plugins ?? {}, pluginId) ? cfg.plugins[pluginId] : null);
+    const partialRemoval = removePlugin !== null && ownRecord(candidate) !== null;
 
     const mappingTargets = changes.filter((c) => c.kind !== 'remove' && (c.needsMapping || c.credentialChange));
-    const recordChanged = JSON.stringify(baseRaw.plugins?.[pluginId] ?? null) !== JSON.stringify(candidate.plugins?.[pluginId] ?? null);
+    const recordChanged = JSON.stringify(ownRecord(baseRaw)) !== JSON.stringify(ownRecord(candidate));
+    const availableLines = fragment ? renderAvailable(fragment, plan) : [];
     if (fragment && !recordChanged && mappingTargets.length === 0 && changes.every((c) => c.kind === 'unchanged')) {
       prompter.write(`Plugin "${pluginId}" is already up to date; nothing to change.\n`);
-      return { ok: true, changed: false, pluginId, configPath: userConfigPath };
+      if (availableLines.length) prompter.write(availableLines.join('\n') + '\n');
+      return { ok: true, changed: false, pluginId, configPath: userConfigPath, available: plan.available };
     }
 
-    prompter.write(`\n${removePlugin !== null ? 'Removing' : 'Installing'} plugin "${pluginId}":\n`);
+    const heading = removePlugin === null ? 'Installing plugin' : partialRemoval ? 'Removing bindings from plugin' : 'Removing plugin';
+    prompter.write(`\n${heading} "${pluginId}":\n`);
     for (const c of changes) {
       prompter.write(renderChange(c).join('\n') + '\n');
       if (c.kind === 'add' || c.kind === 'update') prompter.write(`  ! ${LEAST_PRIVILEGE_NOTICE}\n`);
     }
     const installedIds = changes.filter((c) => c.kind !== 'remove').map((c) => c.installedId);
     for (const note of findSharedOrigins(candidate, installedIds)) prompter.write(`  ! ${note}\n`);
+    if (availableLines.length) prompter.write(availableLines.join('\n') + '\n');
 
     if (changes.length && !(await prompter.confirm('\nContinue with these binding changes?'))) {
       throw codedError('setup_cancelled', 'Setup cancelled; hosts.json was not changed');
@@ -377,6 +464,7 @@ export async function runSetup({
       configHash,
       ...(hardened ? { expectBase: baseHash, expectConfig: configHash } : {}),
       bindings: remaining,
+      ...(fragment ? { available: plan.available } : {}),
       nextSteps: next,
     };
   } finally {

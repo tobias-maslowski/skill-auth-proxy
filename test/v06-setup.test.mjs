@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { runSetup } from '../src/cli/setup.mjs';
+import { hardenedInstallFromMarker, runSetup } from '../src/cli/setup.mjs';
 import { spawnSync } from 'node:child_process';
 import { validateFragment, displaySafe, planFragmentInstall, readFragmentFile, detectEscalations, MAX_FRAGMENT_BYTES } from '../src/cli/setup-plan.mjs';
 import { validateHostsConfig } from '../src/proxy/config.mjs';
@@ -94,7 +94,7 @@ test('setup --check validates a fragment without a TTY and never touches hosts.j
   const good = writeFragment(cfgDir + '-f', baseFragment());
   const res = await runCli(['setup', '--check', good]);
   assert.equal(res.status, 0);
-  assert.deepEqual(JSON.parse(res.stdout), { ok: true, checked: true, pluginId: 'acme', bindings: ['gh'] });
+  assert.deepEqual(JSON.parse(res.stdout), { ok: true, checked: true, pluginId: 'acme', bindings: ['gh'], sharedOrigins: [] });
   assert.equal(fs.existsSync(configPath), false);
   const bad = writeFragment(cfgDir + '-f', baseFragment({ gh: { ...GH, secret: 'x' } }), 'bad.json');
   const res2 = await runCli(['setup', '--check', bad]);
@@ -145,14 +145,14 @@ test('cancel at the final confirmation leaves the config byte-identical', async 
   await setup({ fragmentPath: frag, userConfigPath: configPath }, ['y', 'acc.1password.com', 'V', 'I', 'y']);
   const before = fs.readFileSync(configPath);
   const frag2 = writeFragment(cfgDir + '-f', baseFragment({ gh: GH, other: { ...GH, origin: 'https://api.example.com' } }), 'f2.json');
-  await assert.rejects(setup({ fragmentPath: frag2, userConfigPath: configPath }, ['y', 'acc.1password.com', 'V', 'I2', 'n']), { code: 'setup_cancelled' });
+  await assert.rejects(setup({ fragmentPath: frag2, userConfigPath: configPath, bindings: ['other'] }, ['y', 'acc.1password.com', 'V', 'I2', 'n']), { code: 'setup_cancelled' });
   assert.deepEqual(fs.readFileSync(configPath), before);
 });
 
 test('upgrade preserves mappings, shows removals and escalations, and needs no prompts for unchanged credentials', async () => {
   const { configPath, cfgDir } = tmpCfg();
   const v1 = writeFragment(cfgDir + '-f', baseFragment({ gh: GH, old: { ...GH, origin: 'https://old.example.com' } }), 'v1.json');
-  await setup({ fragmentPath: v1, userConfigPath: configPath }, ['y', 'a.1password.com', 'V', 'I', 'a.1password.com', 'V', 'I-old', 'y']);
+  await setup({ fragmentPath: v1, userConfigPath: configPath, all: true }, ['y', 'a.1password.com', 'V', 'I', 'a.1password.com', 'V', 'I-old', 'y']);
   const upgraded = { ...GH, policy: { allow: [{ methods: ['GET', 'DELETE'], paths: ['/user'] }] } };
   const v2 = writeFragment(cfgDir + '-f', baseFragment({ gh: upgraded }), 'v2.json');
   const { prompter } = await setup({ fragmentPath: v2, userConfigPath: configPath }, ['y', 'y']);
@@ -183,7 +183,7 @@ test('origin change forces explicit remap confirmation', async () => {
 test('account and vault typed for one binding become the Enter default for the next binding', async () => {
   const { configPath, cfgDir } = tmpCfg();
   const frag = writeFragment(cfgDir + '-f', baseFragment({ gh: GH, x: { ...GH, origin: 'https://x.example.com' } }));
-  await setup({ fragmentPath: frag, userConfigPath: configPath }, ['y', 'a.1password.com', 'V', 'I1', '', '', 'I2', 'y']);
+  await setup({ fragmentPath: frag, userConfigPath: configPath, all: true }, ['y', 'a.1password.com', 'V', 'I1', '', '', 'I2', 'y']);
   const raw = JSON.parse(fs.readFileSync(configPath));
   assert.deepEqual(raw.secrets.gh.ref, { account: 'a.1password.com', vault: 'V', itemId: 'I1' });
   assert.deepEqual(raw.secrets.x.ref, { account: 'a.1password.com', vault: 'V', itemId: 'I2' });
@@ -237,7 +237,7 @@ test('concurrent base change aborts the commit', async () => {
     }
     return origConfirm(label);
   };
-  await assert.rejects(runSetup({ interactive: true, prompter, fragmentPath: frag2, userConfigPath: configPath }), { code: 'config_changed' });
+  await assert.rejects(runSetup({ interactive: true, prompter, fragmentPath: frag2, userConfigPath: configPath, bindings: ['z'] }), { code: 'config_changed' });
   assert.equal(JSON.parse(fs.readFileSync(configPath)).bindings.z, undefined);
 });
 
@@ -335,4 +335,263 @@ test('invalid base config and a non-hardened sap beside a Hardened install fail 
   fs.writeFileSync(configPath, bad, { mode: 0o600 });
   await assert.rejects(setup({ fragmentPath: frag, userConfigPath: configPath }, []), { code: 'invalid_config' });
   assert.equal(fs.readFileSync(configPath, 'utf8'), bad);
+});
+
+// ADR-0014: selective binding install.
+const JIRA = { ...GH, origin: 'https://jira.example.com' };
+const WIKI = { ...GH, origin: 'https://wiki.example.com' };
+const threeFragment = (extra = {}) => baseFragment({ gh: GH, jira: JIRA, wiki: WIKI }, extra);
+
+test('--binding installs only the selected binding and prompts only for its mapping', async () => {
+  const { configPath, cfgDir } = tmpCfg();
+  const frag = writeFragment(cfgDir + '-f', threeFragment({ hints: { wiki: 'Wiki read token' } }));
+  const { result, prompter } = await setup({ fragmentPath: frag, userConfigPath: configPath, bindings: ['jira'] }, ['y', 'a.1password.com', 'V', 'J', 'y']);
+  assert.equal(prompter.remaining(), 0);
+  const raw = JSON.parse(fs.readFileSync(configPath));
+  assert.deepEqual(Object.keys(raw.bindings), ['jira']);
+  assert.deepEqual(raw.plugins.acme.bindings, { jira: 'jira' });
+  assert.deepEqual(result.available, ['gh', 'wiki']);
+  const text = prompter.text();
+  assert.doesNotMatch(text, /ADD binding (gh|wiki)/);
+  assert.match(text, /Available, not installed/);
+  assert.match(text, /add with: run setup for this fragment again with only --binding wiki/);
+  assert.match(text, /Wiki read token/);
+});
+
+test('first install without flags uses the chooser: no default, numbers or IDs, or all', async () => {
+  const { configPath, cfgDir } = tmpCfg();
+  const frag = writeFragment(cfgDir + '-f', threeFragment());
+  // empty, unknown, then "3, gh"
+  const { prompter } = await setup({ fragmentPath: frag, userConfigPath: configPath }, ['', 'nope', '3, gh', 'y', 'a.1password.com', 'V', 'G', '', '', 'W', 'y']);
+  assert.match(prompter.text(), /Select at least one binding/);
+  assert.match(prompter.text(), /Unknown binding "nope"/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(configPath)).plugins.acme.bindings, { gh: 'gh', wiki: 'wiki' });
+
+  const other = tmpCfg();
+  await setup({ fragmentPath: frag, userConfigPath: other.configPath }, ['all', 'y', 'a.1password.com', 'V', 'G', '', '', 'J', '', '', 'W', 'y']);
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(other.configPath)).bindings).sort(), ['gh', 'jira', 'wiki']);
+
+  const cancelled = tmpCfg();
+  await assert.rejects(setup({ fragmentPath: frag, userConfigPath: cancelled.configPath }, ['', '', '']), { code: 'setup_cancelled' });
+  assert.equal(fs.existsSync(cancelled.configPath), false);
+});
+
+test('upgrade updates every installed binding, adds none, and lists new ones; --binding and --all add', async () => {
+  const { configPath, cfgDir } = tmpCfg();
+  const v1 = writeFragment(cfgDir + '-f', baseFragment({ gh: GH, jira: JIRA }), 'v1.json');
+  await setup({ fragmentPath: v1, userConfigPath: configPath, bindings: ['gh'] }, ['y', 'a.1password.com', 'V', 'G', 'y']);
+  const ghV2 = { ...GH, policy: { allow: [{ methods: ['GET'], paths: ['/user', '/repos/**'] }] } };
+  const v2 = writeFragment(cfgDir + '-f', baseFragment({ gh: ghV2, jira: JIRA, wiki: WIKI }), 'v2.json');
+  const { result, prompter } = await setup({ fragmentPath: v2, userConfigPath: configPath }, ['y', 'y']);
+  let raw = JSON.parse(fs.readFileSync(configPath));
+  assert.deepEqual(raw.bindings.gh, ghV2);
+  assert.deepEqual(raw.plugins.acme.bindings, { gh: 'gh' });
+  assert.deepEqual(result.available, ['jira', 'wiki']);
+  assert.match(prompter.text(), /--binding jira/);
+
+  // Up-to-date run still lists what is available.
+  const noop = await setup({ fragmentPath: v2, userConfigPath: configPath }, []);
+  assert.equal(noop.result.changed, false);
+  assert.match(noop.prompter.text(), /Available, not installed/);
+
+  await setup({ fragmentPath: v2, userConfigPath: configPath, bindings: ['wiki'] }, ['y', 'a.1password.com', 'V', 'W', 'y']);
+  raw = JSON.parse(fs.readFileSync(configPath));
+  assert.deepEqual(raw.plugins.acme.bindings, { gh: 'gh', wiki: 'wiki' });
+  assert.equal(raw.secrets.gh.ref.itemId, 'G');
+
+  await setup({ fragmentPath: v2, userConfigPath: configPath, all: true }, ['y', 'a.1password.com', 'V', 'J', 'y']);
+  assert.deepEqual(JSON.parse(fs.readFileSync(configPath)).plugins.acme.bindings, { gh: 'gh', wiki: 'wiki', jira: 'jira' });
+});
+
+test('a removed binding next to an uninstalled one prints the rename note', async () => {
+  const { configPath, cfgDir } = tmpCfg();
+  const v1 = writeFragment(cfgDir + '-f', baseFragment({ gh: GH, jira: JIRA }), 'v1.json');
+  await setup({ fragmentPath: v1, userConfigPath: configPath, all: true }, ['y', 'a.1password.com', 'V', 'G', '', '', 'J', 'y']);
+  const v2 = writeFragment(cfgDir + '-f', baseFragment({ gh: GH, 'jira-dc': JIRA }), 'v2.json');
+  const { prompter } = await setup({ fragmentPath: v2, userConfigPath: configPath }, ['y', 'y']);
+  assert.match(prompter.text(), /REMOVE binding jira/);
+  assert.match(prompter.text(), /jira was removed from the plugin/);
+  assert.match(prompter.text(), /--binding jira-dc/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(configPath)).plugins.acme.bindings, { gh: 'gh' });
+});
+
+test('--remove --binding removes only the named bindings; removing the last one removes the plugin', async () => {
+  const { configPath, cfgDir } = tmpCfg();
+  const frag = writeFragment(cfgDir + '-f', threeFragment());
+  await setup({ fragmentPath: frag, userConfigPath: configPath, bindings: ['gh', 'jira'] }, ['y', 'a.1password.com', 'V', 'G', '', '', 'J', 'y']);
+  await assert.rejects(setup({ removePlugin: 'acme', bindings: ['wiki'], userConfigPath: configPath }, []), (err) => {
+    assert.equal(err.code, 'invalid_argument');
+    assert.match(err.message, /valid IDs: gh, jira/);
+    return true;
+  });
+  const { prompter } = await setup({ removePlugin: 'acme', bindings: ['jira'], userConfigPath: configPath }, ['y', 'y']);
+  assert.match(prompter.text(), /Removing bindings from plugin "acme"/);
+  let raw = JSON.parse(fs.readFileSync(configPath));
+  assert.deepEqual(Object.keys(raw.bindings), ['gh']);
+  assert.deepEqual(Object.keys(raw.secrets), ['gh']);
+  assert.deepEqual(raw.plugins.acme.bindings, { gh: 'gh' });
+  validateHostsConfig(raw);
+  await setup({ removePlugin: 'acme', bindings: ['gh'], userConfigPath: configPath }, ['y', 'y']);
+  raw = JSON.parse(fs.readFileSync(configPath));
+  assert.deepEqual(raw.plugins, {});
+  assert.deepEqual(raw.bindings, {});
+});
+
+test('selection argument errors and --as with one selected binding', async () => {
+  const { configPath, cfgDir } = tmpCfg();
+  const frag = writeFragment(cfgDir + '-f', threeFragment());
+  await assert.rejects(setup({ fragmentPath: frag, userConfigPath: configPath, bindings: ['nope'] }, []), (err) => {
+    assert.equal(err.code, 'invalid_argument');
+    assert.match(err.message, /valid IDs: gh, jira, wiki/);
+    return true;
+  });
+  await assert.rejects(setup({ fragmentPath: frag, userConfigPath: configPath, bindings: ['gh', 'gh'] }, []), { code: 'invalid_argument' });
+  await assert.rejects(setup({ fragmentPath: frag, userConfigPath: configPath, all: true, bindings: ['gh'] }, []), { code: 'invalid_argument' });
+  await assert.rejects(setup({ fragmentPath: frag, userConfigPath: configPath, all: true, asId: 'x' }, []), { code: 'invalid_argument' });
+  await assert.rejects(setup({ fragmentPath: frag, userConfigPath: configPath, asId: 'x', bindings: ['gh', 'jira'] }, []), { code: 'as_requires_single_binding' });
+  await assert.rejects(setup({ fragmentPath: frag, userConfigPath: configPath, asId: 'x' }, []), { code: 'as_requires_single_binding' });
+  assert.equal(fs.existsSync(configPath), false);
+  await setup({ fragmentPath: frag, userConfigPath: configPath, asId: 'jira-2', bindings: ['jira'] }, ['y', 'a.1password.com', 'V', 'J2', 'y']);
+  assert.deepEqual(JSON.parse(fs.readFileSync(configPath)).plugins.acme.bindings, { 'jira-2': 'jira' });
+});
+
+test('CLI: --check reports shared origins and validates --binding; old flags stay strict', async () => {
+  const { cfgDir } = tmpCfg();
+  const frag = writeFragment(cfgDir + '-f', baseFragment({ 'aem-uat': GH, 'aem-prod': GH, jira: JIRA }));
+  const ok = await runCli(['setup', '--check', frag, '--binding', 'jira']);
+  assert.equal(ok.status, 0);
+  assert.deepEqual(JSON.parse(ok.stdout).sharedOrigins, [{ origin: 'https://api.github.com', bindings: ['aem-uat', 'aem-prod'] }]);
+  const bad = await runCli(['setup', '--check', frag, '--binding', 'nope']);
+  assert.equal(bad.status, 2);
+  assert.equal(bad.stdout, '');
+  assert.equal(JSON.parse(bad.stderr).error, 'invalid_argument');
+  const dup = await runCli(['setup', frag, '--binding', 'jira', '--binding', 'jira']);
+  assert.equal(dup.status, 2);
+  assert.match(JSON.parse(dup.stderr).reason, /Duplicate --binding/);
+  const lead = await runCli(['-b', 'jira', 'setup', frag]);
+  assert.equal(lead.status, 2);
+});
+
+test('an upgrade that drops every installed binding removes the plugin record; the next run opens the chooser', async () => {
+  const { configPath, cfgDir } = tmpCfg();
+  const v1 = writeFragment(cfgDir + '-f', baseFragment({ gh: GH, jira: JIRA }), 'v1.json');
+  await setup({ fragmentPath: v1, userConfigPath: configPath, bindings: ['jira'] }, ['y', 'a.1password.com', 'V', 'J', 'y']);
+  const v2 = writeFragment(cfgDir + '-f', baseFragment({ gh: GH, 'jira-dc': JIRA }), 'v2.json');
+  const { result, prompter } = await setup({ fragmentPath: v2, userConfigPath: configPath }, ['y', 'y']);
+  assert.match(prompter.text(), /REMOVE binding jira/);
+  assert.deepEqual(result.available, ['gh', 'jira-dc']);
+  let raw = JSON.parse(fs.readFileSync(configPath));
+  assert.equal(Object.hasOwn(raw.plugins, 'acme'), false);
+  validateHostsConfig(raw);
+  const next = await setup({ fragmentPath: v2, userConfigPath: configPath }, ['jira-dc', 'y', 'a.1password.com', 'V', 'J', 'y']);
+  assert.match(next.prompter.text(), /offers 2 bindings/);
+  raw = JSON.parse(fs.readFileSync(configPath));
+  assert.deepEqual(raw.plugins.acme.bindings, { 'jira-dc': 'jira-dc' });
+});
+
+test('--as cannot name another fragment binding; a later fragment binding with an --as ID fails instead of repointing it', async () => {
+  const { configPath, cfgDir } = tmpCfg();
+  const frag = writeFragment(cfgDir + '-f', threeFragment());
+  await assert.rejects(setup({ fragmentPath: frag, userConfigPath: configPath, bindings: ['gh'], asId: 'jira' }, []), (err) => {
+    assert.equal(err.code, 'binding_collision');
+    assert.match(err.message, /names another binding of this fragment/);
+    return true;
+  });
+  assert.equal(fs.existsSync(configPath), false);
+  // v1 did not have jira yet, so gh --as jira was allowed; v2 (frag) adds a source named jira.
+  const v1 = writeFragment(cfgDir + '-f', baseFragment({ gh: GH }), 'v1.json');
+  await setup({ fragmentPath: v1, userConfigPath: configPath, asId: 'jira' }, ['y', 'a.1password.com', 'V', 'G', 'y']);
+  const before = fs.readFileSync(configPath);
+  for (const opts of [{ bindings: ['jira'] }, { all: true }]) {
+    await assert.rejects(setup({ fragmentPath: frag, userConfigPath: configPath, ...opts }, []), (err) => {
+      assert.equal(err.code, 'binding_collision');
+      assert.match(err.message, /instance of "gh"/);
+      return true;
+    });
+  }
+  assert.deepEqual(fs.readFileSync(configPath), before);
+});
+
+test('chooser: numeric binding IDs disable menu numbers; an exact ID wins over "all"', async () => {
+  const { configPath, cfgDir } = tmpCfg();
+  const frag = writeFragment(cfgDir + '-f', baseFragment({ all: GH, 2: JIRA }));
+  const { prompter } = await setup({ fragmentPath: frag, userConfigPath: configPath }, ['2', 'y', 'a.1password.com', 'V', 'J', 'y']);
+  assert.doesNotMatch(prompter.text(), /^\s+\d+\. /m);
+  assert.match(prompter.asked[0], /Enter IDs \(comma-separated\)/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(configPath)).plugins.acme.bindings, { 2: '2' });
+  const other = tmpCfg();
+  await setup({ fragmentPath: frag, userConfigPath: other.configPath }, ['all', 'y', 'a.1password.com', 'V', 'G', 'y']);
+  assert.deepEqual(JSON.parse(fs.readFileSync(other.configPath)).plugins.acme.bindings, { all: 'all' });
+});
+
+test('chooser: inherited Object.prototype plugin IDs are not mistaken for installs; controls are sanitized', async () => {
+  const { configPath, cfgDir } = tmpCfg();
+  const frag = writeFragment(cfgDir + '-f', threeFragment({ plugin: 'toString', hints: { gh: 'evil\u001b[2Jhint\u202e' } }));
+  const { prompter } = await setup({ fragmentPath: frag, userConfigPath: configPath }, ['gh', 'y', 'a.1password.com', 'V', 'G', 'y']);
+  const text = prompter.text();
+  assert.match(text, /offers 3 bindings/);
+  assert.doesNotMatch(text, /[\u001b\u202e]/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(configPath)).plugins.toString.bindings, { gh: 'gh' });
+});
+
+test('cancelling the chooser leaves an existing hosts.json byte-identical; --all rejects --remove and --check', async () => {
+  const { configPath, cfgDir } = tmpCfg();
+  const single = writeFragment(cfgDir + '-f', baseFragment({ gh: GH }, { plugin: 'solo' }), 'solo.json');
+  await setup({ fragmentPath: single, userConfigPath: configPath }, ['y', 'a.1password.com', 'V', 'G', 'y']);
+  const before = fs.readFileSync(configPath);
+  const frag = writeFragment(cfgDir + '-f', threeFragment());
+  await assert.rejects(setup({ fragmentPath: frag, userConfigPath: configPath }, ['', '', '']), { code: 'setup_cancelled' });
+  assert.deepEqual(fs.readFileSync(configPath), before);
+  await assert.rejects(setup({ removePlugin: 'solo', all: true, userConfigPath: configPath }, []), { code: 'invalid_argument' });
+  await assert.rejects(setup({ fragmentPath: frag, check: true, all: true, userConfigPath: configPath }, []), { code: 'invalid_argument' });
+});
+
+test('an upgrade can update installed bindings and add a selected one in the same run', async () => {
+  const { configPath, cfgDir } = tmpCfg();
+  const v1 = writeFragment(cfgDir + '-f', threeFragment(), 'v1.json');
+  await setup({ fragmentPath: v1, userConfigPath: configPath, bindings: ['gh'] }, ['y', 'a.1password.com', 'V', 'G', 'y']);
+  const ghV2 = { ...GH, policy: { allow: [{ methods: ['GET'], paths: ['/user', '/repos/**'] }] } };
+  const v2 = writeFragment(cfgDir + '-f', baseFragment({ gh: ghV2, jira: JIRA, wiki: WIKI }), 'v2.json');
+  const { prompter } = await setup({ fragmentPath: v2, userConfigPath: configPath, bindings: ['wiki'] }, ['y', 'a.1password.com', 'V', 'W', 'y']);
+  assert.match(prompter.text(), /UPDATE binding gh/);
+  assert.match(prompter.text(), /ADD binding wiki/);
+  const raw = JSON.parse(fs.readFileSync(configPath));
+  assert.deepEqual(raw.bindings.gh, ghV2);
+  assert.equal(raw.secrets.gh.ref.itemId, 'G');
+  assert.deepEqual(raw.plugins.acme.bindings, { gh: 'gh', wiki: 'wiki' });
+});
+
+test('hardenedInstallFromMarker forwards targetUser from hardened.json to setup', () => {
+  assert.equal(hardenedInstallFromMarker(null), null);
+  assert.deepEqual(
+    hardenedInstallFromMarker({ prefix: '/usr/local', plistPath: '/Library/LaunchAgents/x.plist', targetUser: 'alice', targetUid: 501 }),
+    { prefix: '/usr/local', plistDir: '/Library/LaunchAgents', targetUser: 'alice' },
+  );
+});
+
+test('reserved object keys are rejected as plugin and --as IDs before anything is written', async () => {
+  const { configPath, cfgDir } = tmpCfg();
+  const frag = writeFragment(cfgDir + '-f', baseFragment({ gh: GH }, { plugin: 'constructor' }));
+  await assert.rejects(setup({ fragmentPath: frag, userConfigPath: configPath }, []), { code: 'invalid_fragment' });
+  const ok = writeFragment(cfgDir + '-f', baseFragment({ gh: GH }), 'ok.json');
+  await assert.rejects(setup({ fragmentPath: ok, userConfigPath: configPath, asId: 'prototype' }, []), { code: 'invalid_fragment' });
+  assert.equal(fs.existsSync(configPath), false);
+});
+
+test('explicit --binding installs the source under its own ID even when an --as instance of it exists; --all does not', async () => {
+  const { configPath, cfgDir } = tmpCfg();
+  const frag = writeFragment(cfgDir + '-f', threeFragment());
+  await setup({ fragmentPath: frag, userConfigPath: configPath, bindings: ['jira'], asId: 'jira-work' }, ['y', 'a.1password.com', 'V', 'J1', 'y']);
+  const { result } = await setup({ fragmentPath: frag, userConfigPath: configPath, bindings: ['jira'] }, ['y', 'a.1password.com', 'V', 'J2', 'y']);
+  assert.deepEqual(result.available, ['gh', 'wiki']);
+  let raw = JSON.parse(fs.readFileSync(configPath));
+  assert.deepEqual(raw.plugins.acme.bindings, { 'jira-work': 'jira', jira: 'jira' });
+  assert.equal(raw.secrets.jira.ref.itemId, 'J2');
+  assert.equal(raw.secrets['jira-work'].ref.itemId, 'J1');
+
+  const other = tmpCfg();
+  await setup({ fragmentPath: frag, userConfigPath: other.configPath, bindings: ['jira'], asId: 'jira-work' }, ['y', 'a.1password.com', 'V', 'J1', 'y']);
+  await setup({ fragmentPath: frag, userConfigPath: other.configPath, all: true }, ['y', 'a.1password.com', 'V', 'G', '', '', 'W', 'y']);
+  raw = JSON.parse(fs.readFileSync(other.configPath));
+  assert.deepEqual(Object.keys(raw.plugins.acme.bindings).sort(), ['gh', 'jira-work', 'wiki']);
 });

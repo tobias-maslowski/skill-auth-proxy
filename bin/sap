@@ -30,7 +30,7 @@ import {
   uninstallHardened,
 } from '../src/cli/install.mjs';
 import { runLogin } from '../src/cli/login.mjs';
-import { runSetup } from '../src/cli/setup.mjs';
+import { hardenedInstallFromMarker, runSetup } from '../src/cli/setup.mjs';
 
 const HTTP_VERBS = new Set(['get', 'head', 'post', 'put', 'patch', 'delete']);
 const CONTROL_COMMANDS = new Set(['doctor', 'status', 'stop', 'restart', 'unlock', 'version']);
@@ -258,7 +258,8 @@ async function main() {
       'Usage: sap [--socket <path>] [-b <binding>] <get|head|post|put|patch|delete> <https://host/path> [-H "Key: Val"] [-d <body|@->] [--json <json>]\n' +
         '       sap [--socket <path>] [-b <binding>] ready <https://host>\n' +
         '       sap [--socket <path>] login [--device | --no-browser] <binding>\n' +
-        '       sap setup <fragment.json> [--as <bindingId>] | sap setup --check <fragment.json> | sap setup --remove <pluginId>\n' +
+        '       sap setup <fragment.json> [--binding <id>]... [--as <bindingId>] | sap setup <fragment.json> --all\n' +
+        '       sap setup --check <fragment.json> [--binding <id>]... | sap setup --remove <pluginId> [--binding <id>]...\n' +
         '       sap install --hardened [--config <path> [--expect-base <sha256>] [--expect-config <sha256>]] [--prefix <absPath>] [--plist-dir <absPath>] [--seatbelt-out <path>] [--user <username>] [--dry-run]\n' +
         '       sap uninstall --hardened [--prefix <absPath>] [--plist-dir <absPath>] [--user <username>] [--purge-config] [--dry-run]\n' +
         '       sap [--socket <path>] <unlock [--all | binding...]|doctor [--hardened] [--prefix <absPath>] [--vault] [--probe] [binding...]|status|stop|restart|version>\n' +
@@ -366,12 +367,23 @@ async function main() {
     let asId = null;
     let removePlugin = null;
     let check = false;
+    let all = false;
+    const setupBindings = [];
     while (i < argv.length) {
       const a = argv[i];
-      if (a === '--check') {
-        if (check) return exitErr({ error: 'invalid_argument', reason: 'Duplicate --check flag' }, 2);
-        check = true;
+      if (a === '--check' || a === '--all') {
+        if (a === '--check' ? check : all) return exitErr({ error: 'invalid_argument', reason: `Duplicate ${a} flag` }, 2);
+        if (a === '--check') check = true;
+        else all = true;
         i++;
+      } else if (a === '--binding') {
+        const val = argv[i + 1];
+        if (i + 1 >= argv.length || !BINDING_ID_RE.test(val)) {
+          return exitErr({ error: 'invalid_argument', reason: `--binding requires an ID matching ${BINDING_ID_RE}` }, 2);
+        }
+        if (setupBindings.includes(val)) return exitErr({ error: 'invalid_argument', reason: `Duplicate --binding ${val}` }, 2);
+        setupBindings.push(val);
+        i += 2;
       } else if (a === '--as' || a === '--remove') {
         if ((a === '--as' ? asId : removePlugin) !== null) {
           return exitErr({ error: 'invalid_argument', reason: `Duplicate ${a} flag` }, 2);
@@ -396,11 +408,11 @@ async function main() {
         asId,
         removePlugin,
         check,
+        bindings: setupBindings,
+        all,
         hardened: Boolean(defaults.hardened),
         hardenedConfigPath: defaults.hardened ? defaults.configPath : null,
-        hardenedInstall: hardenedMeta
-          ? { prefix: hardenedMeta.prefix, plistDir: typeof hardenedMeta.plistPath === 'string' ? path.dirname(hardenedMeta.plistPath) : DEFAULT_PLIST_DIR }
-          : null,
+        hardenedInstall: hardenedInstallFromMarker(hardenedMeta),
         defaultHardenedMarkerPath: path.join(DEFAULT_HARDENED_PREFIX, 'lib/skill-auth-proxy/hardened.json'),
         userConfigPath: baseDefaults.configPath,
       });

@@ -26,11 +26,10 @@
 
    | Before | After |
    | :--- | :--- |
-   | `curl -sf -H "Authorization: Bearer $TOKEN" https://api.example.com/v1/items` | `"${PLUGIN_ROOT}/scripts/sap" get 'https://api.example.com/v1/items' \| jq -e .` |
-   | `curl -X POST -H 'Content-Type: application/json' -d '{"a":1}' <url>` | `"${PLUGIN_ROOT}/scripts/sap" post '<url>' --json '{"a":1}'` |
-   | `curl -X PUT --data-binary @file <url>` | `"${PLUGIN_ROOT}/scripts/sap" put '<url>' -d @- < file` |
+   | `curl -sf -H "Authorization: Bearer $TOKEN" https://api.example.com/v1/items` | `"${PLUGIN_ROOT}/scripts/sap" -b <bindingId> get 'https://api.example.com/v1/items' \| jq -e .` |
+   | `curl -X POST -H 'Content-Type: application/json' -d '{"a":1}' <url>` | `"${PLUGIN_ROOT}/scripts/sap" -b <bindingId> post '<url>' --json '{"a":1}'` |
+   | `curl -X PUT --data-binary @file <url>` | `"${PLUGIN_ROOT}/scripts/sap" -b <bindingId> put '<url>' -d @- < file` |
    | `op run -- <cmd>` / `creds-run.sh <cmd>` | Drop the wrapper; call `sap` directly |
-   | Several credentials for one origin | `"${PLUGIN_ROOT}/scripts/sap" -b <bindingId> get '<url>'` |
 
    Vendoring a bundle is a file copy (`cp` + `chmod 0755`); the create/edit-only rule applies to hand-written files. Bump the plugin version if the plugin's own rules require it for behaviour changes.
 
@@ -39,7 +38,7 @@
    Constraints to plan for:
    - **Binding IDs are not skill names.** If the plugin's skills share the binding prefix (e.g. a `acme-` plugin with a `acme-gitlab` binding), skill-reference linters may flag backticked binding IDs; adjust the linter or pick a distinct prefix.
    - **Restrictions `policy` cannot express** (a Jira project key in a JQL query, a Kibana index in a body, a GitLab commit path) belong in `hints` as least-privilege credential requirements.
-   - **`-b` is mandatory** whenever several bindings share an origin (e.g. Jira and a wiki on one host); otherwise `409 ambiguous_binding`. Document it in the §6 block and every example.
+   - **Always pass `-b <bindingId>`** in skill calls and `ready` checks. Without `-b`, a request goes to whichever single binding is installed for that origin, which may be another service's credential: a binding from the same fragment the user did not choose (e.g. Jira and a wiki on one host, or AEM UAT and PROD), another plugin's, or a personal one. Once two are installed it fails with `409 ambiguous_binding` ([ADR-0014](adr/0014-selective-binding-install.md) §6). `sap setup --check` lists same-fragment groups as `sharedOrigins`. Document `-b` in the §6 block and every example.
    - **Responses are body-only**: headers such as `Link` or `X-Next-Page` are not readable, so paginate with query parameters (`page=`, `startAt=`, cursors in the body).
    - **`basic` auth needs both fields non-empty** (`usernameField` and `passwordField` items). APIs that take a token as username with an empty password (e.g. SonarQube) do not fit: list them as *not migrated* or use `bearer`/`header` if the server accepts it.
 
@@ -48,10 +47,10 @@
 7. **Write `AUTH.md`** from the [§4](#4-ship-a-binding-fragment--authmd-v06-adr-0009) template. Remove obsolete token env vars, credential setup scripts, and `op run` instructions.
 8. **Verify** (agent-runnable):
    - Repeating the step 1 search finds no leftovers in migrated skills or scripts.
-   - `"${PLUGIN_ROOT}/scripts/sap" version` prints `{"version":"0.7.x",...}`.
-   - `config/sap-fragment.json` parses as JSON, has a top-level `"plugin"` ID, and contains no secret keys. Run `"${PLUGIN_ROOT}/scripts/sap" setup --check config/sap-fragment.json` (agent-safe: no TTY, reads/writes no `hosts.json`); it must print `{"ok":true,...}`. The real install (`sap setup`) stays human-only.
+   - `"${PLUGIN_ROOT}/scripts/sap" version` prints `{"version":"0.9.x",...}` or later (`--binding` and the setup chooser need `>= 0.9.0`). This checks the CLI the wrapper actually runs: if it delegates to a Hardened `/usr/local/bin/sap` (§2), that install must be upgraded too (`sudo sap install --hardened`), not just the vendored bundle.
+   - `config/sap-fragment.json` parses as JSON, has a top-level `"plugin"` ID, and contains no secret keys. Run `"${PLUGIN_ROOT}/scripts/sap" setup --check config/sap-fragment.json` (agent-safe: no TTY, reads/writes no `hosts.json`); it must print `{"ok":true,...}`. Add `--binding <id>` for every ID that `AUTH.md` or a skill prints, so a typo fails here. The real install (`sap setup`) stays human-only.
 9. **Hand off to the user.** Report what was migrated and what was not. Then give them the exact commands from the `AUTH.md` template to run themselves in a terminal:
-   - `<abs path>/scripts/sap setup <abs path>/config/sap-fragment.json` (`sap` is not on `PATH`: resolve `<abs path>` to the plugin's installed directory and print the full absolute command so the user can copy-paste it; never a bare `sap` or a relative `./scripts/sap`)
+   - `<abs path>/scripts/sap setup <abs path>/config/sap-fragment.json` (`sap` is not on `PATH`: resolve `<abs path>` to the plugin's installed directory and print the full absolute command so the user can copy-paste it; never a bare `sap` or a relative `./scripts/sap`). It asks which bindings to install; for a multi-service plugin, also list the per-service form `... --binding <id>`
    - add the printed `sap_allowed_origin` field to each vault item
    - `sap login <binding>` for OAuth bindings
    - `sap doctor --vault <binding>` (plus `sap doctor --probe <binding>` for bindings with `csrf`)
@@ -76,7 +75,7 @@ npm run build
 
 Copy `dist/sap.mjs` into your consumer plugin at `vendor/sap.mjs` (keep it executable: `chmod 0755 vendor/sap.mjs`).
 
-**Updating the vendored copy:** rebuild (or download the release asset), verify `dist/sap.mjs.sha256`, overwrite `vendor/sap.mjs`, and re-run `chmod 0755`. Then bump your plugin version and, if you ship a binding fragment, check it with `"$PLUGIN_DIR/scripts/sap" setup --check <fragment.json>`. Users get the new CLI with the plugin update. A newer Standard Profile daemon replaces an older one automatically (§3), and a Hardened Profile daemon only changes via `sudo sap install --hardened`. After a plugin update users re-run the same `sap setup` line, which keeps their item mapping unless the origin or auth changed.
+**Updating the vendored copy:** rebuild (or download the release asset), verify `dist/sap.mjs.sha256`, overwrite `vendor/sap.mjs`, and re-run `chmod 0755`. Then bump your plugin version and, if you ship a binding fragment, check it with `"$PLUGIN_DIR/scripts/sap" setup --check <fragment.json>`. Users get the new CLI with the plugin update. A newer Standard Profile daemon replaces an older one automatically (§3), and a Hardened Profile daemon only changes via `sudo sap install --hardened`. After a plugin update users re-run the same `sap setup` line, which updates every installed binding and keeps their item mapping unless the origin or auth changed. New fragment bindings are listed as available but never installed by an update; users add them with `--binding <id>` or `--all` ([ADR-0014](adr/0014-selective-binding-install.md)). Call this out in the plugin's release notes.
 
 > [!IMPORTANT]
 > **Do NOT export `bin: { "sap": ... }` in your consumer `plugin.json`**, and **never invoke `./bin/sap` relative to `$PWD`** in skills.
@@ -153,10 +152,10 @@ Wherever this guide writes `"${PLUGIN_ROOT}/scripts/sap"`, it means the resolved
 Your plugin's `SKILL.md` files then call:
 
 ```bash
-"${PLUGIN_ROOT}/scripts/sap" get 'https://api.github.com/user/repos?per_page=10' | jq -e '.[].full_name'
+"${PLUGIN_ROOT}/scripts/sap" -b acme-github get 'https://api.github.com/user/repos?per_page=10' | jq -e '.[].full_name'
 ```
 
-*(If your organization standardizes on a global Homebrew/npm/Hardened install of `sap`, skills can simply call `sap get 'https://...' | jq -e ...`.)*
+*(If your organization standardizes on a global Homebrew/npm/Hardened install of `sap`, skills can simply call `sap -b <bindingId> get 'https://...' | jq -e ...`; `-b` is still required.)*
 
 ---
 
@@ -175,7 +174,7 @@ All `sap` instances on a user's machine share `~/.skill-auth-proxy/proxy.sock` (
 
 ## 4. Ship a Binding Fragment & `AUTH.md` (`v0.6+`, ADR-0009)
 
-Plugins no longer ask users to hand-merge JSON. Ship a **binding fragment** (plugin-owned policy only; it must never contain `secret`, `secrets`, `ttlSeconds`, or provider item references) and let the user run the built-in, human-only `sap setup`, which merges it into their `hosts.json`, asks for the secret mapping using the provider's own fields, shows a full security review, and writes atomically. Plugins must vendor `sap >= 0.6.0` (older bundles reject the `secrets`/`plugins` keys and fail closed).
+Plugins no longer ask users to hand-merge JSON. Ship a **binding fragment** (plugin-owned policy only; it must never contain `secret`, `secrets`, `ttlSeconds`, or provider item references) and let the user run the built-in, human-only `sap setup`, which merges it into their `hosts.json`, asks for the secret mapping using the provider's own fields, shows a full security review, and writes atomically. Plugins must vendor `sap >= 0.6.0` (older bundles reject the `secrets`/`plugins` keys and fail closed). Users install only the bindings they need ([ADR-0014](adr/0014-selective-binding-install.md)); plugins that document `--binding`, `--all`, or `--remove <plugin> --binding` must vendor `sap >= 0.9.0` (older bundles reject these flags with `invalid_argument`).
 
 `config/sap-fragment.json`:
 ```json
@@ -231,8 +230,8 @@ This plugin uses `sap` (bundled in `vendor/sap.mjs`, system Node >= 22.14 requir
 PLUGIN_DIR="$(dirname "$(dirname "$(find ~/.copilot/installed-plugins ~/.claude/plugins -path '*acme*/scripts/sap' 2>/dev/null | head -1)")")"
 "$PLUGIN_DIR/scripts/sap" setup "$PLUGIN_DIR/config/sap-fragment.json"
 ```
-`sap` is deliberately not on your `PATH`; the first line finds the installed plugin (replace `acme` with the plugin's directory name, which must be distinctive; check `echo "$PLUGIN_DIR"` prints an absolute path, not `.`, which means nothing matched, e.g. the plugin is not installed or not yet updated to the migrated version). Paste both lines as-is into a terminal: users never need to know the path. Agents that hit `host_not_configured` should print this same pair of lines with the real directory already resolved.
-Review the shown policy, enter your vault/item when asked, and confirm. Re-run the same command after plugin updates; your item mapping is kept unless the origin or auth changed. Remove with `"$PLUGIN_DIR/scripts/sap" setup --remove acme` (`acme` is the fragment's top-level `"plugin"` ID, not a binding ID).
+`sap` is deliberately not on your `PATH`; the first line finds the installed plugin (replace `acme` with the plugin's directory name, which must be distinctive; check `echo "$PLUGIN_DIR"` prints an absolute path, not `.`, which means nothing matched, e.g. the plugin is not installed or not yet updated to the migrated version). Paste both lines as-is into a terminal: users never need to know the path. Agents that hit `host_not_configured` or `unknown_binding` should print this same pair of lines with the real directory already resolved, adding `--binding <the skill's binding ID>` to the second: on an existing install, a run without selection flags does not add missing services.
+Choose the bindings (services) you use when asked, or name them directly with `--binding <id>` (repeatable; e.g. `--binding acme-github`); `--all` installs every binding. Review the shown policy, enter your vault/item when asked, and confirm. Re-run the same command after plugin updates: it updates the bindings you installed and keeps your item mapping unless the origin or auth changed. New bindings are listed as available but only installed when you add them with `--binding <id>`. Remove one binding with `"$PLUGIN_DIR/scripts/sap" setup --remove acme --binding <id>`, or all with `"$PLUGIN_DIR/scripts/sap" setup --remove acme` (`acme` is the fragment's top-level `"plugin"` ID, not a binding ID).
 
 Map a dedicated credential with only the server-side permissions described in the hints, not an admin account: `sap` limits which requests are sent, not what the server lets the credential do.
 
@@ -265,14 +264,14 @@ Paste this block (adjusting the plugin ID) into every skill that calls `sap`. It
 
 ````markdown
 ## Calling APIs
-Call APIs only through `"${PLUGIN_ROOT}/scripts/sap" [-b <bindingId>] <get|head|post|put|patch|delete> '<https URL>' [-H 'Key: Val'] [--json '<json>' | -d @-]` and pipe JSON output to `jq -e`. `sap` injects credentials. Never add `Authorization`/`Cookie` headers, read tokens, or run `op`.
+Call APIs only through `"${PLUGIN_ROOT}/scripts/sap" -b <bindingId> <get|head|post|put|patch|delete> '<https URL>' [-H 'Key: Val'] [--json '<json>' | -d @-]` and pipe JSON output to `jq -e`. Always pass this skill's `-b <bindingId>` (one of `acme-*`); without it the call may use another service's credential. `sap` injects credentials. Never add `Authorization`/`Cookie` headers, read tokens, or run `op`.
 
-Before a multi-step workflow, run `"${PLUGIN_ROOT}/scripts/sap" [-b <bindingId>] ready '<https origin>'` once per origin. If it fails, stop and give the user its `remediation`. `"state":"cold"` is fine; a biometric prompt may follow. Do not run `ready` before every request.
+Before a multi-step workflow, run `"${PLUGIN_ROOT}/scripts/sap" -b <bindingId> ready '<https origin>'` once per binding the workflow uses. If it fails, stop and give the user its `remediation`. `"state":"cold"` is fine; a biometric prompt may follow. Do not run `ready` before every request.
 
 On failure, `sap` writes nothing to stdout and prints `{"error","reason","remediation"}` JSON to stderr:
-- `host_not_configured`, `unknown_binding`, `auth_required`, `origin_mismatch`, `vault_*`, `daemon_upgrade_required`: setup is needed. Stop and show the user the `remediation` and `AUTH.md`, and print the fully resolved absolute `"${PLUGIN_ROOT}/scripts/sap" setup ...` command (the user has no `sap` on `PATH`). Never run `sap setup`/`sap login` or edit config yourself.
+- `host_not_configured`, `unknown_binding`, `auth_required`, `origin_mismatch`, `vault_*`, `daemon_upgrade_required`: setup is needed. Stop and show the user the `remediation` and `AUTH.md`, and print the fully resolved absolute `"${PLUGIN_ROOT}/scripts/sap" setup ...` command (the user has no `sap` on `PATH`). For `host_not_configured` and `unknown_binding`, the user may not have installed this service: print `"${PLUGIN_ROOT}/scripts/sap" setup "${PLUGIN_ROOT}/config/sap-fragment.json" --binding <this skill's binding ID>`. Never run `sap setup`/`sap login` or edit config yourself.
 - Unexpected `sap` behavior (unknown command or flag, or a daemon/CLI version-skew error): the vendored `vendor/sap.mjs` may be outdated. Run `"${PLUGIN_ROOT}/scripts/sap" version`; a current build prints `repository` and `update` fields, an older one does not. Tell the user to update the plugin, or its maintainer to refresh the bundled `sap` from `https://github.com/tobias-maslowski/skill-auth-proxy`. Do not try to patch or replace it yourself.
-- `ambiguous_binding`: retry with `-b <bindingId>` (one of `acme-*`).
+- `ambiguous_binding`: a call is missing `-b`; retry with this skill's `-b <bindingId>` (one of `acme-*`).
 - `policy_denied`: this plugin does not permit the call. Do not work around it.
 - `confirmation_denied`, `confirmation_timeout`: the user declined or ignored the write dialog. Do not retry unless asked.
 - *(Include the next line only if a binding has a `csrf` block.)* `csrf_fetch_failed`, `csrf_token_missing`, `csrf_token_invalid`: the proxy could not obtain the anti-CSRF token. Usually the write was not sent; but if the `reason` says the original request was already sent and rejected (a token refresh after an upstream rejection), the write may have reached the API, so do not blindly retry. Show the user the `remediation`; never fetch or pass the token yourself.
@@ -326,7 +325,7 @@ Migrate a server only if **every** item holds; otherwise keep it and list it as 
    | `jcr:title` | body (form) | string | no | |
 
    ```bash
-   "${PLUGIN_ROOT}/scripts/sap" post 'https://author.example.com/content/acme/home/jcr:content' \
+   "${PLUGIN_ROOT}/scripts/sap" -b acme-aem-uat post 'https://author.example.com/content/acme/home/jcr:content' \
      -H 'Content-Type: application/x-www-form-urlencoded' -d 'jcr:title=Home' | jq -e .
    ```
    Response: JSON status object; failure = non-zero exit (see §6).

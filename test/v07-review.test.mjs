@@ -894,7 +894,7 @@ test('ADR-0012 #10 sap setup prints the least-privilege notice for added or chan
 
   // Fresh install of a read-only and a write binding: two notices, both before the first mapping prompt.
   const p1 = scripted(['y', 'a.1password.com', 'V', 'Ro', 'a.1password.com', 'V', 'Rw', 'y']);
-  await runSetup({ interactive: true, prompter: p1, fragmentPath: frag({ ro: RO, rw: RW }, 'f1.json'), userConfigPath: configPath });
+  await runSetup({ interactive: true, prompter: p1, fragmentPath: frag({ ro: RO, rw: RW }, 'f1.json'), userConfigPath: configPath, all: true });
   assert.equal(count(p1.text()), 2);
   assert.ok(p1.text().lastIndexOf(NOTICE) < p1.text().indexOf('Secret mapping for'));
 

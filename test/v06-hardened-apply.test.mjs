@@ -5,8 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { installHardened } from '../src/cli/install.mjs';
-import { runSetup } from '../src/cli/setup.mjs';
+import { installHardened, resolveHardenedMarker } from '../src/cli/install.mjs';
+import { hardenedInstallFromMarker, runSetup } from '../src/cli/setup.mjs';
 import { PROVIDERS } from '../src/proxy/providers/index.mjs';
 import { currentUid } from '../src/shared/runtime.mjs';
 import { SAP_VERSION } from '../src/shared/version.mjs';
@@ -338,6 +338,62 @@ test('v0.6 hardened sap setup -> printed apply command binds base and reviewed c
     const replay = await installHardened(fx.opts({}));
     assert.equal(replay.configHash, result.expectConfig);
     assert.equal(fs.existsSync(lockDir), false);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('ADR-0014 hardened: selective install, add, and partial removal each print an apply command that applies cleanly', async () => {
+  const fx = makeFixture();
+  try {
+    await installHardened(fx.opts({ configSourcePath: fx.writeUserConfig('a.json', hostsConfig(['/user'])) }));
+    const uid = currentUid();
+    // Same marker -> setup handoff as bin/sap.
+    const meta = resolveHardenedMarker(path.join(fx.prefix, 'lib/skill-auth-proxy/bin/sap'), { expectedRootUid: uid, platform: 'darwin', isBundled: false });
+    const hardenedInstall = hardenedInstallFromMarker(meta);
+    assert.equal(typeof hardenedInstall.targetUser, 'string');
+    assert.ok(hardenedInstall.targetUser);
+
+    const userConfigPath = path.join(fx.base, 'my cfg', 'hosts.json');
+    const fragPath = path.join(fx.base, 'frag.json');
+    const def = (origin) => ({ origin, auth: { type: 'bearer', field: 'token' }, policy: { allow: [{ methods: ['GET'], paths: ['/api/**'] }] } });
+    fs.writeFileSync(fragPath, JSON.stringify({
+      fragmentVersion: 1,
+      plugin: 'acme',
+      bindings: { gl: def('https://gitlab.example.com'), wiki: def('https://wiki.example.com'), jira: def('https://jira.example.com') },
+    }));
+    const run = async (answers, extra) => {
+      const result = await runSetup({
+        interactive: true,
+        prompter: scriptedPrompter(answers),
+        hardened: true,
+        hardenedConfigPath: fx.destHosts,
+        hardenedInstall,
+        userConfigPath,
+        expectedRootUid: uid,
+        platform: 'darwin',
+        ...extra,
+      });
+      const expectBase = sha256(fs.readFileSync(fx.destHosts));
+      assert.equal(result.expectBase, expectBase);
+      assert.ok(result.nextSteps[0].includes(`--user ${hardenedInstall.targetUser} `), result.nextSteps[0]);
+      assert.ok(result.nextSteps[0].startsWith(`sudo ${path.join(fx.prefix, 'bin/sap')} install --hardened --user ${hardenedInstall.targetUser} --prefix ${fx.prefix} --plist-dir ${fx.plistDir} `), result.nextSteps[0]);
+      assert.ok(result.nextSteps[0].includes(`--config '${userConfigPath}'`), result.nextSteps[0]);
+      assert.ok(result.nextSteps[0].endsWith(`--expect-base ${expectBase} --expect-config ${result.expectConfig}`));
+      const applied = await installHardened(fx.opts({ configSourcePath: userConfigPath, expectBaseHash: expectBase, expectConfigHash: result.expectConfig }));
+      assert.equal(applied.configHash, result.expectConfig);
+      return JSON.parse(fs.readFileSync(fx.destHosts));
+    };
+
+    let root = await run(['y', '', 'Work', 'GitLab', 'y'], { fragmentPath: fragPath, bindings: ['gl'] });
+    assert.deepEqual(root.plugins.acme.bindings, { gl: 'gl' });
+    root = await run(['y', '', 'Work', 'Wiki', 'y'], { fragmentPath: fragPath, bindings: ['wiki'] });
+    assert.deepEqual(root.plugins.acme.bindings, { gl: 'gl', wiki: 'wiki' });
+    root = await run(['y', 'y'], { removePlugin: 'acme', bindings: ['gl'] });
+    assert.deepEqual(root.plugins.acme.bindings, { wiki: 'wiki' });
+    assert.equal(Object.hasOwn(root.bindings, 'gl'), false);
+    assert.equal(Object.hasOwn(root.secrets, 'gl'), false);
+    assert.equal(Object.hasOwn(root.bindings, 'jira'), false);
   } finally {
     fx.cleanup();
   }

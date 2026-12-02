@@ -28,6 +28,8 @@ function assertId(id, label) {
   if (typeof id !== 'string' || !BINDING_ID_RE.test(id)) {
     throw codedError('invalid_fragment', `${label} "${displaySafe(id)}" must match /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/`);
   }
+  // IDs become hosts.json keys; parseJsonStrict would reject the written file on the next read.
+  if (FORBIDDEN_JSON_KEYS.has(id)) throw codedError('invalid_fragment', `${label} "${id}" is a reserved name`);
 }
 
 /** Make untrusted text safe to print: control, bidi/format, and lone-surrogate code points become visible escapes. */
@@ -164,11 +166,31 @@ export function credentialUseKey(def) {
   return JSON.stringify({ origin: def.origin, auth: def.auth });
 }
 
+function assertSelectionIds(ids, valid, label) {
+  const seen = new Set();
+  for (const id of ids) {
+    if (typeof id !== 'string' || !valid.includes(id)) {
+      throw codedError('invalid_argument', `Unknown ${label} "${displaySafe(id)}"; valid IDs: ${valid.map(displaySafe).join(', ') || '(none)'}`);
+    }
+    if (seen.has(id)) throw codedError('invalid_argument', `Duplicate --binding ${displaySafe(id)}`);
+    seen.add(id);
+  }
+}
+
+/** Validate `--binding` IDs against a fragment (ADR-0014 §1). */
+export function assertFragmentSelection(fragment, ids) {
+  assertSelectionIds(ids, Object.keys(fragment.definitions), 'fragment binding');
+}
+
 /**
  * Plan installing/upgrading a fragment into a raw base config. Returns the candidate raw config (secrets for
- * bindings needing a mapping are left out; the caller fills them) and a change list.
+ * bindings needing a mapping are left out; the caller fills them), a change list, and the fragment bindings left
+ * uninstalled (`available`).
+ *
+ * `selection` (ADR-0014 §2) is additive: `'all'` or an array of fragment binding IDs to install in addition to
+ * the plugin's already installed bindings, which are always updated. A first install must select at least one.
  */
-export function planFragmentInstall(baseRaw, fragment, { asId = null } = {}) {
+export function planFragmentInstall(baseRaw, fragment, { asId = null, selection = [] } = {}) {
   const candidate = clone(baseRaw ?? emptyBaseConfig());
   candidate.providers ??= {};
   candidate.bindings ??= {};
@@ -178,34 +200,59 @@ export function planFragmentInstall(baseRaw, fragment, { asId = null } = {}) {
     throw codedError('invalid_config', 'hosts.json bindings, secrets, and plugins must be objects');
   }
   const pluginId = fragment.plugin;
-  const record = candidate.plugins[pluginId]?.bindings ?? {};
+  const record = (Object.hasOwn(candidate.plugins, pluginId) ? candidate.plugins[pluginId]?.bindings : null) ?? {};
   const ownerOf = new Map();
   for (const [pid, entry] of Object.entries(candidate.plugins)) {
     for (const installedId of Object.keys(entry?.bindings ?? {})) ownerOf.set(installedId, pid);
   }
 
   const sourceIds = Object.keys(fragment.definitions);
+  const selected = selection === 'all' ? sourceIds : selection;
+  if (!Array.isArray(selected)) throw codedError('invalid_argument', 'selection must be "all" or an array of binding IDs');
+  assertFragmentSelection(fragment, selected);
+  let asSource = null;
   if (asId !== null) {
     assertId(asId, '--as binding id');
-    if (sourceIds.length !== 1) {
-      throw codedError('as_requires_single_binding', `--as is only allowed for fragments with exactly one binding (this fragment has ${sourceIds.length})`);
+    if (selected.length === 1) asSource = selected[0];
+    else if (selected.length === 0 && sourceIds.length === 1) asSource = sourceIds[0];
+    else {
+      throw codedError(
+        'as_requires_single_binding',
+        `--as is only allowed with exactly one selected binding (this fragment has ${sourceIds.length}; select one with --binding <id>)`,
+      );
     }
   }
 
   // installedId -> sourceId after this setup run, for this plugin.
   const targets = new Map();
+  for (const [installedId, sourceId] of Object.entries(record)) targets.set(installedId, sourceId);
   if (asId !== null) {
-    for (const [installedId, sourceId] of Object.entries(record)) targets.set(installedId, sourceId);
-    if (Object.hasOwn(record, asId) && record[asId] !== sourceIds[0]) {
+    if (asId !== asSource && Object.hasOwn(fragment.definitions, asId)) {
+      // `sap -b <asId>` in this plugin's skills would otherwise reach the wrong source's credential.
+      throw codedError('binding_collision', `--as ${asId} names another binding of this fragment; choose an instance ID that is not a fragment binding ID`);
+    }
+    if (Object.hasOwn(record, asId) && record[asId] !== asSource) {
       throw codedError('binding_collision', `bindings.${asId} already belongs to plugin "${pluginId}" as an instance of "${record[asId]}"`);
     }
-    targets.set(asId, sourceIds[0]);
+    targets.set(asId, asSource);
   } else {
-    for (const [installedId, sourceId] of Object.entries(record)) targets.set(installedId, sourceId);
+    // `--all` skips sources installed under any ID. An explicit --binding names the source's own ID, which is what
+    // the plugin's skills call with -b, so an --as instance alone does not satisfy it.
     const installedSources = new Set(Object.values(record));
-    for (const sourceId of sourceIds) {
-      if (!installedSources.has(sourceId)) targets.set(sourceId, sourceId);
+    for (const sourceId of selected) {
+      if (selection === 'all' ? installedSources.has(sourceId) : Object.hasOwn(record, sourceId) && record[sourceId] === sourceId) continue;
+      if (Object.hasOwn(record, sourceId)) {
+        // An --as instance of another source already uses this ID; installing here would silently repoint it.
+        throw codedError(
+          'binding_collision',
+          `bindings.${sourceId} already belongs to plugin "${pluginId}" as an instance of "${record[sourceId]}"; install ${sourceId} with --binding ${sourceId} --as <otherId>`,
+        );
+      }
+      targets.set(sourceId, sourceId);
     }
+  }
+  if (targets.size === 0) {
+    throw codedError('invalid_argument', `Select at least one binding to install; fragment bindings: ${sourceIds.map(displaySafe).join(', ')}`);
   }
 
   const changes = [];
@@ -262,14 +309,40 @@ export function planFragmentInstall(baseRaw, fragment, { asId = null } = {}) {
     candidate.bindings[installedId] = after;
     newRecord[installedId] = sourceId;
   }
-  candidate.plugins[pluginId] = { bindings: newRecord };
+  // ADR-0014 §4: an upgrade that drops every installed binding removes the plugin record, like --remove.
+  if (Object.keys(newRecord).length) candidate.plugins[pluginId] = { bindings: newRecord };
+  else delete candidate.plugins[pluginId];
+  const installedSources = new Set(Object.values(newRecord));
+  const available = sourceIds.filter((id) => !installedSources.has(id));
+  return { pluginId, candidate, changes, available };
+}
+
+/** ADR-0014 §4: remove selected installed bindings of a plugin; removing the last one removes the plugin record. */
+export function planBindingRemoval(baseRaw, pluginId, installedIds) {
+  assertId(pluginId, 'plugin id');
+  const record = Object.hasOwn(baseRaw?.plugins ?? {}, pluginId) ? baseRaw.plugins[pluginId]?.bindings : null;
+  if (!record) throw codedError('plugin_not_installed', `Plugin "${pluginId}" is not installed in hosts.json`);
+  assertSelectionIds(installedIds, Object.keys(record), `installed binding of plugin "${pluginId}"`);
+  if (installedIds.length === 0) throw codedError('invalid_argument', 'No bindings selected for removal');
+  if (installedIds.length === Object.keys(record).length) return planPluginRemoval(baseRaw, pluginId);
+  const candidate = clone(baseRaw);
+  const changes = [];
+  for (const installedId of installedIds) {
+    changes.push({
+      kind: 'remove', installedId, sourceId: record[installedId], before: clone(candidate.bindings?.[installedId]), after: null,
+      removesMapping: Object.hasOwn(candidate.secrets ?? {}, installedId),
+    });
+    delete candidate.bindings[installedId];
+    if (candidate.secrets) delete candidate.secrets[installedId];
+    delete candidate.plugins[pluginId].bindings[installedId];
+  }
   return { pluginId, candidate, changes };
 }
 
 export function planPluginRemoval(baseRaw, pluginId) {
   assertId(pluginId, 'plugin id');
   const candidate = clone(baseRaw ?? emptyBaseConfig());
-  const record = candidate.plugins?.[pluginId]?.bindings;
+  const record = Object.hasOwn(candidate.plugins ?? {}, pluginId) ? candidate.plugins[pluginId]?.bindings : null;
   if (!record) throw codedError('plugin_not_installed', `Plugin "${pluginId}" is not installed in hosts.json`);
   const changes = [];
   for (const [installedId, sourceId] of Object.entries(record)) {
@@ -428,6 +501,18 @@ export function renderChange(change) {
 function normalizeOriginLoose(origin) {
   if (typeof origin !== 'string' || !origin) return null;
   try { return new URL(origin).origin; } catch { return origin; }
+}
+
+/** ADR-0014 §6: fragment bindings sharing an origin; skills must always call them with `sap -b <id>`. */
+export function fragmentSharedOrigins(fragment) {
+  const byOrigin = new Map();
+  for (const [id, def] of Object.entries(fragment.definitions)) {
+    const origin = normalizeOriginLoose(def.origin);
+    if (!origin) continue;
+    if (!byOrigin.has(origin)) byOrigin.set(origin, []);
+    byOrigin.get(origin).push(id);
+  }
+  return [...byOrigin].filter(([, ids]) => ids.length > 1).map(([origin, bindings]) => ({ origin, bindings }));
 }
 
 export function findSharedOrigins(candidateRaw, installedIds) {
