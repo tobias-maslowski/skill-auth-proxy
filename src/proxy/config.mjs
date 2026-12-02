@@ -65,8 +65,12 @@ const ALLOWED_PLUGIN_KEYS = new Set(['bindings']);
 const ALLOWED_POLICY_KEYS = new Set(['allow', 'deny', 'allowHeaders', 'allowQueryParams', 'graphql', 'redirects']);
 const ALLOWED_REDIRECTS_KEYS = new Set(['mode', 'maxHops']);
 const ALLOWED_COOKIE_LOGIN_KEYS = new Set([
-  'url', 'method', 'format', 'fields', 'extraParams', 'headers', 'successStatuses', 'requiredCookies',
+  'url', 'method', 'format', 'fields', 'totp', 'extraParams', 'headers', 'successStatuses', 'requiredCookies', 'then',
 ]);
+const ALLOWED_LOGIN_STEP_KEYS = new Set([
+  'url', 'method', 'format', 'fields', 'totp', 'extraParams', 'headers', 'successStatuses', 'successLocation',
+]);
+const MAX_LOGIN_STEPS = 2;
 const ALLOWED_COOKIE_SUCCESS_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const ALLOWED_GRAPHQL_POLICY_KEYS = new Set([
@@ -232,14 +236,55 @@ function validateCookieAuthConfig(auth, origin, label) {
   }
   assertNoUnknownKeys(login, ALLOWED_COOKIE_LOGIN_KEYS, `${label}.login`);
 
+  const request = validateLoginRequest(login, origin, label, { step: false });
+
+  let then = [];
+  if (login.then !== undefined) {
+    if (!Array.isArray(login.then) || login.then.length < 1 || login.then.length > MAX_LOGIN_STEPS) {
+      throw new Error(`${label}.login.then must be an array of 1..${MAX_LOGIN_STEPS} login steps`);
+    }
+    then = login.then.map((step, i) => {
+      const stepLabel = `${label}.login.then[${i}]`;
+      if (!step || typeof step !== 'object' || Array.isArray(step)) {
+        throw new Error(`${stepLabel} must be a JSON object`);
+      }
+      assertNoUnknownKeys(step, ALLOWED_LOGIN_STEP_KEYS, `${stepLabel}.login`);
+      return validateLoginRequest(step, origin, stepLabel, { step: true });
+    });
+  }
+
+  let requiredCookies = [];
+  if (login.requiredCookies !== undefined) {
+    if (!Array.isArray(login.requiredCookies) || login.requiredCookies.length > 16) {
+      throw new Error(`${label}.login.requiredCookies must be an array of at most 16 cookie names`);
+    }
+    const seen = new Set();
+    const deduped = [];
+    for (const c of login.requiredCookies) {
+      if (typeof c !== 'string' || !COOKIE_NAME_RE.test(c)) {
+        throw new Error(`${label}.login.requiredCookies contains invalid cookie name "${c}"`);
+      }
+      if (!seen.has(c)) {
+        seen.add(c);
+        deduped.push(c);
+      }
+    }
+    requiredCookies = deduped;
+  }
+
+  return { type: 'cookie', login: { ...request, ...(then.length > 0 ? { then } : {}), requiredCookies } };
+}
+
+// One login request (the initial POST, or a `then` step). Only steps may GET; any request may carry TOTP fields.
+function validateLoginRequest(login, origin, label, { step }) {
   const url = assertCanonicalHttpsEndpointUrl(login.url, `${label}.login.url`);
   if (new URL(url).origin !== origin) {
     throw new Error(`${label}.login.url origin must match binding origin ${origin}`);
   }
 
   const method = login.method !== undefined ? login.method : 'POST';
-  if (method !== 'POST') {
-    throw new Error(`${label}.login.method must be "POST"`);
+  if (method !== 'POST' && !(step && method === 'GET')) {
+    throw new Error(`${label}.login.method must be ${step ? '"GET" or "POST"' : '"POST"'}`);
   }
 
   const format = login.format !== undefined ? login.format : 'json';
@@ -247,11 +292,12 @@ function validateCookieAuthConfig(auth, origin, label) {
     throw new Error(`${label}.login.format must be "json" or "form"`);
   }
 
-  if (!login.fields || typeof login.fields !== 'object' || Array.isArray(login.fields)) {
+  const rawFields = step && login.fields === undefined ? {} : login.fields;
+  if (!rawFields || typeof rawFields !== 'object' || Array.isArray(rawFields)) {
     throw new Error(`${label}.login.fields must be a non-empty JSON object`);
   }
-  const fieldEntries = Object.entries(login.fields);
-  if (fieldEntries.length < 1 || fieldEntries.length > 8) {
+  const fieldEntries = Object.entries(rawFields);
+  if (fieldEntries.length > 8 || (fieldEntries.length < 1 && !step)) {
     throw new Error(`${label}.login.fields must contain between 1 and 8 entries`);
   }
   const fields = {};
@@ -359,37 +405,49 @@ function validateCookieAuthConfig(auth, origin, label) {
     successStatuses = deduped;
   }
 
-  let requiredCookies = [];
-  if (login.requiredCookies !== undefined) {
-    if (!Array.isArray(login.requiredCookies) || login.requiredCookies.length > 16) {
-      throw new Error(`${label}.login.requiredCookies must be an array of at most 16 cookie names`);
+  const totp = {};
+  if (login.totp !== undefined) {
+    if (!login.totp || typeof login.totp !== 'object' || Array.isArray(login.totp)) {
+      throw new Error(`${label}.login.totp must be a JSON object`);
     }
-    const seen = new Set();
-    const deduped = [];
-    for (const c of login.requiredCookies) {
-      if (typeof c !== 'string' || !COOKIE_NAME_RE.test(c)) {
-        throw new Error(`${label}.login.requiredCookies contains invalid cookie name "${c}"`);
-      }
-      if (!seen.has(c)) {
-        seen.add(c);
-        deduped.push(c);
-      }
+    const totpEntries = Object.entries(login.totp);
+    if (totpEntries.length < 1 || totpEntries.length > 2) {
+      throw new Error(`${label}.login.totp must contain 1 or 2 entries`);
     }
-    requiredCookies = deduped;
+    for (const [k, v] of totpEntries) {
+      if (!k || k.length > 128 || CONTROL_RE.test(k) || FORBIDDEN_OBJECT_KEYS.has(k)) {
+        throw new Error(`${label}.login.totp contains invalid payload key "${k}"`);
+      }
+      if (Object.hasOwn(fields, k) || Object.hasOwn(extraParams, k)) {
+        throw new Error(`${label}.login.totp key "${k}" collides with login.fields or login.extraParams`);
+      }
+      if (typeof v !== 'string' || !v || v.length > 128 || CONTROL_RE.test(v) || v === 'sap_allowed_origin') {
+        throw new Error(`${label}.login.totp.${k} must be a valid vault field name (not "sap_allowed_origin")`);
+      }
+      totp[k] = v;
+    }
+  }
+
+  if (step && method === 'GET' && (fieldEntries.length > 0 || Object.keys(totp).length > 0 || Object.keys(extraParams).length > 0)) {
+    throw new Error(`${label}.login must not carry fields, totp, or extraParams when method is "GET"`);
+  }
+
+  // Optional same-origin path the step's redirect must target (proves e.g. a PIN was accepted, not bounced back to the challenge).
+  let successLocation;
+  if (login.successLocation !== undefined) {
+    const loc = login.successLocation;
+    if (
+      typeof loc !== 'string' || loc.length > 1024 || !loc.startsWith('/') || loc.startsWith('//') ||
+      CONTROL_RE.test(loc) || /[?#\\]/.test(loc)
+    ) {
+      throw new Error(`${label}.login.successLocation must be an absolute path (no query, fragment, or backslash)`);
+    }
+    successLocation = loc;
   }
 
   return {
-    type: 'cookie',
-    login: {
-      url,
-      method,
-      format,
-      fields,
-      extraParams,
-      headers,
-      successStatuses,
-      requiredCookies,
-    },
+    url, method, format, fields, ...(Object.keys(totp).length > 0 ? { totp } : {}), extraParams, headers, successStatuses,
+    ...(successLocation !== undefined ? { successLocation } : {}),
   };
 }
 

@@ -4,6 +4,7 @@ import {
 } from './cookies.mjs';
 import { buildRedactionPatterns, scrubString } from './forward.mjs';
 import { VaultError } from './vault-error.mjs';
+import { TotpSeedError, parseTotpSeed, totpCode } from './totp.mjs';
 import {
   EVICT_401_WINDOW_MS,
   MAX_COOKIE_LOGIN_RESPONSE_BYTES,
@@ -66,6 +67,134 @@ export function createCookieCredentialFlow(ctx) {
     return { resolvedFields, vaultSecrets };
   }
 
+  // Reads a `then` step's vault fields and TOTP seeds; seeds and strong values join the scrubbed secrets.
+  function readLoginStepInputs(vaultItem, step, vaultSecrets) {
+    const fields = Object.create(null);
+    for (const [payloadKey, vaultField] of Object.entries(step.fields)) {
+      const val = extractFieldValue(vaultItem, vaultField);
+      fields[payloadKey] = val;
+      if (Buffer.byteLength(val, 'utf8') >= 8) vaultSecrets.push(val);
+    }
+    const seeds = Object.create(null);
+    for (const [payloadKey, vaultField] of Object.entries(step.totp ?? {})) {
+      const raw = extractFieldValue(vaultItem, vaultField);
+      try {
+        seeds[payloadKey] = parseTotpSeed(raw);
+      } catch (err) {
+        if (!(err instanceof TotpSeedError)) throw err;
+        throw new VaultError('totp_seed_invalid', `Field "${vaultField}" is not a valid TOTP seed: ${err.message}`, 502);
+      }
+      vaultSecrets.push(raw);
+      // Also scrub the bare base32 secret, which differs from an otpauth URI or spaced input.
+      const bare = /^otpauth:\/\//i.test(raw.trim()) ? new URL(raw.trim()).searchParams.get('secret') : raw;
+      const canonical = bare.replace(/[\s-]/g, '').replace(/=+$/, '').toUpperCase();
+      if (canonical !== raw) vaultSecrets.push(canonical);
+    }
+    return { fields, seeds };
+  }
+
+  function locationMatches(location, step) {
+    if (!location) return false;
+    try {
+      const target = new URL(location, step.url);
+      return target.origin === new URL(step.url).origin && target.pathname === step.successLocation;
+    } catch {
+      return false;
+    }
+  }
+
+  // One login request (the initial POST or a `then` step). Throws a scrubbed VaultError on failure.
+  async function performLoginRequest(step, resolvedFields, vaultSecrets, cookieHeader, ttlSeconds, stepLabel = '') {
+    const headers = { ...step.headers };
+    if (cookieHeader) headers.cookie = cookieHeader;
+    let body;
+    if (step.method === 'POST') {
+      if (step.format === 'form') {
+        headers['content-type'] = 'application/x-www-form-urlencoded';
+        const params = new URLSearchParams();
+        for (const [k, v] of Object.entries(step.extraParams)) params.append(k, String(v));
+        for (const [k, v] of Object.entries(resolvedFields)) params.append(k, v);
+        body = params.toString();
+        if (Buffer.byteLength(body, 'utf8') >= 8) vaultSecrets.push(body);
+      } else {
+        headers['content-type'] = 'application/json; charset=utf-8';
+        const payload = {};
+        for (const [k, v] of Object.entries(step.extraParams)) payload[k] = v;
+        for (const [k, v] of Object.entries(resolvedFields)) payload[k] = v;
+        body = JSON.stringify(payload);
+      }
+    }
+
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, cookieLoginTimeoutMs);
+    timer.unref?.();
+
+    let rawSetCookieSecrets = [];
+    try {
+      const res = await fetchImpl(step.url, {
+        method: step.method,
+        headers,
+        body,
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+      const rawSetCookies = typeof res.headers?.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
+      rawSetCookieSecrets = extractRawSetCookieSecrets(rawSetCookies);
+
+      if (!step.successStatuses.includes(res.status)) {
+        await res.body?.cancel?.().catch(() => {});
+        retireSecrets(
+          [...vaultSecrets, ...rawSetCookieSecrets.slice(0, MAX_RETIRED_RAW_SET_COOKIES_PER_LOGIN)],
+          ttlSeconds,
+        );
+        const code = res.status === 401 || res.status === 403 ? 'cookie_login_rejected' : 'cookie_login_failed';
+        const scrubPats = buildRedactionPatterns([...vaultSecrets, ...rawSetCookieSecrets]);
+        const msg = scrubString(`Declarative cookie login${stepLabel} failed with HTTP ${res.status}`, scrubPats.strings);
+        throw new VaultError(code, msg, 502, 'Verify vault credentials and login configuration in hosts.json');
+      }
+
+      if (step.successLocation !== undefined && !locationMatches(res.headers?.get?.('location'), step)) {
+        await res.body?.cancel?.().catch(() => {});
+        retireSecrets(
+          [...vaultSecrets, ...rawSetCookieSecrets.slice(0, MAX_RETIRED_RAW_SET_COOKIES_PER_LOGIN)],
+          ttlSeconds,
+        );
+        throw new VaultError(
+          'cookie_login_rejected',
+          `Declarative cookie login${stepLabel} was not accepted (unexpected redirect target)`,
+          502,
+          'Verify the second-factor code or login configuration in hosts.json.',
+        );
+      }
+
+      const bodyBuf = await readCappedBody(res, MAX_COOKIE_LOGIN_RESPONSE_BYTES, controller);
+      return { res, rawSetCookies, rawSetCookieSecrets, bodyBuf };
+    } catch (err) {
+      retireSecrets(
+        [...vaultSecrets, ...rawSetCookieSecrets.slice(0, MAX_RETIRED_RAW_SET_COOKIES_PER_LOGIN)],
+        ttlSeconds,
+      );
+      if (err instanceof VaultError) throw err;
+      if (timedOut) {
+        throw new VaultError(
+          'cookie_login_timeout',
+          `Declarative cookie login timed out after ${cookieLoginTimeoutMs}ms`,
+          504,
+          'Verify login.url reachability and retry.',
+        );
+      }
+      const scrubPats = buildRedactionPatterns([...vaultSecrets, ...rawSetCookieSecrets]);
+      const safeMsg = scrubString(err?.message || 'Declarative cookie login failed', scrubPats.strings);
+      throw new VaultError('cookie_login_failed', safeMsg, 502, 'Verify login.url and upstream availability.');
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   // A healthy session newer than the one that received a 401 (e.g. a concurrent re-login) is reused, never evicted.
   function hasReplacementSession(binding, failedGeneration) {
     if (failedGeneration === undefined || failedGeneration === null) return false;
@@ -107,6 +236,11 @@ export function createCookieCredentialFlow(ctx) {
         } else if (cookieJar.hasValidSession(binding.id, binding.origin, login.requiredCookies)) {
           return buildCookieCred(binding);
         }
+        if (!force) {
+          // Callers queued behind a failed login must not each resubmit credentials or a one-time PIN.
+          const neg = negativeCache.get(cacheKey);
+          if (neg && now() < neg.expiresAt) throw neg.error;
+        }
 
         const keys = getValidatedLockKeys(binding);
         const { provider } = keys;
@@ -118,83 +252,19 @@ export function createCookieCredentialFlow(ctx) {
         const originSource = verifyBindingOrigins(vaultItem, binding, provider);
         const { resolvedFields, vaultSecrets } = extractCookieLoginFields(vaultItem, binding);
 
-        const headers = { ...login.headers };
-        let body;
-        if (login.format === 'form') {
-          headers['content-type'] = 'application/x-www-form-urlencoded';
-          const params = new URLSearchParams();
-          for (const [k, v] of Object.entries(login.extraParams)) {
-            params.append(k, String(v));
-          }
-          for (const [k, v] of Object.entries(resolvedFields)) {
-            params.append(k, v);
-          }
-          body = params.toString();
-          if (Buffer.byteLength(body, 'utf8') >= 8) vaultSecrets.push(body);
-        } else {
-          headers['content-type'] = 'application/json; charset=utf-8';
-          const payload = {};
-          for (const [k, v] of Object.entries(login.extraParams)) payload[k] = v;
-          for (const [k, v] of Object.entries(resolvedFields)) payload[k] = v;
-          body = JSON.stringify(payload);
-        }
-
-        const controller = new AbortController();
-        let timedOut = false;
-        const timer = setTimeout(() => {
-          timedOut = true;
-          controller.abort();
-        }, cookieLoginTimeoutMs);
-        timer.unref?.();
-
-        let res;
-        let bodyBuf = Buffer.alloc(0);
-        let rawSetCookies = [];
-        let rawSetCookieSecrets = [];
-        try {
-          res = await fetchImpl(login.url, {
-            method: 'POST',
-            headers,
-            body,
-            redirect: 'manual',
-            signal: controller.signal,
-          });
-          rawSetCookies = typeof res.headers?.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
-          rawSetCookieSecrets = extractRawSetCookieSecrets(rawSetCookies);
-
-          if (!login.successStatuses.includes(res.status)) {
-            await res.body?.cancel?.().catch(() => {});
-            retireSecrets(
-              [...vaultSecrets, ...rawSetCookieSecrets.slice(0, MAX_RETIRED_RAW_SET_COOKIES_PER_LOGIN)],
-              binding.secretTtlSeconds,
-            );
-            const code = res.status === 401 || res.status === 403 ? 'cookie_login_rejected' : 'cookie_login_failed';
-            const scrubPats = buildRedactionPatterns([...vaultSecrets, ...rawSetCookieSecrets]);
-            const msg = scrubString(`Declarative cookie login failed with HTTP ${res.status}`, scrubPats.strings);
-            throw new VaultError(code, msg, 502, 'Verify vault credentials and login configuration in hosts.json');
-          }
-
-          bodyBuf = await readCappedBody(res, MAX_COOKIE_LOGIN_RESPONSE_BYTES, controller);
-        } catch (err) {
-          retireSecrets(
-            [...vaultSecrets, ...rawSetCookieSecrets.slice(0, MAX_RETIRED_RAW_SET_COOKIES_PER_LOGIN)],
-            binding.secretTtlSeconds,
-          );
-          if (err instanceof VaultError) throw err;
-          if (timedOut) {
-            throw new VaultError(
-              'cookie_login_timeout',
-              `Declarative cookie login timed out after ${cookieLoginTimeoutMs}ms`,
-              504,
-              'Verify login.url reachability and retry.',
-            );
-          }
-          const scrubPats = buildRedactionPatterns([...vaultSecrets, ...rawSetCookieSecrets]);
-          const safeMsg = scrubString(err?.message || 'Declarative cookie login failed', scrubPats.strings);
-          throw new VaultError('cookie_login_failed', safeMsg, 502, 'Verify login.url and upstream availability.');
-        } finally {
-          clearTimeout(timer);
-        }
+        // Read every step's vault inputs (and TOTP seeds) up front so all secrets are scrubbed and bad seeds fail before any POST.
+        const stepInputs = (login.then ?? []).map((step) => readLoginStepInputs(vaultItem, step, vaultSecrets));
+        const initialSeeds = readLoginStepInputs(vaultItem, { fields: {}, totp: login.totp }, vaultSecrets).seeds;
+        for (const [k, seed] of Object.entries(initialSeeds)) resolvedFields[k] = totpCode(seed, now());
+        const first = await performLoginRequest(login, resolvedFields, vaultSecrets, null, binding.secretTtlSeconds);
+        const res = first.res;
+        let rawSetCookieSecrets = first.rawSetCookieSecrets;
+        const responseBodies = [first.bodyBuf];
+        // Register tokens as soon as each response arrives so a later failure keeps them scrubbed.
+        const registerResponseTokens = (buf) => {
+          for (const tok of extractLoginResponseTokens(buf)) vaultSecrets.push(tok);
+        };
+        registerResponseTokens(first.bodyBuf);
 
         const sessionCreatedAt = now();
         const sessionExpiresAt = sessionCreatedAt + binding.secretTtlSeconds * 1000;
@@ -203,10 +273,36 @@ export function createCookieCredentialFlow(ctx) {
           originSource,
           vaultSecrets,
         });
-        cookieJar.ingestSetCookies(binding.id, binding.origin, rawSetCookies, {
+        cookieJar.ingestSetCookies(binding.id, binding.origin, first.rawSetCookies, {
           reqPathname: new URL(login.url).pathname,
         });
+        if (login.then?.length) cookieJar.setSessionPending(binding.id, binding.origin, true);
 
+        // Follow-up steps (e.g. a second-factor PIN) run on the same session; any failure drops the whole session.
+        for (const [i, step] of (login.then ?? []).entries()) {
+          try {
+            const stepFields = { ...stepInputs[i].fields };
+            for (const [k, seed] of Object.entries(stepInputs[i].seeds)) stepFields[k] = totpCode(seed, now());
+            const stepPath = new URL(step.url).pathname;
+            const cookieHeader = cookieJar.getCookieHeader(binding.id, binding.origin, stepPath);
+            const out = await performLoginRequest(step, stepFields, vaultSecrets, cookieHeader, binding.secretTtlSeconds, ` (then[${i}])`);
+            cookieJar.ingestSetCookies(binding.id, binding.origin, out.rawSetCookies, { reqPathname: stepPath });
+            rawSetCookieSecrets = rawSetCookieSecrets.concat(
+              out.rawSetCookieSecrets.slice(0, MAX_RETIRED_RAW_SET_COOKIES_PER_LOGIN),
+            );
+            responseBodies.push(out.bodyBuf);
+            registerResponseTokens(out.bodyBuf);
+          } catch (err) {
+            cookieJar.evictPartition(binding.id, binding.origin);
+            retireSecrets(
+              [...vaultSecrets, ...rawSetCookieSecrets.slice(0, MAX_RETIRED_RAW_SET_COOKIES_PER_LOGIN)],
+              binding.secretTtlSeconds,
+            );
+            throw err;
+          }
+        }
+
+        // Checks below read the partition directly; it is published only after they pass.
         // Retire any raw Set-Cookie secrets that were rejected by attribute validation so they stay scrubbed (capped).
         if (rawSetCookieSecrets.length > 0) {
           const activePartSecrets = new Set(cookieJar.getPartitionSecrets(binding.id, binding.origin));
@@ -253,11 +349,11 @@ export function createCookieCredentialFlow(ctx) {
           );
         }
 
-        const loginTokens = extractLoginResponseTokens(bodyBuf);
+        cookieJar.setSessionPending(binding.id, binding.origin, false);
+        const loginTokens = responseBodies.flatMap((buf) => extractLoginResponseTokens(buf));
         if (loginTokens.length > 0) {
           cookieJar.addLoginTokens(binding.id, binding.origin, loginTokens);
         }
-        bodyBuf = null;
 
         negativeCache.delete(cacheKey);
         emitAudit({
@@ -288,6 +384,7 @@ export function createCookieCredentialFlow(ctx) {
     );
     const originSource = verifyBindingOrigins(vaultItem, binding, provider);
     extractCookieLoginFields(vaultItem, binding);
+    for (const step of [binding.auth.login, ...(binding.auth.login.then ?? [])]) readLoginStepInputs(vaultItem, step, []);
     return { ok: true, originSource };
   }
 

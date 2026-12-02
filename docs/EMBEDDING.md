@@ -204,7 +204,7 @@ Auth shapes (`auth` block; `field`/`usernameField`/`passwordField` name vault it
 | `bearer` | `field` |
 | `basic` | `usernameField`, `passwordField` (both non-empty at runtime) |
 | `header` | `headerName`, `field`, optional `prefix` (e.g. `PRIVATE-TOKEN`, `X-Figma-Token`) |
-| `cookie`, `oauth` | see `hosts.example.json` |
+| `cookie`, `oauth` | see `hosts.example.json`; `cookie` logins may add `then` follow-up steps (optional `successLocation`) and `totp` seed fields for second factors ([ADR-0013](adr/0013-multi-step-cookie-login-and-totp.md)) |
 
 Other binding keys: `maxRequestBodyBytes` / `maxResponseBodyBytes` (defaults 2 MiB / 10 MiB; raise the latter for large API responses), and `policy.allowHeaders` (extra caller headers to forward; auth, forbidden, and `X-SAP-*` headers are rejected).
 

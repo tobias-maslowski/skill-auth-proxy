@@ -176,9 +176,16 @@ export function createCookieJar({ now = () => Date.now(), onRetireSecret = null 
       vaultSecrets: new Set(vaultSecrets.filter((s) => typeof s === 'string' && Buffer.byteLength(s, 'utf8') >= 8)),
       nextSeq: 1,
       generation: nextGeneration++,
+      pending: false,
     };
     partitions.set(key, partition);
     return partition;
+  }
+
+  // A pending partition (multi-step login in flight) is never reported as a valid session.
+  function setSessionPending(bindingId, origin, pending) {
+    const partition = partitions.get(partKey(bindingId, origin));
+    if (partition) partition.pending = Boolean(pending);
   }
 
   function addLoginTokens(bindingId, origin, tokens) {
@@ -405,7 +412,7 @@ export function createCookieJar({ now = () => Date.now(), onRetireSecret = null 
   function hasValidSession(bindingId, origin, requiredCookies = []) {
     const key = partKey(bindingId, origin);
     const partition = partitions.get(key);
-    if (!partition) return false;
+    if (!partition || partition.pending) return false;
     const t = now();
     if (t >= partition.sessionExpiresAt) {
       evictPartition(bindingId, origin);
@@ -545,6 +552,7 @@ export function createCookieJar({ now = () => Date.now(), onRetireSecret = null 
 
   return {
     initSession,
+    setSessionPending,
     addLoginTokens,
     ingestSetCookies,
     hasValidSession,

@@ -459,8 +459,11 @@ export function vaultFieldsForAuth(auth) {
       out.push({ field: auth.tokenField, mode: 'read/write' });
       return out;
     }
-    case 'cookie':
-      return Object.values(auth.login.fields).map((field) => ({ field, mode: 'read' }));
+    case 'cookie': {
+      const steps = [auth.login, ...(auth.login.then ?? [])];
+      const names = steps.flatMap((s) => [...Object.values(s.fields), ...Object.values(s.totp ?? {})]);
+      return [...new Set(names)].map((field) => ({ field, mode: 'read' }));
+    }
     default:
       return [];
   }
