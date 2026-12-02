@@ -558,6 +558,9 @@ export async function runLogin(bindingId, opts = {}) {
     if (err?.code === 'protocol_mismatch') {
       return failResult('protocol_mismatch', err.message, { remediation: err.remediation || 'Run: sap restart' });
     }
+    if (err?.code === 'config_missing') {
+      return failResult('unknown_binding', `Binding "${bindingId}" not found`, { remediation: err.remediation });
+    }
     return failResult('daemon_unavailable', err.message || 'Proxy daemon could not be started', {
       remediation: 'Run: sap doctor',
     });

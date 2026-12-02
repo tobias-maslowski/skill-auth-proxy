@@ -1,4 +1,4 @@
-export const SAP_VERSION = '0.9.0';
+export const SAP_VERSION = '0.9.1';
 export const SAP_PROTOCOL_VERSION = 1;
 export const LEGACY_FALLBACK_VERSION = '0.1.2';
 export const SAP_REPO_URL = 'https://github.com/tobias-maslowski/skill-auth-proxy';

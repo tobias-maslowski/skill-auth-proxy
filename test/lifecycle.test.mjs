@@ -11,7 +11,7 @@ import {
   validateSocketPath,
   verifyPrivateDir,
 } from '../src/shared/runtime.mjs';
-import { ensureProxy, probeHealth } from '../src/cli/ensure-proxy.mjs';
+import { configMissingRouteError, ensureProxy, probeHealth } from '../src/cli/ensure-proxy.mjs';
 import { setupFixture as sharedSetupFixture } from './helpers/common.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -160,5 +160,49 @@ test('completed /__health request is not counted as in-flight by a same-turn hea
     assert.deepEqual(results.map((r) => r.busy), [false, false]);
   } finally {
     fs.rmSync(fx.base, { recursive: true, force: true });
+  }
+});
+
+test('missing hosts.json: ensureProxy refuses to spawn with config_missing; CLI maps it onto the router contract', async () => {
+  const fx = setupFixture();
+  try {
+    fs.unlinkSync(fx.configPath);
+    await assert.rejects(
+      ensureProxy({ socketPath: fx.socketPath, configPath: fx.configPath, auditLogPath: fx.auditLogPath, serverEntry: SERVER_ENTRY }),
+      (err) => err.code === 'config_missing' && /--binding <id>/.test(err.remediation),
+    );
+    assert.equal(fs.existsSync(fx.socketPath), false);
+    assert.equal(fs.existsSync(path.join(fx.runDir, 'proxy.lock')), false);
+
+    assert.deepEqual(
+      [configMissingRouteError('https://a.example', null), configMissingRouteError('https://a.example', 'svc')].map((e) => [e.error, e.status, e.config]),
+      [['host_not_configured', 404, 'missing'], ['unknown_binding', 404, 'missing']],
+    );
+
+    const { runLogin } = await import('../src/cli/login.mjs');
+    const res = await runLogin('svc', {
+      socketPath: fx.socketPath,
+      ensureDaemon: async () => { throw Object.assign(new Error('x'), { code: 'config_missing', remediation: 'r' }); },
+      isInteractive: true,
+      env: {},
+      registerSignalHandlers: false,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.error, 'unknown_binding');
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('unreadable (non-ENOENT) hosts.json still fails loudly at daemon startup', async () => {
+  const fx = setupFixture();
+  try {
+    fs.writeFileSync(fx.configPath, '{not json', { mode: 0o600 });
+    await assert.rejects(
+      ensureProxy({ socketPath: fx.socketPath, configPath: fx.configPath, auditLogPath: fx.auditLogPath, serverEntry: SERVER_ENTRY }),
+      (err) => err.code !== 'config_missing' && /Proxy exited immediately/.test(err.message),
+    );
+  } finally {
+    fx.cleanup();
   }
 });

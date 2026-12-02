@@ -179,6 +179,22 @@ function makeHardenedNotRunningError(reason = 'Hardened proxy daemon is not runn
   });
 }
 
+const SETUP_REMEDIATION = "No bindings are installed yet (hosts.json missing). Run the plugin's setup for this service: setup <fragment.json> --binding <id>";
+
+function makeConfigMissingError(configPath) {
+  return Object.assign(new Error(`No hosts.json at ${configPath}`), {
+    code: 'config_missing',
+    remediation: SETUP_REMEDIATION,
+  });
+}
+
+/** Maps a pre-start config_missing onto the router's own error contract, so skills need no extra branch. */
+export function configMissingRouteError(origin, bindingId) {
+  return bindingId !== null
+    ? { error: 'unknown_binding', reason: `Binding "${bindingId}" not found`, status: 404, remediation: SETUP_REMEDIATION, config: 'missing' }
+    : { error: 'host_not_configured', reason: `No binding configured for origin ${origin}`, status: 404, remediation: SETUP_REMEDIATION, config: 'missing' };
+}
+
 export async function ensureProxy({
   socketPath = defaultPaths().socketPath,
   configPath = defaultPaths().configPath,
@@ -203,6 +219,13 @@ export async function ensureProxy({
 
   if (hardenedMode) {
     throw makeHardenedNotRunningError();
+  }
+
+  // Only absence is softened; any other config problem stays a loud daemon startup failure.
+  try {
+    fs.lstatSync(configPath);
+  } catch (err) {
+    if (err.code === 'ENOENT') throw makeConfigMissingError(configPath);
   }
 
   const lockDir = path.join(path.dirname(socketPath), 'proxy.lock');

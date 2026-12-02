@@ -18,7 +18,7 @@ import {
 } from '../src/shared/version.mjs';
 import { runProxyDaemon } from '../src/proxy/daemon.mjs';
 import { runDoctorChecks } from '../src/cli/doctor.mjs';
-import { ensureProxy } from '../src/cli/ensure-proxy.mjs';
+import { configMissingRouteError, ensureProxy } from '../src/cli/ensure-proxy.mjs';
 import {
   assertSafeHardenedPath,
   DEFAULT_HARDENED_PREFIX,
@@ -162,6 +162,16 @@ async function sendWithAutoStart(opts, defaults) {
   }
 }
 
+// A missing hosts.json (fresh install) answers like the router would, so skills keep one remediation branch.
+async function sendRouted(opts, defaults, origin, binding) {
+  try {
+    return await sendWithAutoStart(opts, defaults);
+  } catch (err) {
+    if (err?.code === 'config_missing') return { configMissing: configMissingRouteError(origin, binding) };
+    throw err;
+  }
+}
+
 // ADR-0010: cache-only readiness pre-flight; 0 stdout bytes on every not-ready result.
 async function runReady(socketPath, defaults, socketOwnerOpts, rawUrl, binding) {
   let target;
@@ -172,7 +182,8 @@ async function runReady(socketPath, defaults, socketOwnerOpts, rawUrl, binding) 
   }
   let reqPath = `/__ready?origin=${encodeURIComponent(target.origin)}`;
   if (binding !== null) reqPath += `&binding=${encodeURIComponent(binding)}`;
-  const res = await sendWithAutoStart({ socketPath, method: 'GET', reqPath, headers: {} }, defaults);
+  const res = await sendRouted({ socketPath, method: 'GET', reqPath, headers: {} }, defaults, target.origin, binding);
+  if (res.configMissing) return exitErr(res.configMissing, 1);
   let parsed = null;
   try { parsed = JSON.parse(res.body.toString('utf8')); } catch {}
   if (res.status === 200 && parsed?.ready === true) {
@@ -710,7 +721,8 @@ async function main() {
   headers['x-sap-origin'] = target.origin;
   if (binding !== null) headers['x-sap-binding'] = binding;
 
-  const res = await sendWithAutoStart({ socketPath, method: cmd.toUpperCase(), reqPath: target.reqPath, headers, body }, defaults);
+  const res = await sendRouted({ socketPath, method: cmd.toUpperCase(), reqPath: target.reqPath, headers, body }, defaults, target.origin, binding);
+  if (res.configMissing) return exitErr(res.configMissing, 1);
   if (res.status >= 200 && res.status < 300) {
     return writeAndExit(process.stdout, res.body, 0);
   }
