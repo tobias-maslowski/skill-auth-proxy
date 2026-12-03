@@ -235,14 +235,14 @@ test('ADR-0015 #3 invalid overlays and flag combinations are rejected', async ()
   await assert.rejects(runSetup({ interactive: false, overlayPath: good, userConfigPath: env.configPath }), { code: 'setup_requires_tty' });
   assert.deepEqual(fs.readFileSync(env.configPath), before);
 
-  // CLI: combination errors and the not-yet-implemented --dialog (§10) are rejected before anything is read.
+  // CLI: combination errors (including --dialog with --check, ADR-0015 §10.1) are rejected before anything is read.
   for (const args of [
     ['setup', '--overlay', good, '--binding', 'gl'],
     ['setup', '--overlay', good, '--all'],
     ['setup', '--overlay', good, '--remove', 'acme'],
     ['setup', '--overlay', good, env.fragPath],
-    ['setup', '--overlay', good, '--dialog'],
-    ['setup', '--remove-overlay', 'acme', '--dialog'],
+    ['setup', '--overlay', good, '--check', '--dialog'],
+    ['setup', '--overlay', good, '--dialog', '--dialog'],
     ['setup', '--overlay'],
   ]) {
     const res = await runCli(args);

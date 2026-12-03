@@ -189,4 +189,13 @@ To keep the security core small, auditable, and empirically verified (~2,300 LOC
 - [x] **CLI:** `sap setup --overlay <file>`, `--overlay <file> --check` (agent-safe, reads `hosts.json`, never writes), `--remove-overlay <plugin> [--binding <id>]...`; `--remove`/`--remove --binding`/fragment removal drop matching overlays; Hardened Profile uses the unchanged `--expect-base`/`--expect-config` apply.
 - [x] **Upgrades:** reclassification against the new plugin policy, the §5 drop table, plugin-policy then effective-policy diff, and a *Dropped from your overlay* section.
 - [x] **Tests:** `ADR-0015` Test Requirements 1–10 and 16–19 (`test/v10-overlay.test.mjs`).
-- [ ] **`--dialog` apply (`ADR-0015` §10):** pending; currently rejected as an unknown argument.
+- [x] **`--dialog` apply (`ADR-0015` §10):** delivered in `v0.11` (Phase 11).
+
+## Phase 11: `v0.11` — Dialog Apply for `sap setup` (`ADR-0015` §10)
+**Goal:** In the Standard Profile on macOS, an agent prepares an overlay, removal or mapping-free plugin upgrade, and the human approves it in a native dialog after reading the full review, with no commands to copy and no manual restart.
+
+### Deliverables
+- [x] **Plan → review → approve → commit (`src/cli/setup.mjs`):** one pipeline with a TTY approver (unchanged output) and a dialog approver; `--dialog` limited to `--overlay`, `--remove-overlay`, `--remove [--binding]` and fragment upgrades needing no mapping, chooser or `--as` (`setup_requires_tty` otherwise); not with `--check`.
+- [x] **Dialog (`src/cli/setup-dialog.mjs`):** static AppleScripts with a `0600` message file, sanitised text, `Cancel` default; no blind Apply (`Apply` only after the Quick Look review was opened); one 180 s deadline; `confirmation_unavailable`, `dialog_unavailable_hardened`, `setup_busy` refusals before any dialog.
+- [x] **Activation (`src/cli/daemon-control.mjs`):** stop/restart logic shared with `sap restart`; a running Standard daemon is restarted after `Apply` and its `/__health` `configHash` verified; §10.5 result contract and `type: "setup"` audit records.
+- [x] **Tests:** `ADR-0015` Test Requirements 11–15 (`test/v11-dialog.test.mjs`) with injected dialog, viewer and daemon fakes.

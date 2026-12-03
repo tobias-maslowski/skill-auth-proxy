@@ -199,7 +199,7 @@ export function buildDialogMessage({
   return lines.join('\n');
 }
 
-function runOsascriptWithAbort(osascriptBin, args, { timeoutMs, signal, execFileImpl = execFile, onSpawn = null }) {
+export function runOsascriptWithAbort(osascriptBin, args, { timeoutMs, signal, execFileImpl = execFile, onSpawn = null }) {
   return new Promise((resolve) => {
     let settled = false;
     let timedOut = false;

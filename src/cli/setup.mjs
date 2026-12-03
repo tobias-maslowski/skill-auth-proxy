@@ -4,7 +4,9 @@ import readline from 'node:readline';
 import { PROVIDERS, getProvider } from '../proxy/providers/index.mjs';
 import { validateHostsConfig, validateSecretMapping } from '../proxy/config.mjs';
 import { defaultPaths, verifyHardenedConfigFile, verifyPrivateDir, verifyPrivateFile } from '../shared/runtime.mjs';
-import { acquireLock } from './ensure-proxy.mjs';
+import { appendAuditLog } from '../proxy/forward.mjs';
+import { restartIfRunning } from './daemon-control.mjs';
+import { acquireLock, ensureProxy } from './ensure-proxy.mjs';
 import { DEFAULT_HARDENED_PREFIX, DEFAULT_PLIST_DIR } from './hardened-common.mjs';
 import {
   displaySafe,
@@ -24,10 +26,12 @@ import {
   validateFragment,
   vaultFieldsForAuth,
 } from './setup-plan.mjs';
+import { createSetupDialogApprover, POLICY_BOUNDARY_STATEMENT } from './setup-dialog.mjs';
 import { planOverlayApply, planOverlayRemoval, renderOverlayChange, validateOverlayFile } from './setup-overlay.mjs';
 
 const MAX_FIELD_ATTEMPTS = 3;
 const SETUP_LOCK_NAME = '.setup.lock';
+const SETUP_LOCK_STALE_MS = 15 * 60_000;
 const OVERLAY_FILE_OPTS = { label: 'Overlay', invalidCode: 'invalid_overlay', missingCode: 'overlay_missing' };
 // ADR-0012 §2: shown for every added or changed binding, before the credential mapping prompt.
 export const LEAST_PRIVILEGE_NOTICE =
@@ -215,10 +219,28 @@ async function collectMapping(installedId, change, candidate, fragment, { prompt
   throw codedError('setup_cancelled', 'Too many invalid answers; hosts.json was not changed');
 }
 
-function writeCandidate(candidate, base, { userConfigPath, hardened, expectedRootUid, platform }) {
+/**
+ * The setup lock serialises commits and dialog runs (ADR-0015 §10.2). Staleness is decided by the owner PID, so a
+ * dialog that stays open for minutes keeps its lock. `wait: false` fails at once with `setup_busy`.
+ */
+async function acquireSetupLock(userConfigPath, { wait = true } = {}) {
   const configDir = path.dirname(userConfigPath);
   verifyPrivateDir(configDir, { create: true });
-  return acquireLock(path.join(configDir, SETUP_LOCK_NAME), { timeoutMs: 5_000 }).then((release) => {
+  try {
+    return await acquireLock(path.join(configDir, SETUP_LOCK_NAME), { timeoutMs: wait ? 5_000 : 250, staleMs: SETUP_LOCK_STALE_MS });
+  } catch (err) {
+    if (/^Timed out acquiring/.test(err.message)) {
+      throw codedError('setup_busy', 'Another sap setup run is in progress; nothing was written', 'Finish or cancel the other setup run (or its dialog), then re-run');
+    }
+    throw err;
+  }
+}
+
+function writeCandidate(candidate, base, { userConfigPath, hardened, expectedRootUid, platform, heldLock = false }) {
+  const configDir = path.dirname(userConfigPath);
+  verifyPrivateDir(configDir, { create: true });
+  const locked = heldLock ? Promise.resolve(() => {}) : acquireSetupLock(userConfigPath);
+  return locked.then((release) => {
     try {
       const current = readBase({ hardened, userConfigPath, hardenedConfigPath: base.path, expectedRootUid, platform });
       if (hashOf(current) !== hashOf(base)) {
@@ -319,9 +341,164 @@ function renderItemInstructions(installedIds, candidate, validated, registry) {
   return lines;
 }
 
+const cancelled = (message = 'Setup cancelled; hosts.json was not changed') => codedError('setup_cancelled', message);
+
+/** Exit code for a returned setup result: a dialog run that wrote but could not activate the config exits 1 (ADR-0015 §10.5). */
+export function setupExitCode(result) {
+  return result?.applied === true && result.active === false ? 1 : 0;
+}
+
+export function setupErrorExitCode(err) {
+  if (err?.code === 'setup_cancelled') return 130;
+  return err?.code === 'invalid_argument' || err?.code === 'setup_requires_tty' ? 2 : 1;
+}
+
+// Collects review text for the dialog; any terminal question in a dialog run is a bug and fails closed.
+function createCollectingPrompter() {
+  const out = [];
+  const refuse = (label) => Promise.reject(codedError('setup_requires_tty', `This setup run needs terminal input (${displaySafe(label)}); it cannot run with --dialog`));
+  return { write: (t) => out.push(t), ask: refuse, confirm: refuse, close() {}, text: () => out.join('') };
+}
+
+/** Plan step: base config plus the candidate for the requested run. Never writes. */
+async function planRun({ fragmentPath, asId, removePlugin, overlayPath, removeOverlay, bindings, all, baseRaw, registry, chooseSelection }) {
+  let plan;
+  let fragment = null;
+  if (overlayPath !== null) {
+    plan = planOverlayApply(baseRaw, readOverlay(overlayPath));
+  } else if (removeOverlay !== null) {
+    plan = planOverlayRemoval(baseRaw, removeOverlay, bindings);
+  } else if (removePlugin !== null) {
+    plan = bindings.length ? planBindingRemoval(baseRaw, removePlugin, bindings) : planPluginRemoval(baseRaw, removePlugin);
+  } else {
+    fragment = validateFragment(parseJsonStrict(readFragmentFile(fragmentPath).toString('utf8'), 'fragment'), { providers: registry });
+    assertFragmentSelection(fragment, bindings);
+    const installedRecord = Object.hasOwn(baseRaw.plugins ?? {}, fragment.plugin) ? baseRaw.plugins[fragment.plugin]?.bindings : null;
+    const isUpgrade = Object.keys(installedRecord ?? {}).length > 0;
+    let selection;
+    if (all) selection = 'all';
+    else if (bindings.length || asId !== null || isUpgrade) selection = bindings;
+    else if (Object.keys(fragment.definitions).length === 1) selection = 'all';
+    else selection = await chooseSelection(fragment);
+    plan = planFragmentInstall(baseRaw, fragment, { asId, selection });
+  }
+  return { plan, fragment };
+}
+
+/** Review step: the same text a TTY run prints, plus the highlighted lines for the dialog summary. */
+function renderReview({ heading, pluginId, changes, candidate, installedIds, availableLines, droppedOverlayRules }) {
+  const parts = [`\n${heading} "${pluginId}":\n`];
+  const escalations = [];
+  for (const c of changes) {
+    const lines = c.overlay ? renderOverlayChange(c) : renderChange(c);
+    parts.push(lines.join('\n') + '\n');
+    if (c.kind === 'add' || c.kind === 'update') parts.push(`  ! ${LEAST_PRIVILEGE_NOTICE}\n`);
+    for (const l of lines) {
+      const m = /^\s*!\s+(.*)$/.exec(l);
+      if (m && m[1].trim() && !m[1].trim().endsWith(':')) escalations.push(`${c.installedId}: ${m[1].trim()}`);
+    }
+  }
+  if (droppedOverlayRules.length) {
+    parts.push(
+      '  ! Widening rules were dropped from your overlay. To allow them again, put them in an overlay file and run\n' +
+        '    sap setup --overlay <file> after this upgrade; it is reviewed against the new binding.\n',
+    );
+  }
+  for (const note of findSharedOrigins(candidate, installedIds)) parts.push(`  ! ${note}\n`);
+  if (availableLines.length) parts.push(availableLines.join('\n') + '\n');
+  return { text: parts.join(''), escalations };
+}
+
+function validateCandidate(candidate, registry) {
+  try {
+    return validateHostsConfig(candidate, { providers: registry });
+  } catch (err) {
+    throw codedError('invalid_candidate', `Resulting hosts.json would be invalid: ${displaySafe(err.message)}`);
+  }
+}
+
+/** TTY approval (ADR-0009 §4): review, "Continue?", secret mappings, validation, "Write?". */
+async function approveOnTty(ctx, { prompter, registry, target }) {
+  const { candidate, changes, mappingTargets, fragment } = ctx;
+  prompter.write(ctx.review.text);
+  if (changes.length && !(await prompter.confirm('\nContinue with these binding changes?'))) throw cancelled();
+
+  const oauthRelogin = [];
+  const remembered = {};
+  for (const c of mappingTargets) {
+    if (!c.needsMapping && c.credentialChange) {
+      const existing = candidate.secrets[c.installedId];
+      prompter.write(`\n${c.installedId}: origin or auth changed. Current mapping: ${describeRef(existing.provider ?? '', existing.ref)}\n`);
+      if (await prompter.confirm('  Keep using this item for the changed binding?')) {
+        if (c.afterDef.auth.type === 'oauth') oauthRelogin.push(c.installedId);
+        continue;
+      }
+    }
+    const previousTtl = candidate.secrets[c.installedId]?.ttlSeconds;
+    candidate.secrets[c.installedId] = await collectMapping(c.installedId, c, candidate, fragment, { prompter, registry, remembered });
+    if (previousTtl !== undefined) candidate.secrets[c.installedId].ttlSeconds = previousTtl;
+    if (c.afterDef.auth.type === 'oauth') oauthRelogin.push(c.installedId);
+  }
+
+  const validated = validateCandidate(candidate, registry);
+  for (const w of validated.warnings) prompter.write(`  ! ${displaySafe(w.message)}\n`);
+  if (!(await prompter.confirm(`\nWrite ${target}?`))) throw cancelled();
+  return { validated, oauthRelogin };
+}
+
+/** Dialog approval (ADR-0015 §10.2): the candidate is validated first; nothing is written before Apply. */
+async function approveInDialog(ctx, { approver, registry, base, userConfigPath, audit }) {
+  const { candidate, changes, pluginId, heading, droppedOverlayRules } = ctx;
+  const validated = validateCandidate(candidate, registry);
+  const warnings = validated.warnings.map((w) => `  ! ${displaySafe(w.message)}\n`).join('');
+  const fullText = [
+    'skill-auth-proxy: sap setup review',
+    `Base config: ${base.path}${base.exists ? '' : ' (new file)'}`,
+    ctx.review.text + warnings,
+    `Apply writes ${userConfigPath} and restarts a running sap daemon.`,
+    POLICY_BOUNDARY_STATEMENT,
+    '',
+  ].join('\n');
+  const affected = changes.filter((c) => c.kind !== 'unchanged').map((c) => c.installedId);
+  const count = (k) => changes.filter((c) => c.kind === k).length;
+  const decision = await approver.approve({
+    pluginId,
+    heading,
+    bindings: affected,
+    configPath: userConfigPath,
+    counts: { added: count('add'), updated: count('update'), removed: count('remove'), dropped: droppedOverlayRules.length },
+    escalations: ctx.review.escalations,
+    fullText,
+  });
+  const auditDecision = (outcome) => audit({ outcome, bindings: affected, configHash: hashOf(base), reviewOpened: decision?.reviewOpened === true });
+  if (decision?.outcome === 'apply') return { validated, oauthRelogin: [], affected, reviewOpened: true };
+  if (decision?.outcome === 'cancel' || decision?.outcome === 'timeout') {
+    auditDecision(decision.outcome === 'timeout' ? 'timeout' : 'cancelled');
+    throw cancelled(decision.outcome === 'timeout'
+      ? 'The setup dialog timed out; hosts.json was not changed'
+      : 'Setup cancelled in the dialog; hosts.json was not changed');
+  }
+  throw codedError(
+    'confirmation_unavailable',
+    `Native setup dialog is unavailable: ${displaySafe(decision?.reason ?? 'unknown error')}; hosts.json was not changed`,
+    'Ask the user to run the same sap setup command (without --dialog) in a terminal',
+  );
+}
+
+function defaultDaemonControl() {
+  const { socketPath, configPath, auditLogPath } = defaultPaths();
+  return {
+    restartIfRunning: (expectedConfigHash) => restartIfRunning({
+      socketPath,
+      expectedConfigHash,
+      start: () => ensureProxy({ socketPath, configPath, auditLogPath }),
+    }),
+  };
+}
+
 /**
- * Interactive `sap setup`. All human-facing text goes to `prompter.write` (stderr); the return value is a
- * JSON-serializable summary for stdout.
+ * `sap setup`: plan -> review text -> approve (TTY or `--dialog`) -> commit. Human-facing text goes to
+ * `prompter.write` (stderr; collected silently for `--dialog`); the return value is a JSON-serializable summary for stdout.
  */
 export async function runSetup({
   fragmentPath = null,
@@ -330,19 +507,26 @@ export async function runSetup({
   overlayPath = null,
   removeOverlay = null,
   check = false,
+  dialog = false,
   bindings = [],
   all = false,
   interactive = Boolean(process.stdin.isTTY && process.stderr.isTTY),
   prompter: injectedPrompter = null,
+  dialogApprover = null,
+  daemonControl = null,
   hardened = false,
   hardenedConfigPath = null,
   hardenedInstall = null,
   defaultHardenedMarkerPath = null,
   userConfigPath = defaultPaths().configPath,
+  runtimeDir = defaultPaths().runtimeDir,
+  auditLogPath = defaultPaths().auditLogPath,
   expectedRootUid = 0,
   platform = process.platform,
+  env = process.env,
   registry = PROVIDERS,
 } = {}) {
+  if (dialog && check) throw codedError('invalid_argument', '--dialog cannot be combined with --check');
   if (all && (bindings.length || asId !== null || removePlugin !== null || check)) {
     throw codedError('invalid_argument', '--all cannot be combined with --binding, --as, --remove, or --check');
   }
@@ -379,7 +563,7 @@ export async function runSetup({
     const { pluginId, changes } = planFragmentInstall(emptyBaseConfig(), fragment, { selection: 'all' });
     return { ok: true, checked: true, pluginId, bindings: changes.map((c) => c.installedId), sharedOrigins: fragmentSharedOrigins(fragment) };
   }
-  if (!interactive) {
+  if (!dialog && !interactive) {
     throw codedError(
       'setup_requires_tty',
       'sap setup must be run by a human in an interactive terminal (stdin and stderr must be TTYs)',
@@ -389,53 +573,75 @@ export async function runSetup({
   if ([fragmentPath, removePlugin, overlayPath, removeOverlay].filter((v) => v !== null).length !== 1) {
     throw codedError(
       'invalid_argument',
-      'Usage: sap setup <fragment.json> [--binding <id>]... [--as <bindingId>] | sap setup <fragment.json> --all | sap setup --remove <pluginId> [--binding <id>]... | sap setup --overlay <overlay.json> | sap setup --remove-overlay <pluginId> [--binding <id>]...',
+      'Usage: sap setup <fragment.json> [--binding <id>]... [--as <bindingId>] | sap setup <fragment.json> --all | sap setup --remove <pluginId> [--binding <id>]... | sap setup --overlay <overlay.json> | sap setup --remove-overlay <pluginId> [--binding <id>]... (each write form also accepts --dialog)',
     );
   }
   if (asId !== null && removePlugin !== null) throw codedError('invalid_argument', '--as cannot be combined with --remove');
+
+  const terminalRemediation = 'Ask the user to run the same sap setup command (without --dialog) in a terminal';
+  let approver = null;
+  if (dialog) {
+    if (asId !== null) {
+      throw codedError('setup_requires_tty', `--as ${asId} needs a secret mapping entered in a terminal; it cannot run with --dialog`, terminalRemediation);
+    }
+    // ADR-0015 §10.4: the hardened sap runs inside the Seatbelt profile, which (correctly) blocks dialogs.
+    if (hardened || (defaultHardenedMarkerPath && fs.existsSync(defaultHardenedMarkerPath))) {
+      throw codedError(
+        'dialog_unavailable_hardened',
+        '--dialog is not available with a Hardened Profile install',
+        'Ask the user to run the same sap setup command (without --dialog) in a terminal and then the printed sudo apply command',
+      );
+    }
+    approver = dialogApprover ?? createSetupDialogApprover({ runtimeDir, platform, env });
+    const avail = approver.preflight();
+    if (!avail?.ok) {
+      throw codedError('confirmation_unavailable', `Native setup dialog is unavailable: ${displaySafe(avail?.reason ?? 'unknown reason')}`, terminalRemediation);
+    }
+  }
 
   assertNotShadowedByHardened(hardened, defaultHardenedMarkerPath);
   if (hardened && (!hardenedInstall || typeof hardenedInstall.targetUser !== 'string' || !hardenedInstall.targetUser)) {
     throw codedError('invalid_argument', 'Hardened setup requires the hardened install metadata (including targetUser)', 'Re-run: sudo sap install --hardened');
   }
 
-  const prompter = injectedPrompter ?? createTtyPrompter();
+  // A dialog run holds the setup lock from planning to commit, so only one setup dialog is open at a time.
+  const releaseLock = dialog ? await acquireSetupLock(userConfigPath, { wait: false }) : null;
+  const prompter = dialog ? createCollectingPrompter() : injectedPrompter ?? createTtyPrompter();
   try {
+    if (dialog) verifyPrivateDir(runtimeDir, { create: true });
     const { base, baseRaw } = loadValidatedBase({ hardened, userConfigPath, hardenedConfigPath, expectedRootUid, platform }, registry);
     prompter.write(`Base config: ${base.path}${base.exists ? '' : ' (new file)'}\n`);
 
-    let plan;
-    let fragment = null;
     const overlayRun = overlayPath !== null || removeOverlay !== null;
-    if (overlayPath !== null) {
-      plan = planOverlayApply(baseRaw, readOverlay(overlayPath));
-    } else if (removeOverlay !== null) {
-      plan = planOverlayRemoval(baseRaw, removeOverlay, bindings);
-    } else if (removePlugin !== null) {
-      plan = bindings.length ? planBindingRemoval(baseRaw, removePlugin, bindings) : planPluginRemoval(baseRaw, removePlugin);
-    } else {
-      fragment = validateFragment(parseJsonStrict(readFragmentFile(fragmentPath).toString('utf8'), 'fragment'), { providers: registry });
-      assertFragmentSelection(fragment, bindings);
-      const installedRecord = Object.hasOwn(baseRaw.plugins ?? {}, fragment.plugin) ? baseRaw.plugins[fragment.plugin]?.bindings : null;
-      const isUpgrade = Object.keys(installedRecord ?? {}).length > 0;
-      let selection;
-      if (all) selection = 'all';
-      else if (bindings.length || asId !== null || isUpgrade) selection = bindings;
-      else if (Object.keys(fragment.definitions).length === 1) selection = 'all';
-      else selection = await chooseBindings(fragment, { prompter });
-      plan = planFragmentInstall(baseRaw, fragment, { asId, selection });
-    }
+    const { plan, fragment } = await planRun({
+      fragmentPath, asId, removePlugin, overlayPath, removeOverlay, bindings, all, baseRaw, registry,
+      chooseSelection: dialog
+        ? () => { throw codedError('setup_requires_tty', 'A first install needs the binding chooser and secret mappings in a terminal; it cannot run with --dialog', terminalRemediation); }
+        : (frag) => chooseBindings(frag, { prompter }),
+    });
     const { candidate, changes, pluginId } = plan;
     const ownRecord = (cfg) => (Object.hasOwn(cfg?.plugins ?? {}, pluginId) ? cfg.plugins[pluginId] : null);
     const partialRemoval = removePlugin !== null && ownRecord(candidate) !== null;
 
     const mappingTargets = changes.filter((c) => c.kind !== 'remove' && (c.needsMapping || c.credentialChange));
+    if (dialog && mappingTargets.length) {
+      const ids = mappingTargets.map((c) => displaySafe(c.installedId)).join(', ');
+      throw codedError(
+        'setup_requires_tty',
+        `Binding${mappingTargets.length === 1 ? '' : 's'} ${ids} need${mappingTargets.length === 1 ? 's' : ''} a secret mapping (new binding or changed credential use); this cannot run with --dialog`,
+        terminalRemediation,
+      );
+    }
     const recordChanged = JSON.stringify(ownRecord(baseRaw)) !== JSON.stringify(ownRecord(candidate));
     const availableLines = fragment ? renderAvailable(fragment, plan) : [];
     if ((fragment || overlayRun) && !recordChanged && mappingTargets.length === 0 && changes.every((c) => c.kind === 'unchanged')) {
       prompter.write(`Plugin "${pluginId}" is already up to date; nothing to change.\n`);
       if (availableLines.length) prompter.write(availableLines.join('\n') + '\n');
-      return { ok: true, changed: false, pluginId, configPath: userConfigPath, ...(fragment ? { available: plan.available } : {}) };
+      return {
+        ok: true, changed: false, pluginId, configPath: userConfigPath,
+        ...(fragment ? { available: plan.available } : {}),
+        ...(dialog ? { applied: false } : {}),
+      };
     }
 
     const heading = overlayPath !== null
@@ -443,59 +649,29 @@ export async function runSetup({
       : removeOverlay !== null
         ? 'Removing your overlay from plugin'
         : removePlugin === null ? 'Installing plugin' : partialRemoval ? 'Removing bindings from plugin' : 'Removing plugin';
-    prompter.write(`\n${heading} "${pluginId}":\n`);
-    for (const c of changes) {
-      prompter.write((c.overlay ? renderOverlayChange(c) : renderChange(c)).join('\n') + '\n');
-      if (c.kind === 'add' || c.kind === 'update') prompter.write(`  ! ${LEAST_PRIVILEGE_NOTICE}\n`);
-    }
     const droppedOverlayRules = changes.flatMap((c) => (c.overlay?.dropped ?? []).map((r) => ({
       binding: c.installedId, list: r.list, rule: r.rule, reason: r.reason,
     })));
-    if (droppedOverlayRules.length) {
-      prompter.write(
-        '  ! Widening rules were dropped from your overlay. To allow them again, put them in an overlay file and run\n' +
-          '    sap setup --overlay <file> after this upgrade; it is reviewed against the new binding.\n',
-      );
-    }
     const installedIds = changes.filter((c) => c.kind !== 'remove').map((c) => c.installedId);
-    for (const note of findSharedOrigins(candidate, installedIds)) prompter.write(`  ! ${note}\n`);
-    if (availableLines.length) prompter.write(availableLines.join('\n') + '\n');
+    const review = renderReview({ heading, pluginId, changes, candidate, installedIds, availableLines, droppedOverlayRules });
+    const ctx = { candidate, changes, mappingTargets, fragment, pluginId, heading, droppedOverlayRules, review };
 
-    if (changes.length && !(await prompter.confirm('\nContinue with these binding changes?'))) {
-      throw codedError('setup_cancelled', 'Setup cancelled; hosts.json was not changed');
-    }
-
-    const oauthRelogin = [];
-    const remembered = {};
-    for (const c of mappingTargets) {
-      if (!c.needsMapping && c.credentialChange) {
-        const existing = candidate.secrets[c.installedId];
-        prompter.write(`\n${c.installedId}: origin or auth changed. Current mapping: ${describeRef(existing.provider ?? '', existing.ref)}\n`);
-        if (await prompter.confirm('  Keep using this item for the changed binding?')) {
-          if (c.afterDef.auth.type === 'oauth') oauthRelogin.push(c.installedId);
-          continue;
-        }
-      }
-      const previousTtl = candidate.secrets[c.installedId]?.ttlSeconds;
-      candidate.secrets[c.installedId] = await collectMapping(c.installedId, c, candidate, fragment, { prompter, registry, remembered });
-      if (previousTtl !== undefined) candidate.secrets[c.installedId].ttlSeconds = previousTtl;
-      if (c.afterDef.auth.type === 'oauth') oauthRelogin.push(c.installedId);
-    }
-
-    let validated;
-    try {
-      validated = validateHostsConfig(candidate, { providers: registry });
-    } catch (err) {
-      throw codedError('invalid_candidate', `Resulting hosts.json would be invalid: ${displaySafe(err.message)}`);
-    }
-    for (const w of validated.warnings) prompter.write(`  ! ${displaySafe(w.message)}\n`);
-
+    const audit = (entry) => appendAuditLog(auditLogPath, { type: 'setup', approvedVia: 'dialog', pluginId, ...entry });
     const target = hardened ? `${userConfigPath} (staging copy for the Hardened Profile)` : userConfigPath;
-    if (!(await prompter.confirm(`\nWrite ${target}?`))) {
-      throw codedError('setup_cancelled', 'Setup cancelled; hosts.json was not changed');
-    }
+    const approval = dialog
+      ? await approveInDialog(ctx, { approver, registry, base, userConfigPath, audit })
+      : await approveOnTty(ctx, { prompter, registry, target });
+    const { validated, oauthRelogin } = approval;
+
     const baseHash = hashOf(base);
-    const configHash = await writeCandidate(candidate, base, { userConfigPath, hardened, expectedRootUid, platform });
+    let configHash;
+    try {
+      configHash = await writeCandidate(candidate, base, { userConfigPath, hardened, expectedRootUid, platform, heldLock: dialog });
+    } catch (err) {
+      if (dialog) audit({ outcome: err.code === 'config_changed' ? 'config_changed' : 'write_failed', bindings: approval.affected, configHash: baseHash, reviewOpened: true });
+      throw err;
+    }
+    if (dialog) audit({ outcome: 'applied', bindings: approval.affected, configHash, reviewOpened: true });
     prompter.write(`\nWrote ${userConfigPath} (sha256 ${configHash}).\n`);
 
     const remaining = installedIds.filter((id) => Object.hasOwn(validated.bindings, id));
@@ -504,8 +680,23 @@ export async function runSetup({
     }
 
     const next = [];
+    let activation = {};
     if (hardened) {
       next.push(hardenedApplyCommand(hardenedInstall, userConfigPath, baseHash, configHash));
+    } else if (dialog) {
+      // ADR-0015 §10.3: activate the new config and report it separately from the write.
+      try {
+        const res = await (daemonControl ?? defaultDaemonControl()).restartIfRunning(configHash);
+        activation = { active: true, restarted: res?.restarted === true };
+      } catch (err) {
+        activation = {
+          active: false,
+          restarted: false,
+          error: typeof err?.code === 'string' && /^[a-z_]+$/.test(err.code) ? err.code : 'restart_failed',
+          reason: displaySafe(err?.message ?? 'restart failed'),
+        };
+        next.push('sap restart', `sap status   (configHash must be ${configHash})`);
+      }
     } else {
       next.push('sap restart', `sap status   (configHash must be ${configHash})`);
     }
@@ -515,21 +706,23 @@ export async function runSetup({
     for (const c of changes) {
       if (c.kind !== 'remove' && c.installedId !== c.sourceId) next.push(`skills call this instance with: sap -b ${c.installedId} ...`);
     }
-    prompter.write('\nNext steps:\n' + next.map((s) => `  ${s}`).join('\n') + '\n');
+    if (next.length) prompter.write('\nNext steps:\n' + next.map((s) => `  ${s}`).join('\n') + '\n');
 
     return {
-      ok: true,
+      ok: !dialog || activation.active === true,
       changed: true,
       pluginId,
       configPath: userConfigPath,
       configHash,
       ...(hardened ? { expectBase: baseHash, expectConfig: configHash } : {}),
+      ...(dialog ? { approvedVia: 'dialog', applied: true, ...activation } : {}),
       bindings: remaining,
       ...(fragment ? { available: plan.available } : {}),
       ...(droppedOverlayRules.length ? { droppedOverlayRules } : {}),
       nextSteps: next,
     };
   } finally {
-    if (!injectedPrompter) prompter.close();
+    if (!dialog && !injectedPrompter) prompter.close();
+    releaseLock?.();
   }
 }

@@ -30,7 +30,8 @@ import {
   uninstallHardened,
 } from '../src/cli/install.mjs';
 import { runLogin } from '../src/cli/login.mjs';
-import { hardenedInstallFromMarker, runSetup } from '../src/cli/setup.mjs';
+import { restartIfRunning, restartStandardDaemon, stopDaemon } from '../src/cli/daemon-control.mjs';
+import { hardenedInstallFromMarker, runSetup, setupErrorExitCode, setupExitCode } from '../src/cli/setup.mjs';
 
 const HTTP_VERBS = new Set(['get', 'head', 'post', 'put', 'patch', 'delete']);
 const CONTROL_COMMANDS = new Set(['doctor', 'status', 'stop', 'restart', 'unlock', 'version']);
@@ -84,27 +85,6 @@ async function readStdin() {
   const chunks = [];
   for await (const chunk of process.stdin) chunks.push(chunk);
   return Buffer.concat(chunks);
-}
-
-async function stopDaemon(socketPath, socketOpts = {}) {
-  const sock = validateExistingSocketPath(socketPath, socketOpts);
-  if (!sock.exists) return { existed: false, stopped: true };
-  const health = await probeHealth(socketPath);
-  if (!health?.ok || !Number.isInteger(health.pid) || health.pid <= 0) return { existed: false, stopped: true };
-  if (health.hardened === true) {
-    return { existed: true, stopped: false, hardened: true, pid: health.pid };
-  }
-  try { process.kill(health.pid, 'SIGTERM'); } catch (err) {
-    if (err.code === 'ESRCH') return { existed: false, stopped: true };
-    if (err.code === 'EPERM') return { existed: true, stopped: false, hardened: true, pid: health.pid };
-    throw err;
-  }
-  const deadline = Date.now() + 3000;
-  while (Date.now() < deadline) {
-    if (!(await probeHealth(socketPath, 200))) return { existed: true, stopped: true };
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  return { existed: true, stopped: false, pid: health.pid };
 }
 
 async function runDoctor(socketPath, defaults, { vault = false, probe = false, bindings = [], hardened = false, prefix = DEFAULT_HARDENED_PREFIX } = {}) {
@@ -272,6 +252,7 @@ async function main() {
         '       sap setup <fragment.json> [--binding <id>]... [--as <bindingId>] | sap setup <fragment.json> --all\n' +
         '       sap setup --check <fragment.json> [--binding <id>]... | sap setup --remove <pluginId> [--binding <id>]...\n' +
         '       sap setup --overlay <overlay.json> [--check] | sap setup --remove-overlay <pluginId> [--binding <id>]...\n' +
+        '       (write forms accept --dialog: approve in a native macOS dialog instead of the terminal)\n' +
         '       sap install --hardened [--config <path> [--expect-base <sha256>] [--expect-config <sha256>]] [--prefix <absPath>] [--plist-dir <absPath>] [--seatbelt-out <path>] [--user <username>] [--dry-run]\n' +
         '       sap uninstall --hardened [--prefix <absPath>] [--plist-dir <absPath>] [--user <username>] [--purge-config] [--dry-run]\n' +
         '       sap [--socket <path>] <unlock [--all | binding...]|doctor [--hardened] [--prefix <absPath>] [--vault] [--probe] [binding...]|status|stop|restart|version>\n' +
@@ -382,13 +363,15 @@ async function main() {
     let removeOverlay = null;
     let check = false;
     let all = false;
+    let dialog = false;
     const setupBindings = [];
     while (i < argv.length) {
       const a = argv[i];
-      if (a === '--check' || a === '--all') {
-        if (a === '--check' ? check : all) return exitErr({ error: 'invalid_argument', reason: `Duplicate ${a} flag` }, 2);
+      if (a === '--check' || a === '--all' || a === '--dialog') {
+        if (a === '--check' ? check : a === '--all' ? all : dialog) return exitErr({ error: 'invalid_argument', reason: `Duplicate ${a} flag` }, 2);
         if (a === '--check') check = true;
-        else all = true;
+        else if (a === '--all') all = true;
+        else dialog = true;
         i++;
       } else if (a === '--binding') {
         const val = argv[i + 1];
@@ -432,6 +415,7 @@ async function main() {
         overlayPath,
         removeOverlay,
         check,
+        dialog,
         bindings: setupBindings,
         all,
         hardened: Boolean(defaults.hardened),
@@ -439,10 +423,20 @@ async function main() {
         hardenedInstall: hardenedInstallFromMarker(hardenedMeta),
         defaultHardenedMarkerPath: path.join(DEFAULT_HARDENED_PREFIX, 'lib/skill-auth-proxy/hardened.json'),
         userConfigPath: baseDefaults.configPath,
+        runtimeDir: baseDefaults.runtimeDir,
+        auditLogPath: defaults.auditLogPath,
+        daemonControl: {
+          restartIfRunning: (expectedConfigHash) => restartIfRunning({
+            socketPath,
+            socketOpts: socketOwnerOpts,
+            expectedConfigHash,
+            start: () => ensureRunning(socketPath, defaults),
+          }),
+        },
       });
-      return writeAndExit(process.stdout, JSON.stringify(result, null, 2) + '\n', 0);
+      return writeAndExit(process.stdout, JSON.stringify(result, null, 2) + '\n', setupExitCode(result));
     } catch (err) {
-      const code = err.code === 'setup_cancelled' ? 130 : err.code === 'invalid_argument' || err.code === 'setup_requires_tty' ? 2 : 1;
+      const code = setupErrorExitCode(err);
       return exitErr({
         error: typeof err.code === 'string' && /^[a-z_]+$/.test(err.code) ? err.code : 'setup_failed',
         reason: err.message,
@@ -555,16 +549,13 @@ async function main() {
         const health = await restartHardenedDaemon({ socketPath, uid: restartUid });
         return writeAndExit(process.stdout, JSON.stringify({ ok: true, restarted: true, pid: health.pid, version: health.version, hardened: true }) + '\n', 0);
       }
-      const res = await stopDaemon(socketPath, socketOwnerOpts);
-      if (res.hardened) {
-        return exitErr({
-          error: 'hardened_daemon_managed',
-          reason: 'Hardened daemon is managed by launchd and cannot be restarted directly',
-          remediation: 'Run outside the sandbox: launchctl kickstart -k gui/$(id -u)/com.skill-auth-proxy.daemon',
-        }, 1);
+      let health;
+      try {
+        health = await restartStandardDaemon({ socketPath, socketOpts: socketOwnerOpts, start: () => ensureRunning(socketPath, defaults) });
+      } catch (err) {
+        if (err.code !== 'hardened_daemon_managed' && err.code !== 'stop_timeout') throw err;
+        return exitErr({ error: err.code, reason: err.message, ...(err.remediation ? { remediation: err.remediation } : {}) }, 1);
       }
-      if (!res.stopped) return exitErr({ error: 'stop_timeout', reason: `Daemon PID ${res.pid} did not exit within 3s` }, 1);
-      const health = await ensureRunning(socketPath, defaults);
       return writeAndExit(process.stdout, JSON.stringify({ ok: true, restarted: true, pid: health.pid, version: health.version }) + '\n', 0);
     }
     // unlock

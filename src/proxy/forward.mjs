@@ -542,6 +542,20 @@ export function appendAuditLog(auditPath, entry) {
     const st = fs.fstatSync(fd);
     if (st.uid !== currentUid()) throw new Error('Audit log not owned by current user');
     if ((st.mode & 0o777) !== 0o600) fs.fchmodSync(fd, 0o600);
+    if (entry.type === 'setup') {
+      // ADR-0015 §10.5: one record per setup dialog decision, without policy content.
+      fs.writeSync(fd, JSON.stringify({
+        timestamp: new Date().toISOString(),
+        type: 'setup',
+        approvedVia: typeof entry.approvedVia === 'string' ? entry.approvedVia : null,
+        outcome: typeof entry.outcome === 'string' ? entry.outcome : null,
+        pluginId: typeof entry.pluginId === 'string' ? entry.pluginId : null,
+        bindings: Array.isArray(entry.bindings) ? entry.bindings.filter((x) => typeof x === 'string') : [],
+        configHash: typeof entry.configHash === 'string' ? entry.configHash : null,
+        reviewOpened: entry.reviewOpened === true,
+      }) + '\n', undefined, 'utf8');
+      return;
+    }
     const record = {
       timestamp: new Date().toISOString(),
       ...(entry.type === 'csrf_fetch' ? { type: 'csrf_fetch' } : {}),
