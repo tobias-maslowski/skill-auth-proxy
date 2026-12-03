@@ -271,6 +271,7 @@ async function main() {
         '       sap [--socket <path>] login [--device | --no-browser] <binding>\n' +
         '       sap setup <fragment.json> [--binding <id>]... [--as <bindingId>] | sap setup <fragment.json> --all\n' +
         '       sap setup --check <fragment.json> [--binding <id>]... | sap setup --remove <pluginId> [--binding <id>]...\n' +
+        '       sap setup --overlay <overlay.json> [--check] | sap setup --remove-overlay <pluginId> [--binding <id>]...\n' +
         '       sap install --hardened [--config <path> [--expect-base <sha256>] [--expect-config <sha256>]] [--prefix <absPath>] [--plist-dir <absPath>] [--seatbelt-out <path>] [--user <username>] [--dry-run]\n' +
         '       sap uninstall --hardened [--prefix <absPath>] [--plist-dir <absPath>] [--user <username>] [--purge-config] [--dry-run]\n' +
         '       sap [--socket <path>] <unlock [--all | binding...]|doctor [--hardened] [--prefix <absPath>] [--vault] [--probe] [binding...]|status|stop|restart|version>\n' +
@@ -377,6 +378,8 @@ async function main() {
     let fragmentPath = null;
     let asId = null;
     let removePlugin = null;
+    let overlayPath = null;
+    let removeOverlay = null;
     let check = false;
     let all = false;
     const setupBindings = [];
@@ -395,8 +398,8 @@ async function main() {
         if (setupBindings.includes(val)) return exitErr({ error: 'invalid_argument', reason: `Duplicate --binding ${val}` }, 2);
         setupBindings.push(val);
         i += 2;
-      } else if (a === '--as' || a === '--remove') {
-        if ((a === '--as' ? asId : removePlugin) !== null) {
+      } else if (a === '--as' || a === '--remove' || a === '--remove-overlay') {
+        if ((a === '--as' ? asId : a === '--remove' ? removePlugin : removeOverlay) !== null) {
           return exitErr({ error: 'invalid_argument', reason: `Duplicate ${a} flag` }, 2);
         }
         const val = argv[i + 1];
@@ -404,7 +407,15 @@ async function main() {
           return exitErr({ error: 'invalid_argument', reason: `${a} requires an ID matching ${BINDING_ID_RE}` }, 2);
         }
         if (a === '--as') asId = val;
-        else removePlugin = val;
+        else if (a === '--remove') removePlugin = val;
+        else removeOverlay = val;
+        i += 2;
+      } else if (a === '--overlay') {
+        if (overlayPath !== null) return exitErr({ error: 'invalid_argument', reason: 'Duplicate --overlay flag' }, 2);
+        if (i + 1 >= argv.length || !argv[i + 1]) {
+          return exitErr({ error: 'invalid_argument', reason: '--overlay requires a file path' }, 2);
+        }
+        overlayPath = argv[i + 1];
         i += 2;
       } else if (a.startsWith('-') || fragmentPath !== null) {
         return exitErr({ error: 'invalid_argument', reason: `Unexpected argument for setup: ${a}` }, 2);
@@ -418,6 +429,8 @@ async function main() {
         fragmentPath,
         asId,
         removePlugin,
+        overlayPath,
+        removeOverlay,
         check,
         bindings: setupBindings,
         all,

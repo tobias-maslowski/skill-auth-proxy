@@ -5,6 +5,7 @@ import { PROVIDERS, getProvider } from '../proxy/providers/index.mjs';
 import { validateBindingDefinition } from '../proxy/config.mjs';
 import { getRequiredOriginsForBinding } from '../proxy/oauth.mjs';
 import { BINDING_ID_RE } from '../proxy/url-guards.mjs';
+import { reconcileOverlay } from './setup-overlay.mjs';
 
 // Pure planning logic for `sap setup` (ADR-0009 §2, §4). No terminal I/O and no writes here.
 
@@ -54,21 +55,22 @@ export function parseJsonStrict(text, label) {
   }
 }
 
-export function readFragmentFile(fragmentPath) {
+/** Read a small regular, non-symlink JSON input file (fragment or overlay) without following links or blocking. */
+export function readBoundedFile(filePath, { label = 'Fragment', invalidCode = 'invalid_fragment', missingCode = 'fragment_missing' } = {}) {
   let fd;
   try {
     try {
       // O_NONBLOCK: opening a FIFO must not hang before fstat rejects it.
-      fd = fs.openSync(path.resolve(fragmentPath), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+      fd = fs.openSync(path.resolve(filePath), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     } catch (err) {
-      if (err.code === 'ELOOP') throw codedError('invalid_fragment', `Fragment path must not be a symlink: ${displaySafe(fragmentPath)}`);
-      if (err.code === 'ENOENT') throw codedError('fragment_missing', `Fragment not found: ${displaySafe(fragmentPath)}`);
+      if (err.code === 'ELOOP') throw codedError(invalidCode, `${label} path must not be a symlink: ${displaySafe(filePath)}`);
+      if (err.code === 'ENOENT') throw codedError(missingCode, `${label} not found: ${displaySafe(filePath)}`);
       throw err;
     }
     const st = fs.fstatSync(fd);
-    if (!st.isFile()) throw codedError('invalid_fragment', `Fragment is not a regular file: ${displaySafe(fragmentPath)}`);
+    if (!st.isFile()) throw codedError(invalidCode, `${label} is not a regular file: ${displaySafe(filePath)}`);
     if (st.size > MAX_FRAGMENT_BYTES) {
-      throw codedError('invalid_fragment', `Fragment exceeds ${MAX_FRAGMENT_BYTES} bytes: ${displaySafe(fragmentPath)}`);
+      throw codedError(invalidCode, `${label} exceeds ${MAX_FRAGMENT_BYTES} bytes: ${displaySafe(filePath)}`);
     }
     const buf = Buffer.alloc(st.size);
     let off = 0;
@@ -81,6 +83,10 @@ export function readFragmentFile(fragmentPath) {
   } finally {
     if (fd !== undefined) try { fs.closeSync(fd); } catch {}
   }
+}
+
+export function readFragmentFile(fragmentPath) {
+  return readBoundedFile(fragmentPath);
 }
 
 export function validateFragment(raw, { providers: registry = PROVIDERS } = {}) {
@@ -201,6 +207,7 @@ export function planFragmentInstall(baseRaw, fragment, { asId = null, selection 
   }
   const pluginId = fragment.plugin;
   const record = (Object.hasOwn(candidate.plugins, pluginId) ? candidate.plugins[pluginId]?.bindings : null) ?? {};
+  const storedOverlays = (Object.hasOwn(candidate.plugins, pluginId) ? candidate.plugins[pluginId]?.overlays : null) ?? {};
   const ownerOf = new Map();
   for (const [pid, entry] of Object.entries(candidate.plugins)) {
     for (const installedId of Object.keys(entry?.bindings ?? {})) ownerOf.set(installedId, pid);
@@ -257,6 +264,10 @@ export function planFragmentInstall(baseRaw, fragment, { asId = null, selection 
 
   const changes = [];
   const newRecord = {};
+  const newOverlays = {};
+  const keepOverlay = (installedId) => {
+    if (Object.hasOwn(storedOverlays, installedId)) newOverlays[installedId] = storedOverlays[installedId];
+  };
   for (const [installedId, sourceId] of targets) {
     const before = Object.hasOwn(candidate.bindings, installedId) ? candidate.bindings[installedId] : undefined;
     const isOwned = Object.hasOwn(record, installedId);
@@ -276,16 +287,22 @@ export function planFragmentInstall(baseRaw, fragment, { asId = null, selection 
     if (sourceRaw === undefined) {
       // Only reachable for upgrades (without --as): the plugin dropped this binding.
       if (asId === null) {
-        changes.push({ kind: 'remove', installedId, sourceId, before: clone(before), after: null });
+        changes.push({
+          kind: 'remove', installedId, sourceId, before: clone(before), after: null,
+          removesOverlay: Object.hasOwn(storedOverlays, installedId),
+        });
         delete candidate.bindings[installedId];
         delete candidate.secrets[installedId];
         continue;
       }
       newRecord[installedId] = sourceId;
+      keepOverlay(installedId);
       continue;
     }
     if (asId !== null && installedId !== asId) {
+      // ADR-0015 §5: an --as run leaves the other bindings and their overlays untouched.
       newRecord[installedId] = sourceId;
+      keepOverlay(installedId);
       continue;
     }
     const after = clone(sourceRaw);
@@ -300,17 +317,32 @@ export function planFragmentInstall(baseRaw, fragment, { asId = null, selection 
     } else {
       const beforeDef = validateBindingDefinition(installedId, before);
       const credentialChange = credentialUseKey(beforeDef) !== credentialUseKey(afterDef);
-      const unchanged = JSON.stringify(canonicalize(before)) === JSON.stringify(canonicalize(after));
+      const stored = Object.hasOwn(storedOverlays, installedId) ? storedOverlays[installedId] : null;
+      let effective = after;
+      let overlay = null;
+      if (stored) {
+        // ADR-0015 §5: rewrite from the fragment, then re-append the reconciled overlay.
+        overlay = reconcileOverlay({ installedId, before, stored, pluginAfter: after, afterDef });
+        effective = overlay.after;
+        if (overlay.storedAfter) newOverlays[installedId] = overlay.storedAfter;
+      }
+      const unchanged = JSON.stringify(canonicalize(before)) === JSON.stringify(canonicalize(effective)) &&
+        JSON.stringify(canonicalize(stored)) === JSON.stringify(canonicalize(overlay?.storedAfter ?? null));
       changes.push({
-        kind: unchanged ? 'unchanged' : 'update', installedId, sourceId, before: clone(before), after, beforeDef, afterDef,
-        credentialChange, needsMapping: !hasMapping,
+        kind: unchanged ? 'unchanged' : 'update', installedId, sourceId, before: clone(before), after: effective, beforeDef, afterDef,
+        credentialChange, needsMapping: !hasMapping, ...(overlay ? { overlay: { mode: 'upgrade', ...overlay } } : {}),
       });
+      candidate.bindings[installedId] = effective;
+      newRecord[installedId] = sourceId;
+      continue;
     }
     candidate.bindings[installedId] = after;
     newRecord[installedId] = sourceId;
   }
   // ADR-0014 §4: an upgrade that drops every installed binding removes the plugin record, like --remove.
-  if (Object.keys(newRecord).length) candidate.plugins[pluginId] = { bindings: newRecord };
+  if (Object.keys(newRecord).length) {
+    candidate.plugins[pluginId] = { bindings: newRecord, ...(Object.keys(newOverlays).length ? { overlays: newOverlays } : {}) };
+  }
   else delete candidate.plugins[pluginId];
   const installedSources = new Set(Object.values(newRecord));
   const available = sourceIds.filter((id) => !installedSources.has(id));
@@ -331,10 +363,16 @@ export function planBindingRemoval(baseRaw, pluginId, installedIds) {
     changes.push({
       kind: 'remove', installedId, sourceId: record[installedId], before: clone(candidate.bindings?.[installedId]), after: null,
       removesMapping: Object.hasOwn(candidate.secrets ?? {}, installedId),
+      removesOverlay: Object.hasOwn(candidate.plugins[pluginId].overlays ?? {}, installedId),
     });
     delete candidate.bindings[installedId];
     if (candidate.secrets) delete candidate.secrets[installedId];
     delete candidate.plugins[pluginId].bindings[installedId];
+    // ADR-0015 §4: the binding's overlay goes with it.
+    if (candidate.plugins[pluginId].overlays) {
+      delete candidate.plugins[pluginId].overlays[installedId];
+      if (Object.keys(candidate.plugins[pluginId].overlays).length === 0) delete candidate.plugins[pluginId].overlays;
+    }
   }
   return { pluginId, candidate, changes };
 }
@@ -349,6 +387,7 @@ export function planPluginRemoval(baseRaw, pluginId) {
     changes.push({
       kind: 'remove', installedId, sourceId, before: clone(candidate.bindings?.[installedId]), after: null,
       removesMapping: Object.hasOwn(candidate.secrets ?? {}, installedId),
+      removesOverlay: Object.hasOwn(candidate.plugins[pluginId].overlays ?? {}, installedId),
     });
     delete candidate.bindings[installedId];
     if (candidate.secrets) delete candidate.secrets[installedId];
@@ -493,6 +532,7 @@ export function renderChange(change) {
   if (change.kind === 'remove' && change.removesMapping !== false) {
     out.push('  - secret mapping for this binding will be removed (vault items are not touched)');
   }
+  if (change.kind === 'remove' && change.removesOverlay) out.push('  - your overlay for this binding will be removed');
   if (change.replacesOrphanMapping) out.push('  ! an existing unused secrets entry with this id will be replaced');
   return out;
 }

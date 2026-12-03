@@ -180,3 +180,13 @@ To keep the security core small, auditable, and empirically verified (~2,300 LOC
 - [x] **Docs:** `docs/EMBEDDING.md` §0 checklist, §4 `AUTH.md` template, and §6 per-service remediation.
 - [x] **Tests:** the Test Requirements in `ADR-0014`, including a Hardened selective install/add/partial-removal apply; version skew (requirement 8) is checked manually (see the ADR's Implementation Notes).
 
+## Phase 10: `v0.10` — User Policy Overlays for Plugin Bindings (`ADR-0015` §1–§9)
+**Goal:** Users add their own `allow`/`deny` rules to installed plugin bindings without a second credential or a plugin release, and upgrades never carry a widening across an origin or credential change without a new review.
+
+### Deliverables
+- [x] **Overlay files & storage (`src/cli/setup-overlay.mjs`, `src/proxy/config.mjs`):** `overlayVersion: 1` files with `allow`/`deny` only (overlay writes need `confirm: "dialog"`), appended to the plugin policy and stored with a setup-written `basis` under `plugins.<id>.overlays`.
+- [x] **Pattern analysis (`src/shared/path-patterns.mjs`):** sound containment (case-sensitive allow) and intersection (case-insensitive deny) over the `matchSegments` grammar for tightening/widening classification.
+- [x] **CLI:** `sap setup --overlay <file>`, `--overlay <file> --check` (agent-safe, reads `hosts.json`, never writes), `--remove-overlay <plugin> [--binding <id>]...`; `--remove`/`--remove --binding`/fragment removal drop matching overlays; Hardened Profile uses the unchanged `--expect-base`/`--expect-config` apply.
+- [x] **Upgrades:** reclassification against the new plugin policy, the §5 drop table, plugin-policy then effective-policy diff, and a *Dropped from your overlay* section.
+- [x] **Tests:** `ADR-0015` Test Requirements 1–10 and 16–19 (`test/v10-overlay.test.mjs`).
+- [ ] **`--dialog` apply (`ADR-0015` §10):** pending; currently rejected as an unknown argument.

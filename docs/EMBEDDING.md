@@ -249,6 +249,27 @@ Map a dedicated credential with only the server-side permissions described in th
 In the Hardened Profile, run `/usr/local/bin/sap setup ...` instead of the vendored wrapper (the wrapper refuses with `hardened_profile_detected`); it prints the exact `sudo /usr/local/bin/sap install --hardened --user <you> --config ... --expect-base <sha256> --expect-config <sha256>` command that applies the change.
 ````
 
+**User policy overlays (`v0.10+`, [ADR-0015](adr/0015-user-policy-overlays-for-plugin-bindings.md)).** Users can add their own `allow`/`deny` rules to an installed plugin binding without editing the fragment or waiting for a plugin release. The overlay file names the plugin and installed binding IDs (including `--as` instances):
+
+```json
+{
+  "overlayVersion": 1,
+  "plugin": "acme",
+  "bindings": {
+    "acme-github": {
+      "allow": [{ "methods": ["GET"], "paths": ["/repos/acme/*/actions/**"] }],
+      "deny": [{ "methods": ["DELETE"], "paths": ["/**"] }]
+    }
+  }
+}
+```
+
+- Rules are appended to the plugin's rules. Any matching `deny` still rejects, so an overlay can never undo a plugin `deny` or remove a plugin dialog. Overlay `allow` rules with `POST`/`PUT`/`PATCH`/`DELETE` must set `"confirm": "dialog"`. Only `allow` and `deny` are supported (no `graphql`, `allowHeaders`, `csrf`, origins or secrets).
+- `sap setup --overlay <file>` (human, TTY) reviews and applies it, tagging overlay rules `(your overlay)` and highlighting widenings; it replaces the stored overlay of each binding named in the file. `sap setup --remove-overlay <plugin> [--binding <id>]...` restores the plugin policy. `--remove` and `--remove --binding` also remove the matching overlays.
+- `sap setup --overlay <file> --check` is agent-safe (no TTY, never writes). It reads `hosts.json` to check the plugin and binding IDs and prints each rule as `tightening` or `widening`.
+- Plugin upgrades re-apply the overlay. Widening rules are dropped when the binding's origin or credential use changes or a new plugin `deny` intersects them; setup lists them under *Dropped from your overlay*, and they must be re-applied with `--overlay` after a fresh review.
+- Plugins that document overlays must vendor `sap >= 0.10.0`. `--dialog` (ADR-0015 §10) is not implemented yet and is rejected with `invalid_argument`.
+
 ---
 
 ## 5. Security Boundary Note
@@ -272,7 +293,7 @@ On failure, `sap` writes nothing to stdout and prints `{"error","reason","remedi
 - `host_not_configured`, `unknown_binding`, `auth_required`, `origin_mismatch`, `vault_*`, `daemon_upgrade_required`: setup is needed. Stop and show the user the `remediation` and `AUTH.md`, and print the fully resolved absolute `"${PLUGIN_ROOT}/scripts/sap" setup ...` command (the user has no `sap` on `PATH`). For `host_not_configured` and `unknown_binding`, the user may not have installed this service (on a fresh machine with no `hosts.json` at all, `sap` and `sap ready` return these same codes, with `"config": "missing"`, rather than a startup failure): print `"${PLUGIN_ROOT}/scripts/sap" setup "${PLUGIN_ROOT}/config/sap-fragment.json" --binding <this skill's binding ID>`. Never run `sap setup`/`sap login` or edit config yourself.
 - Unexpected `sap` behavior (unknown command or flag, or a daemon/CLI version-skew error): the vendored `vendor/sap.mjs` may be outdated. Run `"${PLUGIN_ROOT}/scripts/sap" version`; a current build prints `repository` and `update` fields, an older one does not. Tell the user to update the plugin, or its maintainer to refresh the bundled `sap` from `https://github.com/tobias-maslowski/skill-auth-proxy`. Do not try to patch or replace it yourself.
 - `ambiguous_binding`: a call is missing `-b`; retry with this skill's `-b <bindingId>` (one of `acme-*`).
-- `policy_denied`: this plugin does not permit the call. Do not work around it.
+- `policy_denied`: this plugin does not permit the call. Do not work around it or retry with another binding. Tell the user which method and path were denied; the fix belongs in the plugin first (ask its maintainer to add the rule). As a local stopgap, the user may add a personal overlay: you may draft an overlay file and check it with `"${PLUGIN_ROOT}/scripts/sap" setup --overlay <file> --check`, but only the user applies it with `"${PLUGIN_ROOT}/scripts/sap" setup --overlay <file>` in a terminal (`sap >= 0.10.0`). Never edit `hosts.json`.
 - `confirmation_denied`, `confirmation_timeout`: the user declined or ignored the write dialog. Do not retry unless asked.
 - *(Include the next line only if a binding has a `csrf` block.)* `csrf_fetch_failed`, `csrf_token_missing`, `csrf_token_invalid`: the proxy could not obtain the anti-CSRF token. Usually the write was not sent; but if the `reason` says the original request was already sent and rejected (a token refresh after an upstream rejection), the write may have reached the API, so do not blindly retry. Show the user the `remediation`; never fetch or pass the token yourself.
 - `upstream_http_error`, `upstream_redirect`: the API's own response. Handle it like a normal HTTP error.

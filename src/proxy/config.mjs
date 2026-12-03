@@ -61,7 +61,9 @@ function assertPolicyPath(p, label) {
 const ALLOWED_TOP_LEVEL_KEYS = new Set(['providers', 'bindings', 'secrets', 'plugins', 'notifications', 'tls']);
 const ALLOWED_BINDING_KEYS = new Set(['origin', 'maxRequestBodyBytes', 'maxResponseBodyBytes', 'auth', 'policy', 'csrf']);
 const ALLOWED_SECRET_MAPPING_KEYS = new Set(['provider', 'ttlSeconds', 'ref']);
-const ALLOWED_PLUGIN_KEYS = new Set(['bindings']);
+const ALLOWED_PLUGIN_KEYS = new Set(['bindings', 'overlays']);
+const ALLOWED_OVERLAY_KEYS = new Set(['allow', 'deny', 'basis']);
+const ALLOWED_OVERLAY_BASIS_KEYS = new Set(['origin', 'credentialUse']);
 const ALLOWED_POLICY_KEYS = new Set(['allow', 'deny', 'allowHeaders', 'allowQueryParams', 'graphql', 'redirects']);
 const ALLOWED_REDIRECTS_KEYS = new Set(['mode', 'maxHops']);
 const ALLOWED_COOKIE_LOGIN_KEYS = new Set([
@@ -481,9 +483,8 @@ function assertNoUnknownKeys(obj, allowed, label) {
   }
 }
 
-function validatePolicy(policy, label) {
-  if (!policy || typeof policy !== 'object' || Array.isArray(policy)) throw new Error(`${label} must be an object`);
-  assertNoUnknownKeys(policy, ALLOWED_POLICY_KEYS, label);
+/** Shape checks for `allow` and `deny` rule lists (shared with ADR-0015 overlays). */
+export function validatePolicyRules(policy, label) {
   if (!Array.isArray(policy.allow)) throw new Error(`${label}.allow must be an array`);
   for (const rule of policy.allow) {
     if (!rule || typeof rule !== 'object' || Array.isArray(rule) || !Array.isArray(rule.methods) || !Array.isArray(rule.paths)) {
@@ -521,6 +522,12 @@ function validatePolicy(policy, label) {
       for (const p of d.paths) assertPolicyPath(p, `${label}.deny[].paths`);
     }
   }
+}
+
+function validatePolicy(policy, label) {
+  if (!policy || typeof policy !== 'object' || Array.isArray(policy)) throw new Error(`${label} must be an object`);
+  assertNoUnknownKeys(policy, ALLOWED_POLICY_KEYS, label);
+  validatePolicyRules(policy, label);
   if (policy.allowHeaders !== undefined) {
     assertStringArray(policy.allowHeaders, `${label}.allowHeaders`);
     for (const h of policy.allowHeaders) {
@@ -805,6 +812,28 @@ export function validateSecretMapping(
   return { providerId, ttlSeconds, secret };
 }
 
+// ADR-0015 §3: shape only. The daemon never applies overlays; `sap setup` materialises them into bindings.<id>.policy.
+function validatePluginOverlays(rawOverlays, bindingMap, label) {
+  if (rawOverlays === undefined) return null;
+  assertPlainObjectValue(rawOverlays, `${label}.overlays`);
+  const out = Object.create(null);
+  for (const [installedId, ov] of Object.entries(rawOverlays)) {
+    const ovLabel = `${label}.overlays.${installedId}`;
+    if (!Object.hasOwn(bindingMap, installedId)) throw new Error(`${ovLabel} is not a binding of ${label}.bindings`);
+    assertPlainObjectValue(ov, ovLabel);
+    assertNoUnknownKeys(ov, ALLOWED_OVERLAY_KEYS, ovLabel);
+    validatePolicyRules({ allow: ov.allow ?? [], deny: ov.deny }, ovLabel);
+    if (!(ov.allow?.length > 0) && !(ov.deny?.length > 0)) throw new Error(`${ovLabel} must contain at least one allow or deny rule`);
+    assertPlainObjectValue(ov.basis, `${ovLabel}.basis`);
+    assertNoUnknownKeys(ov.basis, ALLOWED_OVERLAY_BASIS_KEYS, `${ovLabel}.basis`);
+    for (const k of ALLOWED_OVERLAY_BASIS_KEYS) {
+      if (typeof ov.basis[k] !== 'string' || !ov.basis[k]) throw new Error(`${ovLabel}.basis.${k} must be a non-empty string`);
+    }
+    out[installedId] = Object.freeze(JSON.parse(JSON.stringify(ov)));
+  }
+  return Object.freeze(out);
+}
+
 function validatePluginsRecord(rawPlugins, bindingIds) {
   if (rawPlugins === undefined) return Object.freeze(Object.create(null));
   assertPlainObjectValue(rawPlugins, 'hosts.json plugins');
@@ -829,7 +858,8 @@ function validatePluginsRecord(rawPlugins, bindingIds) {
       owner.set(installedId, pluginId);
       map[installedId] = sourceId;
     }
-    plugins[pluginId] = Object.freeze({ bindings: Object.freeze(map) });
+    const overlays = validatePluginOverlays(entry.overlays, map, label);
+    plugins[pluginId] = Object.freeze({ bindings: Object.freeze(map), ...(overlays ? { overlays } : {}) });
   }
   return Object.freeze(plugins);
 }

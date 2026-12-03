@@ -16,6 +16,7 @@ import {
   planBindingRemoval,
   planFragmentInstall,
   planPluginRemoval,
+  readBoundedFile,
   readFragmentFile,
   renderChange,
   requiredOriginsValue,
@@ -23,9 +24,11 @@ import {
   validateFragment,
   vaultFieldsForAuth,
 } from './setup-plan.mjs';
+import { planOverlayApply, planOverlayRemoval, renderOverlayChange, validateOverlayFile } from './setup-overlay.mjs';
 
 const MAX_FIELD_ATTEMPTS = 3;
 const SETUP_LOCK_NAME = '.setup.lock';
+const OVERLAY_FILE_OPTS = { label: 'Overlay', invalidCode: 'invalid_overlay', missingCode: 'overlay_missing' };
 // ADR-0012 §2: shown for every added or changed binding, before the credential mapping prompt.
 export const LEAST_PRIVILEGE_NOTICE =
   'sap limits which requests are sent, not what the server lets this credential do. Map a credential whose server-side permissions match this policy (not an admin account), and check that an out-of-scope request is denied by the server.';
@@ -87,6 +90,34 @@ function parseBase(base) {
     throw codedError('invalid_config', `${base.path} must contain a JSON object`);
   }
   return raw;
+}
+
+function readOverlay(overlayPath) {
+  return validateOverlayFile(parseJsonStrict(readBoundedFile(overlayPath, OVERLAY_FILE_OPTS).toString('utf8'), 'overlay'));
+}
+
+function loadValidatedBase(opts, registry) {
+  const base = readBase(opts);
+  const baseRaw = parseBase(base);
+  if (base.exists) {
+    try {
+      validateHostsConfig(baseRaw, { providers: registry });
+    } catch (err) {
+      throw codedError('invalid_config', `Current ${base.path} is invalid: ${displaySafe(err.message)}`, 'Fix or remove it before running sap setup');
+    }
+  }
+  return { base, baseRaw };
+}
+
+function assertNotShadowedByHardened(hardened, defaultHardenedMarkerPath) {
+  if (!hardened && defaultHardenedMarkerPath && fs.existsSync(defaultHardenedMarkerPath)) {
+    // A plugin-vendored sap cannot see the Hardened install; editing the user file would not reach the root config.
+    throw codedError(
+      'hardened_profile_detected',
+      `A Hardened Profile install exists (${defaultHardenedMarkerPath}) but this sap is not the hardened binary`,
+      `Run: ${path.join(DEFAULT_HARDENED_PREFIX, 'bin/sap')} setup ...`,
+    );
+  }
 }
 
 function shellQuote(s) {
@@ -296,6 +327,8 @@ export async function runSetup({
   fragmentPath = null,
   asId = null,
   removePlugin = null,
+  overlayPath = null,
+  removeOverlay = null,
   check = false,
   bindings = [],
   all = false,
@@ -312,6 +345,29 @@ export async function runSetup({
 } = {}) {
   if (all && (bindings.length || asId !== null || removePlugin !== null || check)) {
     throw codedError('invalid_argument', '--all cannot be combined with --binding, --as, --remove, or --check');
+  }
+  if (overlayPath !== null && (fragmentPath !== null || bindings.length || all || asId !== null || removePlugin !== null || removeOverlay !== null)) {
+    throw codedError('invalid_argument', '--overlay cannot be combined with a fragment, --binding, --all, --as, --remove, or --remove-overlay');
+  }
+  if (removeOverlay !== null && (fragmentPath !== null || all || asId !== null || removePlugin !== null || check)) {
+    throw codedError('invalid_argument', '--remove-overlay can only be combined with --binding');
+  }
+  if (check && overlayPath !== null) {
+    // ADR-0015 §4: agent-safe. Reads hosts.json to check IDs and classify rules; never writes and needs no TTY.
+    assertNotShadowedByHardened(hardened, defaultHardenedMarkerPath);
+    const overlay = readOverlay(overlayPath);
+    const { base, baseRaw } = loadValidatedBase({ hardened, userConfigPath, hardenedConfigPath, expectedRootUid, platform }, registry);
+    const { changes } = planOverlayApply(baseRaw, overlay);
+    return {
+      ok: true,
+      checked: true,
+      plugin: overlay.plugin,
+      configPath: base.path,
+      bindings: changes.map((c) => ({
+        binding: c.installedId,
+        rules: c.overlay.rules.map((r) => ({ list: r.list, index: r.index, classification: r.classification, rule: r.rule })),
+      })),
+    };
   }
   if (check) {
     // Read-only validation for agents and CI: no TTY, no hosts.json access, nothing written.
@@ -330,42 +386,32 @@ export async function runSetup({
       'Run sap setup yourself in a terminal; agents must not edit hosts.json',
     );
   }
-  if ((fragmentPath === null) === (removePlugin === null)) {
+  if ([fragmentPath, removePlugin, overlayPath, removeOverlay].filter((v) => v !== null).length !== 1) {
     throw codedError(
       'invalid_argument',
-      'Usage: sap setup <fragment.json> [--binding <id>]... [--as <bindingId>] | sap setup <fragment.json> --all | sap setup --remove <pluginId> [--binding <id>]...',
+      'Usage: sap setup <fragment.json> [--binding <id>]... [--as <bindingId>] | sap setup <fragment.json> --all | sap setup --remove <pluginId> [--binding <id>]... | sap setup --overlay <overlay.json> | sap setup --remove-overlay <pluginId> [--binding <id>]...',
     );
   }
   if (asId !== null && removePlugin !== null) throw codedError('invalid_argument', '--as cannot be combined with --remove');
 
-  if (!hardened && defaultHardenedMarkerPath && fs.existsSync(defaultHardenedMarkerPath)) {
-    // A plugin-vendored sap cannot see the Hardened install; editing the user file would not reach the root config.
-    throw codedError(
-      'hardened_profile_detected',
-      `A Hardened Profile install exists (${defaultHardenedMarkerPath}) but this sap is not the hardened binary`,
-      `Run: ${path.join(DEFAULT_HARDENED_PREFIX, 'bin/sap')} setup ...`,
-    );
-  }
+  assertNotShadowedByHardened(hardened, defaultHardenedMarkerPath);
   if (hardened && (!hardenedInstall || typeof hardenedInstall.targetUser !== 'string' || !hardenedInstall.targetUser)) {
     throw codedError('invalid_argument', 'Hardened setup requires the hardened install metadata (including targetUser)', 'Re-run: sudo sap install --hardened');
   }
 
   const prompter = injectedPrompter ?? createTtyPrompter();
   try {
-    const base = readBase({ hardened, userConfigPath, hardenedConfigPath, expectedRootUid, platform });
-    const baseRaw = parseBase(base);
-    if (base.exists) {
-      try {
-        validateHostsConfig(baseRaw, { providers: registry });
-      } catch (err) {
-        throw codedError('invalid_config', `Current ${base.path} is invalid: ${displaySafe(err.message)}`, 'Fix or remove it before running sap setup');
-      }
-    }
+    const { base, baseRaw } = loadValidatedBase({ hardened, userConfigPath, hardenedConfigPath, expectedRootUid, platform }, registry);
     prompter.write(`Base config: ${base.path}${base.exists ? '' : ' (new file)'}\n`);
 
     let plan;
     let fragment = null;
-    if (removePlugin !== null) {
+    const overlayRun = overlayPath !== null || removeOverlay !== null;
+    if (overlayPath !== null) {
+      plan = planOverlayApply(baseRaw, readOverlay(overlayPath));
+    } else if (removeOverlay !== null) {
+      plan = planOverlayRemoval(baseRaw, removeOverlay, bindings);
+    } else if (removePlugin !== null) {
       plan = bindings.length ? planBindingRemoval(baseRaw, removePlugin, bindings) : planPluginRemoval(baseRaw, removePlugin);
     } else {
       fragment = validateFragment(parseJsonStrict(readFragmentFile(fragmentPath).toString('utf8'), 'fragment'), { providers: registry });
@@ -386,17 +432,30 @@ export async function runSetup({
     const mappingTargets = changes.filter((c) => c.kind !== 'remove' && (c.needsMapping || c.credentialChange));
     const recordChanged = JSON.stringify(ownRecord(baseRaw)) !== JSON.stringify(ownRecord(candidate));
     const availableLines = fragment ? renderAvailable(fragment, plan) : [];
-    if (fragment && !recordChanged && mappingTargets.length === 0 && changes.every((c) => c.kind === 'unchanged')) {
+    if ((fragment || overlayRun) && !recordChanged && mappingTargets.length === 0 && changes.every((c) => c.kind === 'unchanged')) {
       prompter.write(`Plugin "${pluginId}" is already up to date; nothing to change.\n`);
       if (availableLines.length) prompter.write(availableLines.join('\n') + '\n');
-      return { ok: true, changed: false, pluginId, configPath: userConfigPath, available: plan.available };
+      return { ok: true, changed: false, pluginId, configPath: userConfigPath, ...(fragment ? { available: plan.available } : {}) };
     }
 
-    const heading = removePlugin === null ? 'Installing plugin' : partialRemoval ? 'Removing bindings from plugin' : 'Removing plugin';
+    const heading = overlayPath !== null
+      ? 'Applying your overlay to plugin'
+      : removeOverlay !== null
+        ? 'Removing your overlay from plugin'
+        : removePlugin === null ? 'Installing plugin' : partialRemoval ? 'Removing bindings from plugin' : 'Removing plugin';
     prompter.write(`\n${heading} "${pluginId}":\n`);
     for (const c of changes) {
-      prompter.write(renderChange(c).join('\n') + '\n');
+      prompter.write((c.overlay ? renderOverlayChange(c) : renderChange(c)).join('\n') + '\n');
       if (c.kind === 'add' || c.kind === 'update') prompter.write(`  ! ${LEAST_PRIVILEGE_NOTICE}\n`);
+    }
+    const droppedOverlayRules = changes.flatMap((c) => (c.overlay?.dropped ?? []).map((r) => ({
+      binding: c.installedId, list: r.list, rule: r.rule, reason: r.reason,
+    })));
+    if (droppedOverlayRules.length) {
+      prompter.write(
+        '  ! Widening rules were dropped from your overlay. To allow them again, put them in an overlay file and run\n' +
+          '    sap setup --overlay <file> after this upgrade; it is reviewed against the new binding.\n',
+      );
     }
     const installedIds = changes.filter((c) => c.kind !== 'remove').map((c) => c.installedId);
     for (const note of findSharedOrigins(candidate, installedIds)) prompter.write(`  ! ${note}\n`);
@@ -440,7 +499,9 @@ export async function runSetup({
     prompter.write(`\nWrote ${userConfigPath} (sha256 ${configHash}).\n`);
 
     const remaining = installedIds.filter((id) => Object.hasOwn(validated.bindings, id));
-    for (const line of renderItemInstructions(remaining, candidate, validated, registry)) prompter.write(line + '\n');
+    if (!overlayRun) {
+      for (const line of renderItemInstructions(remaining, candidate, validated, registry)) prompter.write(line + '\n');
+    }
 
     const next = [];
     if (hardened) {
@@ -450,7 +511,7 @@ export async function runSetup({
     }
     // OAuth tokens are bound to their issuing config, so log in before verifying.
     for (const id of oauthRelogin) next.push(`sap login ${id}`);
-    if (remaining.length) next.push(`sap doctor --vault ${remaining.join(' ')}`);
+    if (remaining.length && !overlayRun) next.push(`sap doctor --vault ${remaining.join(' ')}`);
     for (const c of changes) {
       if (c.kind !== 'remove' && c.installedId !== c.sourceId) next.push(`skills call this instance with: sap -b ${c.installedId} ...`);
     }
@@ -465,6 +526,7 @@ export async function runSetup({
       ...(hardened ? { expectBase: baseHash, expectConfig: configHash } : {}),
       bindings: remaining,
       ...(fragment ? { available: plan.available } : {}),
+      ...(droppedOverlayRules.length ? { droppedOverlayRules } : {}),
       nextSteps: next,
     };
   } finally {

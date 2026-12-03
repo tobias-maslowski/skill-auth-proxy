@@ -36,7 +36,7 @@ Plugins bundle `sap` as a single file (`dist/sap.mjs`), so users don't install a
 
 ## Docs
 
-- [`docs/EMBEDDING.md`](docs/EMBEDDING.md): onboarding checklist, vendoring, binding fragments, `sap setup`, replacing MCP servers
+- [`docs/EMBEDDING.md`](docs/EMBEDDING.md): onboarding checklist, vendoring, binding fragments, `sap setup`, user policy overlays (`sap setup --overlay`), replacing MCP servers
 - [`docs/SECURITY.md`](docs/SECURITY.md): threat model, security controls, Hardened Profile (`sap install --hardened`)
 - [`docs/adr/`](docs/adr/): design decisions
 - [`docs/ROADMAP.md`](docs/ROADMAP.md): phased plan and test corpus
