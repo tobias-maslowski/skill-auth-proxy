@@ -37,10 +37,14 @@ Plugins bundle `sap` as a single file (`dist/sap.mjs`) and ship a binding fragme
 
 > Follow https://github.com/tobias-maslowski/skill-auth-proxy/blob/main/docs/EMBEDDING.md to onboard this plugin to sap.
 
+## Status & Platforms
+
+Pre-1.0 (`0.x`): macOS with 1Password is the primary tested setup. Native confirmation/setup dialogs and the Hardened Profile (LaunchAgent + Seatbelt) are macOS-only; the Standard Profile runs on Linux as well.
+
 ## Docs
 
 - [`docs/EMBEDDING.md`](docs/EMBEDDING.md): onboarding checklist, vendoring, binding fragments, `sap setup`, user policy overlays (`sap setup --overlay`), dialog apply (`sap setup --dialog`), replacing MCP servers
-- [`docs/SECURITY.md`](docs/SECURITY.md): threat model, security controls, Hardened Profile (`sap install --hardened`)
+- [`docs/SECURITY.md`](docs/SECURITY.md): threat model, security controls, Hardened Profile (`sap install --hardened`); report vulnerabilities via [`SECURITY.md`](SECURITY.md)
 - [`docs/adr/`](docs/adr/): design decisions
 - [`skills/example-github/SKILL.md`](skills/example-github/SKILL.md): example skill
 
@@ -51,3 +55,5 @@ npm test             # adversarial test suite (zero deps)
 npm run build        # dist/sap.mjs + dist/sap.mjs.sha256 (run npm install first for esbuild)
 npm run test:bundle  # suite against the bundle
 ```
+
+Licensed under the [MIT License](LICENSE).
