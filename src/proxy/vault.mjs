@@ -37,6 +37,9 @@ export function createVaultResolver({
     if (typeof auditFn === 'function') auditFn(entry);
   };
   const positiveCache = new Map();
+  // Tracks credentials removed from positiveCache solely by natural TTL expiry so in-flight CSRF fetches
+  // are not rejected as "session changed" while still failing closed on explicit eviction or replacement.
+  const ttlExpiredCreds = new Map();
   const negativeCache = new Map();
   const authLocks = new Map();
   const rawItemLocks = new Map();
@@ -83,7 +86,12 @@ export function createVaultResolver({
       }
       retireSecrets(entry.value?.secrets, ttlSeconds);
       positiveCache.delete(bindingId);
+      ttlExpiredCreds.delete(bindingId);
       return true;
+    }
+    const expiredRef = ttlExpiredCreds.get(bindingId)?.deref();
+    if (expiredRef && (expectedAccessToken === undefined || expiredRef.accessToken === expectedAccessToken)) {
+      ttlExpiredCreds.delete(bindingId);
     }
     return false;
   }
@@ -345,7 +353,8 @@ export function createVaultResolver({
     if (last !== undefined && t - last < EVICT_401_WINDOW_MS) return false;
     if (fp !== null) {
       const entry = positiveCache.get(bindingId);
-      if (!entry || credentialFingerprint(entry.value) !== fp) return false;
+      const current = entry ? entry.value : ttlExpiredCreds.get(bindingId)?.deref();
+      if (!current || credentialFingerprint(current) !== fp) return false;
     }
     evictPositiveCache(bindingId);
     last401Evict.set(key, t);
@@ -358,6 +367,7 @@ export function createVaultResolver({
     for (const [k, entry] of positiveCache.entries()) {
       if (t >= entry.expiresAt) {
         retireSecrets(entry.value?.secrets);
+        if (entry.value && typeof entry.value === 'object') ttlExpiredCreds.set(k, new WeakRef(entry.value));
         positiveCache.delete(k);
       } else {
         out.push(...entry.value.secrets);
@@ -379,8 +389,12 @@ export function createVaultResolver({
     for (const [k, e] of positiveCache.entries()) {
       if (t >= e.expiresAt) {
         retireSecrets(e.value?.secrets);
+        if (e.value && typeof e.value === 'object') ttlExpiredCreds.set(k, new WeakRef(e.value));
         positiveCache.delete(k);
       }
+    }
+    for (const [k, ref] of ttlExpiredCreds.entries()) {
+      if (ref.deref() === undefined) ttlExpiredCreds.delete(k);
     }
     cookieJar.evictExpired();
     for (const [k, e] of negativeCache.entries()) if (t >= e.expiresAt) negativeCache.delete(k);
@@ -394,7 +408,9 @@ export function createVaultResolver({
       return meta !== null && (cred.generation === undefined || meta.generation === cred.generation);
     }
     const entry = positiveCache.get(binding.id);
-    return Boolean(entry && now() < entry.expiresAt && entry.value === cred);
+    if (entry) return entry.value === cred;
+    const expiredRef = ttlExpiredCreds.get(binding.id)?.deref();
+    return Boolean(expiredRef && expiredRef === cred);
   }
 
   return {

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { validateHostsConfig } from '../src/proxy/config.mjs';
+import { createCookieJar } from '../src/proxy/cookies.mjs';
 import { createVaultResolver } from '../src/proxy/vault.mjs';
 import { serializeOAuthBundle, stampOAuthBundle } from '../src/proxy/vault-items.mjs';
 import { createProxyServer } from '../src/proxy/daemon.mjs';
@@ -1634,6 +1635,266 @@ test('token endpoint 401 (OAuth): marks revoked access token rejected so the nex
     assert.equal(r2.status, 200);
     assert.equal(refreshCalls, 1, 'OAuth token refresh must run after CSRF endpoint 401');
     assert.equal(writeCalls, 1);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test('daemon-wired cookie session rotation (G1 -> G2) refetches CSRF token for G2 instead of failing 502', async () => {
+  const cfg = makeConfig({ auth: COOKIE_AUTH, csrf: CSRF_JSON });
+  const state = validateHostsConfig(cfg);
+  const binding = state.bindings.aem;
+
+  let loginNum = 0;
+  let csrfCalls = 0;
+  let releaseFirstCsrf;
+  const firstCsrfGate = new Promise((r) => (releaseFirstCsrf = r));
+  let firstCsrfEntered;
+  const firstCsrfEnteredPromise = new Promise((r) => (firstCsrfEntered = r));
+  const writeTokens = [];
+  const writeCookies = [];
+
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    if (u.pathname === '/login') {
+      loginNum++;
+      const sid = loginNum === 1 ? 'sess-gen1-aaaaaaaa' : 'sess-gen2-bbbbbbbb';
+      return new Response('ok', {
+        status: 200,
+        headers: { 'set-cookie': `sid=${sid}; Path=/; HttpOnly; Secure` },
+      });
+    }
+    if (u.pathname === TOKEN_PATH) {
+      csrfCalls++;
+      if (csrfCalls === 1) {
+        assert.match(init.headers.cookie || '', /sid=sess-gen1-aaaaaaaa/);
+        firstCsrfEntered();
+        await firstCsrfGate;
+        return jsonRes({ token: TOKEN_1 });
+      }
+      assert.match(init.headers.cookie || '', /sid=sess-gen2-bbbbbbbb/);
+      return jsonRes({ token: TOKEN_2 });
+    }
+    if (u.pathname === '/content/a') {
+      writeTokens.push(init.headers['csrf-token']);
+      writeCookies.push(init.headers.cookie);
+      return jsonRes({ ok: true });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  const vault = createVaultResolver({ executors: { '1password': cookieExecutor }, fetchImpl, state });
+  const { socketPath: sock } = tmpDir('sap-cookie-rot-csrf-');
+  const proxy = createProxyServer({ state, vault, fetchImpl, idleTimeoutMs: 0 });
+  await proxy.listen(sock);
+  try {
+    // 1. Start POST /content/a under G1; pause its CSRF fetch mid-flight.
+    const req1 = udsRequest({
+      socketPath: sock,
+      method: 'POST',
+      reqPath: '/content/a',
+      headers: { ...H, 'content-type': 'application/json' },
+      body: Buffer.from('{}'),
+    });
+    await firstCsrfEnteredPromise;
+
+    // Rotate cookie session G1 -> G2 while req1's CSRF fetch is in flight.
+    await vault.resolveCredentials(binding, { force: true });
+    assert.equal(loginNum, 2);
+
+    // Release G1's CSRF fetch: getToken() discards G1's token, refetches with G2, and succeeds.
+    releaseFirstCsrf();
+    const r1 = await req1;
+    assert.equal(r1.status, 200, `expected 200 after G1->G2 CSRF refetch, got ${r1.status}: ${r1.body.toString('utf8')}`);
+    assert.equal(csrfCalls, 2);
+    assert.deepEqual(writeTokens, [TOKEN_2]);
+    assert.match(writeCookies[0], /sid=sess-gen2-bbbbbbbb/);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test('cookie-auth CSRF fetch fails fast without sending unauthenticated GETs when partition is evicted or pending 2FA', async () => {
+  const b = bindingWith(CSRF_JSON, COOKIE_AUTH);
+  const jar = createCookieJar();
+  jar.initSession(b.id, ORIGIN, { sessionExpiresAt: Date.now() + 600_000 });
+  jar.ingestSetCookies(b.id, ORIGIN, ['sid=active-session-1234; Path=/; HttpOnly; Secure']);
+  const cred = { type: 'cookie', cookieJar: jar };
+
+  let fetchCalls = 0;
+  const mgr = createCsrfManager({
+    fetchImpl: async () => {
+      fetchCalls++;
+      return jsonRes({ token: TOKEN_1 });
+    },
+  });
+
+  // 1. Evicted partition: startGeneration === null -> fail fast, 0 upstream fetches.
+  jar.evictPartition(b.id, ORIGIN);
+  await assert.rejects(() => mgr.getToken(b, cred), (e) => e.code === 'csrf_fetch_failed' && !e.staleSession);
+  assert.equal(fetchCalls, 0, 'must not fire unauthenticated CSRF GETs when cookie partition is evicted');
+
+  // 2. Pending 2FA partition: startGeneration === null -> fail fast, 0 upstream fetches.
+  jar.initSession(b.id, ORIGIN, { sessionExpiresAt: Date.now() + 600_000, pending: true });
+  jar.ingestSetCookies(b.id, ORIGIN, ['sid=pending-2fa-5678; Path=/; HttpOnly; Secure'], { includePending: true });
+  await assert.rejects(() => mgr.getToken(b, cred), (e) => e.code === 'csrf_fetch_failed' && !e.staleSession);
+  assert.equal(fetchCalls, 0, 'must not fire unauthenticated CSRF GETs while 2FA partition is pending');
+});
+
+test('CSRF fetch caps retired raw Set-Cookie candidates so one response cannot flush the shared retired ring buffer', async () => {
+  const b1 = bindingWith(CSRF_JSON, COOKIE_AUTH);
+  const b2 = { ...bindingWith(CSRF_JSON, COOKIE_AUTH), id: 'other-binding' };
+  const jar = createCookieJar();
+  jar.initSession(b1.id, ORIGIN, { sessionExpiresAt: Date.now() + 600_000 });
+  jar.ingestSetCookies(b1.id, ORIGIN, ['sid=active-session-1234; Path=/; HttpOnly; Secure']);
+  jar.initSession(b2.id, ORIGIN, { sessionExpiresAt: Date.now() + 600_000 });
+  jar.ingestSetCookies(b2.id, ORIGIN, ['sid=other-session-5678; Path=/; HttpOnly; Secure']);
+
+  const SENTINEL_TOKEN = 'sentinel-retired-csrf-token-99999';
+  let call = 0;
+  const mgr = createCsrfManager({
+    fetchImpl: async () => {
+      call++;
+      if (call === 1) return jsonRes({ token: SENTINEL_TOKEN });
+      const headers = new Headers({ 'content-type': 'application/json' });
+      for (let i = 0; i < 80; i++) {
+        headers.append('set-cookie', `c${i}=cookie-secret-val-${String(i).padStart(4, '0')}; Path=/; HttpOnly; Secure`);
+      }
+      return new Response(JSON.stringify({ token: TOKEN_2 }), { status: 200, headers });
+    },
+  });
+
+  // Seed SENTINEL_TOKEN into the shared retired ring buffer via b2.
+  assert.equal(await mgr.getToken(b2, { type: 'cookie', cookieJar: jar }), SENTINEL_TOKEN);
+  mgr.invalidate(b2.id);
+  assert.ok(mgr.getSecrets().includes(SENTINEL_TOKEN));
+
+  // Fetch for b1 receives 80 Set-Cookie headers (160 raw candidates > MAX_RETIRED_TOKENS=128).
+  assert.equal(await mgr.getToken(b1, { type: 'cookie', cookieJar: jar }), TOKEN_2);
+  const secrets = mgr.getSecrets();
+  assert.ok(
+    secrets.includes(SENTINEL_TOKEN),
+    'a single CSRF response with many Set-Cookie headers must not flush prior retired tokens',
+  );
+  assert.ok(secrets.includes('cookie-secret-val-0000'), 'leading Set-Cookie candidates are still retired');
+});
+
+test('OAuth 401 on non-replayable 308 redirect hop marks revoked access token rejected so next request refreshes immediately', async () => {
+  const TOKEN_URL = 'https://auth.example.com/oauth/token';
+  const cfg = makeConfig({
+    auth: {
+      type: 'oauth',
+      clientId: 'cli-test',
+      authorizationUrl: 'https://auth.example.com/oauth/authorize',
+      tokenUrl: TOKEN_URL,
+      tokenField: 'oauth_tokens',
+      scopes: ['read', 'write'],
+    },
+    csrf: null,
+    extraAllow: [{ methods: ['POST'], paths: ['/next/**'] }],
+  });
+  cfg.bindings.aem.policy.redirects = { mode: 'same-origin', maxHops: 2 };
+  const state = validateHostsConfig(cfg);
+  const binding = state.bindings.aem;
+
+  const OLD_ACCESS = 'oauth-access-revoked-aaaa1111';
+  const NEW_ACCESS = 'oauth-access-fresh-bbbb2222';
+  const REFRESH_TOK = 'oauth-refresh-token-cccc3333';
+  const nowMs = Date.now();
+  let storedTokenJson = serializeOAuthBundle(
+    stampOAuthBundle(
+      {
+        v: 1,
+        access_token: OLD_ACCESS,
+        refresh_token: REFRESH_TOK,
+        token_type: 'Bearer',
+        expires_at: nowMs + 3600_000, // unexpired!
+        issued_at: nowMs,
+        scope: null,
+      },
+      binding,
+    ),
+  );
+
+  let refreshCalls = 0;
+  let step1Calls = 0;
+  let step2Calls = 0;
+  let nextReqCalls = 0;
+  const oauthProvider = Object.freeze({
+    id: '1password',
+    mayPromptUser: false,
+    validateProviderConfig: (c) => c,
+    validateSecretRef: (r) => r,
+    getLockKeys: () => ({ authKey: 'a', itemKey: 'oauth-redirect-item' }),
+    fetchItem: async () => ({
+      explicitOriginValues: [`${ORIGIN} https://auth.example.com`],
+      fallbackUrls: [],
+      fields: [{ label: 'oauth_tokens', value: storedTokenJson }],
+    }),
+    writeItem: async (_ref, update) => {
+      storedTokenJson = update.fields.oauth_tokens;
+    },
+  });
+  const providers = Object.assign(Object.create(null), { '1password': oauthProvider });
+
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    if (url === TOKEN_URL) {
+      refreshCalls++;
+      return jsonRes({
+        access_token: NEW_ACCESS,
+        refresh_token: REFRESH_TOK,
+        token_type: 'Bearer',
+        expires_in: 3600,
+      });
+    }
+    if (u.pathname === '/content/step1') {
+      step1Calls++;
+      return new Response(null, { status: 308, headers: { location: '/next/step2' } });
+    }
+    if (u.pathname === '/next/step2') {
+      step2Calls++;
+      return jsonRes({ error: 'unauthorized' }, 401);
+    }
+    if (u.pathname === '/content/a') {
+      nextReqCalls++;
+      assert.equal(
+        init.headers.authorization,
+        `Bearer ${NEW_ACCESS}`,
+        'next request must use refreshed token immediately without an extra 401 round-trip',
+      );
+      return jsonRes({ ok: true });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  const vault = createVaultResolver({ providers, fetchImpl, state });
+  const { socketPath: sock } = tmpDir('sap-oauth-308-401-');
+  const proxy = createProxyServer({ state, vault, fetchImpl, idleTimeoutMs: 0 });
+  await proxy.listen(sock);
+  try {
+    const r1 = await udsRequest({
+      socketPath: sock,
+      method: 'POST',
+      reqPath: '/content/step1',
+      headers: { ...H, 'content-type': 'application/json' },
+      body: Buffer.from('{}'),
+    });
+    assert.equal(r1.status, 401);
+    assert.equal(step1Calls, 1, 'POST /content/step1 must not be replayed after 308 -> 401');
+    assert.equal(step2Calls, 1);
+    assert.equal(refreshCalls, 0);
+
+    const r2 = await udsRequest({
+      socketPath: sock,
+      method: 'POST',
+      reqPath: '/content/a',
+      headers: { ...H, 'content-type': 'application/json' },
+      body: Buffer.from('{}'),
+    });
+    assert.equal(r2.status, 200);
+    assert.equal(refreshCalls, 1, 'next request must refresh immediately using rejected-token marker');
+    assert.equal(nextReqCalls, 1);
   } finally {
     await proxy.close();
   }

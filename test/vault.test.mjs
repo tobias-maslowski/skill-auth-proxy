@@ -582,3 +582,55 @@ test('verifyVaultItemOrigin does not echo raw malformed sap_allowed_origin value
     assert.equal(res.reason.includes('superSecretPass'), false, 'userinfo password must not be echoed in reason');
   }
 });
+
+test('isCurrentCredential does not fail on natural positiveCache TTL expiry, but fails on eviction or replacement', async () => {
+  let clock = 1_000_000;
+  let version = 0;
+  const provider = Object.freeze({
+    id: 'clock-test',
+    mayPromptUser: false,
+    getLockKeys: () => ({ authKey: null, itemKey: 'item-1' }),
+    fetchItem: async () => {
+      version++;
+      return {
+        explicitOriginValues: ['https://api.example.com'],
+        fallbackUrls: [],
+        fields: [{ label: 'token', value: `tok-version-${version}-secret-1234` }],
+      };
+    },
+  });
+  const providers = Object.assign(Object.create(null), { 'clock-test': provider });
+  const vault = createVaultResolver({ providers, now: () => clock });
+  const binding = {
+    id: 'b-ttl',
+    origin: 'https://api.example.com',
+    secret: { provider: 'clock-test', key: 'k' },
+    secretTtlSeconds: 30,
+    auth: { type: 'bearer', field: 'token' },
+  };
+
+  const cred1 = await vault.resolveCredentials(binding);
+  assert.equal(vault.isCurrentCredential(binding, cred1), true);
+
+  // Natural TTL expiry alone must NOT make isCurrentCredential return false.
+  clock += 31_000;
+  assert.equal(vault.isCurrentCredential(binding, cred1), true);
+
+  // Sweeping expired cache entries (getAllActiveSecrets / evictExpired) also preserves natural TTL validity.
+  vault.getAllActiveSecrets();
+  vault.evictExpired();
+  assert.equal(vault.isCurrentCredential(binding, cred1), true);
+
+  // Explicit 401 eviction invalidates cred1 even after TTL sweep.
+  vault.evictOn401(binding.id, { expectedCredential: cred1 });
+  assert.equal(vault.isCurrentCredential(binding, cred1), false);
+
+  // Resolving a replacement credential makes only the new credential current.
+  const cred2 = await vault.resolveCredentials(binding);
+  assert.equal(vault.isCurrentCredential(binding, cred1), false);
+  assert.equal(vault.isCurrentCredential(binding, cred2), true);
+
+  // Explicit evictPositiveCache invalidates cred2 immediately.
+  vault.evictPositiveCache(binding.id);
+  assert.equal(vault.isCurrentCredential(binding, cred2), false);
+});

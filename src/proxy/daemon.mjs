@@ -348,7 +348,8 @@ export function createProxyServer({
         if (routed.binding.auth.type === 'oauth') {
           vaultResolver.evictPositiveCache?.(routed.binding.id, { expectedAccessToken: cred.accessToken });
           if (reqAbort.signal.aborted) return auditDisconnected();
-          if (cred.canRefresh && mayReplay401() && vaultResolver.claimOAuth401Retry?.(routed.binding.id)) {
+          const canReplay = cred.canRefresh && mayReplay401();
+          if (canReplay && vaultResolver.claimOAuth401Retry?.(routed.binding.id)) {
             let refreshed;
             try {
               refreshed = await detachableWait(
@@ -381,6 +382,12 @@ export function createProxyServer({
                 vaultResolver.evictPositiveCache?.(routed.binding.id, { expectedAccessToken: refreshed.accessToken });
               }
             }
+          } else if (
+            !canReplay &&
+            cred?.accessToken &&
+            vaultResolver.claimOAuth401Retry?.(routed.binding.id)
+          ) {
+            vaultResolver.markOAuthAccessTokenRejected?.(routed.binding.id, cred.accessToken);
           }
         } else if (routed.binding.auth.type === 'cookie') {
           // Only evict the session that received the 401. A healthy replacement (newer generation, e.g. a concurrent

@@ -18,6 +18,7 @@ const MAX_TTL_SECONDS = 3600;
 const REFRESH_COOLDOWN_MS = 60_000;
 const RETIRED_TTL_MS = 600_000;
 const MAX_RETIRED_TOKENS = 128;
+const MAX_RETIRED_RAW_SET_COOKIES_PER_FETCH = 16;
 const MAX_SOURCE_HEADERS = 16;
 const MAX_POINTER_CHARS = 512;
 const MAX_SOURCE_PATH_CHARS = 2048;
@@ -495,6 +496,13 @@ export function createCsrfManager({
     const src = binding.csrf.source;
     const headers = { ...src.headers };
     if (cred?.type === 'cookie') {
+      if (startGeneration === null) {
+        throw fail(
+          binding,
+          'csrf_fetch_failed',
+          `Anti-CSRF token fetch for "${binding.id}" aborted: no active cookie session`,
+        );
+      }
       const cookieHdr = cred.cookieJar.getCookieHeader(binding.id, binding.origin, src.encodedPath);
       if (cookieHdr !== null) headers.cookie = cookieHdr;
     } else if (cred?.headerName) {
@@ -533,8 +541,11 @@ export function createCsrfManager({
 
       if (cred?.type === 'cookie') {
         const rawSetCookies = typeof res.headers?.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
-        // Always scrub raw Set-Cookie candidates from CSRF fetches, even if rejected or from a stale session.
-        for (const s of extractRawSetCookieSecrets(rawSetCookies)) retire(s);
+        // Always scrub raw Set-Cookie candidates from CSRF fetches, even if rejected or from a stale session,
+        // bounded per response so one response cannot flush the shared retired ring buffer across bindings.
+        for (const s of extractRawSetCookieSecrets(rawSetCookies).slice(0, MAX_RETIRED_RAW_SET_COOKIES_PER_FETCH)) {
+          retire(s);
+        }
         // Response-side jar mutations (Set-Cookie, 401 eviction) only apply to the session that sent the fetch;
         // a replacement session created meanwhile (or a pending 2FA session) must not be overwritten or evicted.
         if (startGeneration === null || partitionGeneration(binding, cred) !== startGeneration) {
@@ -675,7 +686,7 @@ export function createCsrfManager({
           throw fail(binding, 'csrf_fetch_failed', `Anti-CSRF token fetch for "${binding.id}" was cancelled (no client is waiting)`);
         }
         const credStillCurrent =
-          typeof isCurrentCredential !== 'function' || isCurrentCredential(binding, cred);
+          cred?.type === 'cookie' || typeof isCurrentCredential !== 'function' || isCurrentCredential(binding, cred);
         if (
           (epochs.get(binding.id) ?? 0) !== startEpoch ||
           !sameSession({ session }, binding, cred) ||
