@@ -30,6 +30,7 @@ import {
   atomicWriteRootFile,
   checkNoSymlinkAtTarget,
   copyUnbundledTree,
+  ensureOutputParentDir,
   ensureRootDir,
   fchownChmodDirNoFollow,
   readSourceConfigNoFollow,
@@ -219,7 +220,8 @@ export function resolveHardenedMarker(entryRealPath, { expectedRootUid = 0, plat
 
 const VALUE_TAKING_FLAGS = new Set([
   '-b', '--binding', '-H', '--header', '-d', '--data', '--json',
-  '--config', '--prefix', '--plist-dir', '--seatbelt-out', '--user', '--expect-base', '--expect-config', '--as', '--remove',
+  '--config', '--prefix', '--plist-dir', '--seatbelt-out', '--user',
+  '--expect-base', '--expect-config', '--as', '--remove', '--overlay', '--remove-overlay',
 ]);
 
 export function resolveHardenedCliConfig({ hardenedMeta, argv = [], env = process.env, defaults }) {
@@ -323,6 +325,43 @@ function acquireRootInstallLock(destEtcDir) {
   return { release() { try { fs.rmdirSync(lockDir); } catch {} } };
 }
 
+export function resolveTargetDarwinTempDir(
+  target,
+  {
+    curUid = currentUid(),
+    expectedRootUid = 0,
+    execFileSyncImpl = execFileSync,
+    resolveBinaryImpl = resolveSystemBinary,
+    realpathImpl = fs.realpathSync,
+    lstatImpl = fs.lstatSync,
+  } = {},
+) {
+  if (target.uid === curUid) {
+    const candidateTmp = resolveOsTmpDir();
+    return DARWIN_USER_TEMP_RE.test(candidateTmp) ? candidateTmp : null;
+  }
+  if (curUid !== expectedRootUid || !Number.isInteger(target.gid) || target.gid < 0) {
+    return null;
+  }
+  try {
+    const getconfBin = resolveBinaryImpl('getconf', { dirs: ['/usr/bin'], strictRoot: true, expectedRootUid });
+    const raw = execFileSyncImpl(getconfBin, ['DARWIN_USER_TEMP_DIR'], {
+      env: {},
+      encoding: 'utf8',
+      timeout: 2000,
+      uid: target.uid,
+      gid: target.gid,
+    }).trim();
+    if (!raw) return null;
+    const real = realpathImpl(raw);
+    const st = lstatImpl(real);
+    if (st.isDirectory() && st.uid === target.uid && (st.mode & 0o777) === 0o700 && DARWIN_USER_TEMP_RE.test(real)) {
+      return real;
+    }
+  } catch {}
+  return null;
+}
+
 export async function installHardened({
   prefix = DEFAULT_HARDENED_PREFIX,
   plistDir = DEFAULT_PLIST_DIR,
@@ -343,6 +382,7 @@ export async function installHardened({
   probeHealthImpl = probeHealth,
   lookupUserImpl = null,
   realpathImpl = fs.realpathSync,
+  resolveDarwinTempDirImpl = null,
   expectBaseHash = null,
   expectConfigHash = null,
 } = {}) {
@@ -544,9 +584,11 @@ export async function installHardened({
   });
 
   let resolvedDarwinTemp = null;
-  if (platform === 'darwin' && target.uid === currentUidImpl()) {
-    const candidateTmp = resolveOsTmpDir();
-    if (DARWIN_USER_TEMP_RE.test(candidateTmp)) {
+  if (platform === 'darwin') {
+    const candidateTmp = resolveDarwinTempDirImpl
+      ? resolveDarwinTempDirImpl(target)
+      : resolveTargetDarwinTempDir(target, { curUid: currentUidImpl(), expectedRootUid });
+    if (typeof candidateTmp === 'string' && DARWIN_USER_TEMP_RE.test(candidateTmp)) {
       resolvedDarwinTemp = candidateTmp;
     }
   }
@@ -645,7 +687,7 @@ export async function installHardened({
     ensureRootDir(destEtcDir, { expectedRootUid, applyChown });
     ensureRootDir(cleanPlistDir, { expectedRootUid, applyChown });
     if (cleanSeatbeltOut) {
-      ensureRootDir(path.dirname(cleanSeatbeltOut), { expectedRootUid, applyChown });
+      ensureOutputParentDir(path.dirname(cleanSeatbeltOut), { expectedRootUid, applyChown, platform });
     }
 
     // 5. Install runtime code with pinned #!<resolvedNodeBin> shebang

@@ -1,7 +1,7 @@
 import { validateBindingDefinition, validatePolicyRules } from '../proxy/config.mjs';
 import { BINDING_ID_RE } from '../proxy/url-guards.mjs';
 import { patternCoveredBy, patternsIntersect } from '../shared/path-patterns.mjs';
-import { credentialUseKey, displaySafe, flattenForReview, renderChange } from './setup-plan.mjs';
+import { credentialUseKey, detectEscalations, displaySafe, flattenForReview, renderChange } from './setup-plan.mjs';
 
 // ADR-0015 §1–§6: user policy overlays for plugin bindings. Pure planning and rendering; no terminal I/O, no writes.
 
@@ -212,7 +212,7 @@ export function planOverlayApply(baseRaw, overlay) {
   const changes = [];
   for (const [id, ov] of Object.entries(overlay.bindings)) {
     const before = candidate.bindings[id];
-    const stored = overlays[id];
+    const stored = Object.hasOwn(overlays, id) ? overlays[id] : undefined;
     const pluginRaw = stripOverlay(before, stored, id);
     const pluginDef = validateBindingDefinition(id, pluginRaw);
     const storedAfter = { ...clone(ov), basis: overlayBasis(pluginDef) };
@@ -271,7 +271,7 @@ export function planOverlayRemoval(baseRaw, pluginId, installedIds = []) {
   const changes = [];
   for (const id of ids) {
     const before = candidate.bindings[id];
-    const stored = overlays[id];
+    const stored = Object.hasOwn(overlays, id) ? overlays[id] : undefined;
     const after = stripOverlay(before, stored, id);
     changes.push({
       kind: 'update',
@@ -418,6 +418,7 @@ export function renderOverlayChange(change) {
     out.push(...renderEffectiveDiff(change.before, change.after, ov.tagBefore, ov.tagAfter));
     if (ov.mode === 'apply') out.push(...renderRules(ov.rules));
     else for (const r of ov.removed) out.push(`  - removed ${OVERLAY_TAG}: ${describeRule(r.list, r.rule)}`);
+    for (const note of detectEscalations(change.before, change.after)) out.push(`  ! ${note}`);
     return out;
   }
   // Upgrade: plugin policy diff first, then the effective (combined) diff, so a plugin change is never hidden.

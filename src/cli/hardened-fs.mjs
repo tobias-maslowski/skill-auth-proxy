@@ -5,15 +5,32 @@ import { assertSafeAncestors } from '../shared/runtime.mjs';
 import { SAP_VERSION } from '../shared/version.mjs';
 import { makeCodedError } from './hardened-common.mjs';
 
-export function readSourceConfigNoFollow(configPath) {
+export const MAX_SOURCE_CONFIG_BYTES = 2 * 1024 * 1024;
+
+export function readSourceConfigNoFollow(configPath, { maxBytes = MAX_SOURCE_CONFIG_BYTES } = {}) {
   let fd;
   try {
-    fd = fs.openSync(path.resolve(configPath), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    // O_NONBLOCK: opening a FIFO must not hang before fstat rejects it.
+    fd = fs.openSync(path.resolve(configPath), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     const st = fs.fstatSync(fd);
     if (!st.isFile()) {
       throw makeCodedError('invalid_config', `Config path is not a regular file: ${configPath}`);
     }
-    return fs.readFileSync(fd, 'utf8');
+    if (st.size > maxBytes) {
+      throw makeCodedError('invalid_config', `Config file exceeds ${maxBytes} bytes: ${configPath}`);
+    }
+    const buf = Buffer.alloc(st.size);
+    let off = 0;
+    while (off < st.size) {
+      const n = fs.readSync(fd, buf, off, st.size - off, off);
+      if (n === 0) break;
+      off += n;
+    }
+    const extra = Buffer.alloc(1);
+    if (off >= maxBytes && fs.readSync(fd, extra, 0, 1, off) > 0) {
+      throw makeCodedError('invalid_config', `Config file exceeds ${maxBytes} bytes: ${configPath}`);
+    }
+    return buf.subarray(0, off).toString('utf8');
   } finally {
     if (fd !== undefined) {
       try { fs.closeSync(fd); } catch {}
@@ -68,6 +85,37 @@ export function ensureRootDir(dirPath, { expectedRootUid, applyChown, platform =
     }
   }
   fchownChmodDirNoFollow(resolved, { mode: 0o755, uid: expectedRootUid, gid: 0, applyChown });
+}
+
+/**
+ * Ensure the parent directory of an arbitrary user-supplied output path (such as --seatbelt-out)
+ * exists without chowning or chmodding any pre-existing directory.
+ */
+export function ensureOutputParentDir(dirPath, { expectedRootUid, applyChown, platform = process.platform }) {
+  const resolved = path.resolve(dirPath);
+  const parts = resolved.split(path.sep).filter(Boolean);
+  let cur = path.sep;
+  for (const part of parts) {
+    cur = path.join(cur, part);
+    let st;
+    try {
+      st = fs.lstatSync(cur);
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+      fs.mkdirSync(cur, { mode: 0o755 });
+      fchownChmodDirNoFollow(cur, { mode: 0o755, uid: expectedRootUid, gid: 0, applyChown });
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      if (platform === 'darwin' && st.uid === 0 && DARWIN_OS_SYMLINKS.has(cur)) {
+        continue;
+      }
+      throw makeCodedError('symlink_detected', `Refusing symlink directory: ${cur}`);
+    }
+    if (!st.isDirectory()) {
+      throw makeCodedError('not_a_directory', `Expected directory at ${cur}`);
+    }
+  }
 }
 
 export function atomicWriteRootFile(destPath, content, { mode, expectedRootUid, applyChown }) {

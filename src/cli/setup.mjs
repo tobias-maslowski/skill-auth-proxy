@@ -9,6 +9,7 @@ import { restartIfRunning } from './daemon-control.mjs';
 import { acquireLock, ensureProxy } from './ensure-proxy.mjs';
 import { DEFAULT_HARDENED_PREFIX, DEFAULT_PLIST_DIR } from './hardened-common.mjs';
 import {
+  canonicalize,
   displaySafe,
   emptyBaseConfig,
   fragmentSharedOrigins,
@@ -447,7 +448,7 @@ async function approveOnTty(ctx, { prompter, registry, target }) {
 }
 
 /** Dialog approval (ADR-0015 §10.2): the candidate is validated first; nothing is written before Apply. */
-async function approveInDialog(ctx, { approver, registry, base, userConfigPath, audit }) {
+async function approveInDialog(ctx, { approver, registry, base, userConfigPath, audit, signal }) {
   const { candidate, changes, pluginId, heading, droppedOverlayRules } = ctx;
   const validated = validateCandidate(candidate, registry);
   const warnings = validated.warnings.map((w) => `  ! ${displaySafe(w.message)}\n`).join('');
@@ -469,6 +470,7 @@ async function approveInDialog(ctx, { approver, registry, base, userConfigPath, 
     counts: { added: count('add'), updated: count('update'), removed: count('remove'), dropped: droppedOverlayRules.length },
     escalations: ctx.review.escalations,
     fullText,
+    signal,
   });
   const auditDecision = (outcome) => audit({ outcome, bindings: affected, configHash: hashOf(base), reviewOpened: decision?.reviewOpened === true });
   if (decision?.outcome === 'apply') return { validated, oauthRelogin: [], affected, reviewOpened: true };
@@ -525,6 +527,7 @@ export async function runSetup({
   platform = process.platform,
   env = process.env,
   registry = PROVIDERS,
+  registerSignalHandlers = true,
 } = {}) {
   if (dialog && check) throw codedError('invalid_argument', '--dialog cannot be combined with --check');
   if (all && (bindings.length || asId !== null || removePlugin !== null || check)) {
@@ -607,6 +610,12 @@ export async function runSetup({
   // A dialog run holds the setup lock from planning to commit, so only one setup dialog is open at a time.
   const releaseLock = dialog ? await acquireSetupLock(userConfigPath, { wait: false }) : null;
   const prompter = dialog ? createCollectingPrompter() : injectedPrompter ?? createTtyPrompter();
+  const signalAbort = dialog ? new AbortController() : null;
+  const onSig = signalAbort ? () => signalAbort.abort('signal') : null;
+  if (onSig && registerSignalHandlers) {
+    process.on('SIGINT', onSig);
+    process.on('SIGTERM', onSig);
+  }
   try {
     if (dialog) verifyPrivateDir(runtimeDir, { create: true });
     const { base, baseRaw } = loadValidatedBase({ hardened, userConfigPath, hardenedConfigPath, expectedRootUid, platform }, registry);
@@ -632,7 +641,7 @@ export async function runSetup({
         terminalRemediation,
       );
     }
-    const recordChanged = JSON.stringify(ownRecord(baseRaw)) !== JSON.stringify(ownRecord(candidate));
+    const recordChanged = JSON.stringify(canonicalize(ownRecord(baseRaw))) !== JSON.stringify(canonicalize(ownRecord(candidate)));
     const availableLines = fragment ? renderAvailable(fragment, plan) : [];
     if ((fragment || overlayRun) && !recordChanged && mappingTargets.length === 0 && changes.every((c) => c.kind === 'unchanged')) {
       prompter.write(`Plugin "${pluginId}" is already up to date; nothing to change.\n`);
@@ -659,7 +668,7 @@ export async function runSetup({
     const audit = (entry) => appendAuditLog(auditLogPath, { type: 'setup', approvedVia: 'dialog', pluginId, ...entry });
     const target = hardened ? `${userConfigPath} (staging copy for the Hardened Profile)` : userConfigPath;
     const approval = dialog
-      ? await approveInDialog(ctx, { approver, registry, base, userConfigPath, audit })
+      ? await approveInDialog(ctx, { approver, registry, base, userConfigPath, audit, signal: signalAbort.signal })
       : await approveOnTty(ctx, { prompter, registry, target });
     const { validated, oauthRelogin } = approval;
 
@@ -722,6 +731,10 @@ export async function runSetup({
       nextSteps: next,
     };
   } finally {
+    if (onSig && registerSignalHandlers) {
+      process.off('SIGINT', onSig);
+      process.off('SIGTERM', onSig);
+    }
     if (!dialog && !injectedPrompter) prompter.close();
     releaseLock?.();
   }

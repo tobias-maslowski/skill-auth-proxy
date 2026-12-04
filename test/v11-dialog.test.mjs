@@ -542,3 +542,107 @@ test('ADR-0015 #15 with a Hardened install present, --dialog fails with dialog_u
   assert.deepEqual(fs.readFileSync(env.configPath), before);
   assert.deepEqual(auditRecords(env), []);
 });
+
+test('Dialog regression: non-zero Quick Look exit does not unlock Apply; overlay removal highlights escalations; canonical plugins comparison; SIGINT cleanup; osacompile check', async (t) => {
+  const { spawnSync } = await import('node:child_process');
+
+  // 1. Non-zero Quick Look exit (or signal death) must NOT set reviewOpened=true or unlock Apply.
+  {
+    const env = await installed();
+    const before = fs.readFileSync(env.configPath);
+    const ov = env.file('ov.json', overlayDoc({ gl: { deny: ['/x/**'] } }));
+    const crashingViewer = {
+      impl: async () => ({ exited: Promise.resolve({ code: 1, signal: null }), kill() {} }),
+    };
+    const dialog = fakeDialog(['view', 'cancel']);
+    await assert.rejects(dialogRun(env, { overlayPath: ov }, { dialog, viewer: crashingViewer }), { code: 'setup_cancelled' });
+    assert.deepEqual(dialog.calls.map((c) => c.offerApply), [false, false], 'Apply must remain locked after non-zero viewer exit');
+    assert.match(dialog.calls[1].message, /Quick Look.*exited unexpectedly/);
+    assert.equal(auditRecords(env).at(-1).reviewOpened, false);
+    assert.deepEqual(fs.readFileSync(env.configPath), before);
+    assert.deepEqual(reviewDirEntries(env), []);
+  }
+
+  // 2. --remove-overlay --dialog surfaces ! escalation highlights in the dialog summary.
+  {
+    const env = await installed();
+    const ov = env.file('ov.json', overlayDoc({ gl: { deny: [{ methods: ['DELETE'], paths: ['/**'] }] } }));
+    await ttyRun({ overlayPath: ov, userConfigPath: env.configPath }, ['y', 'y']);
+    const dialog = fakeDialog(['view', 'apply']);
+    const res = await dialogRun(env, { removeOverlay: 'acme' }, { dialog });
+    assert.equal(res.applied, true);
+    assert.match(dialog.calls[0].message, /Highlighted changes/);
+    assert.match(dialog.calls[0].message, /deny rule removed or changed/);
+  }
+
+  // 3. Reordered keys in plugins.<id>.bindings still short-circuit as up to date (0 dialogs opened).
+  {
+    const env = await installed({ gl: GL, wiki: WIKI });
+    const raw = JSON.parse(fs.readFileSync(env.configPath, 'utf8'));
+    raw.plugins.acme.bindings = { wiki: 'wiki', gl: 'gl' };
+    fs.writeFileSync(env.configPath, JSON.stringify(raw, null, 2) + '\n', { mode: 0o600 });
+    const dialog = fakeDialog(['view', 'apply']);
+    const res = await dialogRun(env, { fragmentPath: env.fragPath }, { dialog });
+    assert.equal(res.ok, true);
+    assert.equal(res.changed, false);
+    assert.equal(res.applied, false);
+    assert.equal(dialog.calls.length, 0);
+  }
+
+  // 4. SIGINT mid-dialog kills active viewer, removes review files, releases lock, and rejects with setup_cancelled (130).
+  {
+    const env = await installed();
+    const before = fs.readFileSync(env.configPath);
+    const ov = env.file('ov.json', overlayDoc({ gl: { deny: ['/z/**'] } }));
+    let viewerKilled = false;
+    let viewerStarted;
+    const viewerStartedP = new Promise((r) => { viewerStarted = r; });
+    const hangingViewer = {
+      impl: async () => {
+        viewerStarted();
+        return {
+          exited: new Promise(() => {}),
+          kill() { viewerKilled = true; },
+        };
+      },
+    };
+    const dialog = fakeDialog(['view']);
+    const pending = dialogRun(env, { overlayPath: ov }, { dialog, viewer: hangingViewer });
+    await viewerStartedP;
+    process.emit('SIGINT', 'SIGINT');
+    await assert.rejects(pending, (err) => {
+      assert.equal(err.code, 'setup_cancelled');
+      assert.equal(setupErrorExitCode(err), 130);
+      return true;
+    });
+    assert.equal(viewerKilled, true, 'active viewer must be killed on SIGINT');
+    assert.deepEqual(reviewDirEntries(env), [], 'review files must be removed on SIGINT');
+    assert.deepEqual(fs.readFileSync(env.configPath), before);
+    // Setup lock must have been released so a subsequent run succeeds immediately.
+    const next = await dialogRun(env, { overlayPath: ov });
+    assert.equal(next.applied, true);
+  }
+
+  // 5. macOS osacompile syntax verification for static AppleScripts.
+  if (process.platform === 'darwin' && fs.existsSync('/usr/bin/osacompile')) {
+    const tmpDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'sap-osa-'));
+    try {
+      for (const [name, script] of [
+        ['review', SETUP_REVIEW_APPLESCRIPT],
+        ['apply', SETUP_APPLY_APPLESCRIPT],
+      ]) {
+        const outScpt = path.join(tmpDir, `${name}.scpt`);
+        const res = spawnSync('/usr/bin/osacompile', ['-o', outScpt, '-'], {
+          input: script,
+          encoding: 'utf8',
+          timeout: 5000,
+        });
+        assert.equal(res.status, 0, `osacompile failed for ${name}: ${res.stderr}`);
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  } else {
+    t.diagnostic('osacompile check skipped (non-darwin)');
+  }
+});

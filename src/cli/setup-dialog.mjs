@@ -147,18 +147,27 @@ export function createSetupDialogApprover({
 } = {}) {
   return {
     preflight: () => checkDialogAvailable({ platform, env, resolveBinaryImpl }),
-    async approve({ fullText, ...summary }) {
+    async approve({ fullText, signal = null, ...summary }) {
       const deadline = monoNow() + timeoutMs;
       const abort = new AbortController();
-      const deadlineTimer = setTimeout(() => abort.abort('deadline'), timeoutMs);
+      let abortReason = null;
+      const triggerAbort = (reason) => {
+        if (!abortReason) abortReason = reason;
+        if (!abort.signal.aborted) abort.abort(reason);
+      };
+      const onExternalAbort = () => triggerAbort('signal');
+      if (signal?.aborted) return { outcome: 'cancel', reviewOpened: false };
+      signal?.addEventListener('abort', onExternalAbort, { once: true });
+      const deadlineTimer = setTimeout(() => triggerAbort('deadline'), timeoutMs);
       deadlineTimer.unref?.();
       const expired = () => abort.signal.aborted || deadline - monoNow() <= 0;
+      const abortOutcome = () => (abortReason === 'signal' ? 'cancel' : 'timeout');
       const session = { msgFile: null, viewFile: null, viewer: null, reviewOpened: false };
       const done = (outcome, reason) => ({ outcome, ...(reason ? { reason } : {}), reviewOpened: session.reviewOpened });
       let errorLine = null;
       try {
         for (;;) {
-          if (expired()) return done('timeout');
+          if (expired()) return done(abortOutcome());
           const offerApply = session.reviewOpened;
           const message = buildSetupDialogMessage({ ...summary, offerApply, errorLine });
           errorLine = null;
@@ -174,8 +183,8 @@ export function createSetupDialogApprover({
             reviewFiles.remove(session.msgFile);
             session.msgFile = null;
           }
-          // No late Apply once the decision deadline has passed.
-          if (expired()) return done('timeout');
+          // No late Apply once the decision deadline has passed or signal aborted.
+          if (expired()) return done(abortOutcome());
           const outcome = res?.outcome;
           if (outcome === 'apply') {
             if (!offerApply) return done('unavailable', 'The dialog returned Apply before the review was opened');
@@ -198,22 +207,29 @@ export function createSetupDialogApprover({
             errorLine = 'The review viewer (Quick Look) could not be opened.';
             continue;
           }
-          session.reviewOpened = true;
-          const why = await new Promise((resolve) => {
-            if (abort.signal.aborted) return resolve('deadline');
-            const onAbort = () => resolve('deadline');
+          const viewerWait = await new Promise((resolve) => {
+            if (abort.signal.aborted) return resolve({ why: 'abort' });
+            const onAbort = () => resolve({ why: 'abort' });
             abort.signal.addEventListener('abort', onAbort, { once: true });
             Promise.resolve(session.viewer.exited).then(
-              () => { abort.signal.removeEventListener('abort', onAbort); resolve('exited'); },
-              () => { abort.signal.removeEventListener('abort', onAbort); resolve('exited'); },
+              (exit) => { abort.signal.removeEventListener('abort', onAbort); resolve({ why: 'exited', exit }); },
+              () => { abort.signal.removeEventListener('abort', onAbort); resolve({ why: 'failed' }); },
             );
           });
-          if (why !== 'exited') session.viewer?.kill?.();
+          if (viewerWait.why !== 'exited') session.viewer?.kill?.();
           session.viewer = null;
-          if (why === 'deadline') return done('timeout');
+          if (viewerWait.why === 'abort') return done(abortOutcome());
+          const exitCode = viewerWait.exit?.code;
+          const exitSignal = viewerWait.exit?.signal;
+          if (viewerWait.why === 'failed' || exitCode !== 0 || (exitSignal != null && exitSignal !== '')) {
+            errorLine = 'The review viewer (Quick Look) exited unexpectedly before the review could be read.';
+            continue;
+          }
+          session.reviewOpened = true;
         }
       } finally {
         clearTimeout(deadlineTimer);
+        signal?.removeEventListener('abort', onExternalAbort);
         session.viewer?.kill?.();
         reviewFiles.remove(session.msgFile);
         reviewFiles.remove(session.viewFile);

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -27,8 +28,8 @@ import {
   SAP_PROTOCOL_VERSION,
   SAP_VERSION,
 } from '../shared/version.mjs';
-import { evaluatePolicy, loadRouterConfig } from '../proxy/router.mjs';
-import { applyExtraCaCertificates } from '../proxy/config.mjs';
+import { evaluatePolicy } from '../proxy/router.mjs';
+import { applyExtraCaCertificates, loadExtraCaCertificates, validateHostsConfig } from '../proxy/config.mjs';
 import { PROVIDERS, getProvider } from '../proxy/providers/index.mjs';
 import { runCsrfProbeCheck } from './doctor-csrf.mjs';
 
@@ -335,7 +336,19 @@ export async function runDoctorChecks({
   let schemaErr = null;
   const schemaOk = check('config_schema', () => {
     try {
-      loadedState = loadRouterConfig(configPath, { verifyPermissions: false, providers });
+      const rawBytes = fs.readFileSync(configPath);
+      const configHash = crypto.createHash('sha256').update(rawBytes).digest('hex');
+      const state = validateHostsConfig(JSON.parse(rawBytes.toString('utf8')), { providers });
+      for (const caFile of state.tls.extraCaFiles) {
+        if (hardened) verifyHardenedConfigFile(caFile, { expectedRootUid, platform });
+        else verifyPrivateFile(caFile, { expectedOwnerUid: effectiveOwnerUid });
+      }
+      state.tls.extraCaPems = loadExtraCaCertificates(state.tls.extraCaFiles, {
+        hardened,
+        verifyPermissions: false,
+        expectedRootUid,
+      });
+      loadedState = { ...state, configHash };
       applyExtraCaCertificates(loadedState.tls.extraCaPems);
     } catch (err) {
       schemaErr = err;

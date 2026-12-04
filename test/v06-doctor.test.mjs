@@ -187,3 +187,68 @@ test('v0.6 doctor: config_not_active on hash drift and --vault refuses to verify
     fx.cleanup();
   }
 });
+
+test('v0.6 doctor: verifies tls.extraCaFiles permissions, ownership, and symlinks in standard and hardened modes', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'sap-doc-ca-'));
+  try {
+    // Generate a real self-signed CA certificate PEM via openssl if available; skip otherwise.
+    const caDir = path.join(tmp, 'ca');
+    fs.mkdirSync(caDir, { mode: 0o700 });
+    const caPath = path.join(caDir, 'root-ca.pem');
+    const keyPath = path.join(caDir, 'root-ca.key');
+    execFileSync('/usr/bin/openssl', [
+      'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+      '-keyout', keyPath, '-out', caPath,
+      '-days', '1', '-subj', '/CN=sap-test-ca',
+      '-addext', 'basicConstraints=critical,CA:TRUE',
+    ], { stdio: 'ignore' });
+
+    const fx = makeFixture(hostsConfig({ tls: { extraCaFiles: [caPath] } }));
+    try {
+      // 1. World-readable CA file (0644) must fail config_schema in Standard Profile.
+      fs.chmodSync(caPath, 0o644);
+      const badMode = await runDoctorChecks({ socketPath: fx.socketPath, configPath: fx.configPath, providers: MOCK_PROVIDERS });
+      assert.equal(badMode.ok, false);
+      const badModeSchema = badMode.checks.find((c) => c.name === 'config_schema');
+      assert.equal(badModeSchema.ok, false);
+      assert.match(badModeSchema.error, /mode 0600/);
+
+      // 2. Symlinked CA file must fail config_schema in Standard Profile.
+      fs.chmodSync(caPath, 0o600);
+      const caLink = path.join(caDir, 'link-ca.pem');
+      fs.symlinkSync(caPath, caLink);
+      fs.writeFileSync(fx.configPath, JSON.stringify(hostsConfig({ tls: { extraCaFiles: [caLink] } })), { mode: 0o600 });
+      const symRes = await runDoctorChecks({ socketPath: fx.socketPath, configPath: fx.configPath, providers: MOCK_PROVIDERS });
+      assert.equal(symRes.ok, false);
+      const symSchema = symRes.checks.find((c) => c.name === 'config_schema');
+      assert.equal(symSchema.ok, false);
+      assert.match(symSchema.error, /symlink|regular file/i);
+
+      // 3. Valid 0600 regular CA file passes config_schema in Standard Profile.
+      fs.writeFileSync(fx.configPath, JSON.stringify(hostsConfig({ tls: { extraCaFiles: [caPath] } })), { mode: 0o600 });
+      const goodRes = await runDoctorChecks({ socketPath: fx.socketPath, configPath: fx.configPath, providers: MOCK_PROVIDERS });
+      const goodSchema = goodRes.checks.find((c) => c.name === 'config_schema');
+      assert.equal(goodSchema.ok, true);
+
+      // 4. Hardened mode rejects world-writable CA file (0666) during config_schema.
+      fs.chmodSync(caPath, 0o666);
+      const uid = process.getuid?.() ?? 1000;
+      const hardenedBad = await runDoctorChecks({
+        socketPath: fx.socketPath,
+        configPath: fx.configPath,
+        providers: MOCK_PROVIDERS,
+        hardened: true,
+        expectedRootUid: uid,
+      });
+      assert.equal(hardenedBad.ok, false);
+      const hardenedSchema = hardenedBad.checks.find((c) => c.name === 'config_schema');
+      assert.equal(hardenedSchema.ok, false);
+      assert.match(hardenedSchema.error, /world-writable|group-writable|mode/i);
+    } finally {
+      fx.cleanup();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -188,6 +188,15 @@ function makeConfigMissingError(configPath) {
   });
 }
 
+function assertConfigPresent(configPath) {
+  // Only absence is softened; any other config problem stays a loud daemon startup failure.
+  try {
+    fs.lstatSync(configPath);
+  } catch (err) {
+    if (err.code === 'ENOENT') throw makeConfigMissingError(configPath);
+  }
+}
+
 /** Maps a pre-start config_missing onto the router's own error contract, so skills need no extra branch. */
 export function configMissingRouteError(origin, bindingId) {
   return bindingId !== null
@@ -221,11 +230,9 @@ export async function ensureProxy({
     throw makeHardenedNotRunningError();
   }
 
-  // Only absence is softened; any other config problem stays a loud daemon startup failure.
-  try {
-    fs.lstatSync(configPath);
-  } catch (err) {
-    if (err.code === 'ENOENT') throw makeConfigMissingError(configPath);
+  // Fast-path when no older daemon needs stopping; if one is running, stop it under the lock first.
+  if (!existing?.ok) {
+    assertConfigPresent(configPath);
   }
 
   const lockDir = path.join(path.dirname(socketPath), 'proxy.lock');
@@ -258,6 +265,8 @@ export async function ensureProxy({
     } catch (err) {
       if (err.code !== 'ENOENT') throw err;
     }
+
+    assertConfigPresent(configPath);
 
     const trustedEntry = verifyTrustedScriptPath(serverEntry, { strictRoot });
     const bin = nodeBin || resolveSystemBinary('node', { strictRoot });

@@ -12,7 +12,10 @@ import {
   classifyAllowRule,
   materialiseBinding,
   overlayBasis,
+  planOverlayApply,
+  planOverlayRemoval,
   reconcileOverlay,
+  renderOverlayChange,
   stripOverlay,
   validateOverlayFile,
 } from '../src/cli/setup-overlay.mjs';
@@ -720,4 +723,41 @@ test('ADR-0015 #10 hardened: --overlay and --remove-overlay print the expect-bas
   root = await step(['y', 'y'], { removeOverlay: 'acme' });
   assert.deepEqual(root.bindings.gl, pluginOnly);
   assert.equal(root.plugins.acme.overlays, undefined);
+});
+
+test('Overlay regression: removing or weakening an overlay emits ! escalation lines, and Object.prototype IDs do not collide', () => {
+  const baseRaw = {
+    providers: { '1password': {} },
+    bindings: { gl: GL, toString: GL },
+    secrets: {
+      gl: { provider: '1password', ref: { vault: 'Eng', itemId: 'gl' } },
+      toString: { provider: '1password', ref: { vault: 'Eng', itemId: 'ts' } },
+    },
+    plugins: { acme: { bindings: { gl: 'gl', toString: 'toString' } } },
+  };
+
+  // 1. Prototype property name "toString" as a binding ID must not hit Object.prototype.toString.
+  const protoPlan = planOverlayApply(baseRaw, { plugin: 'acme', bindings: { toString: { deny: [DENY_DELETE] } } });
+  assert.equal(protoPlan.changes.length, 1);
+  assert.equal(protoPlan.changes[0].kind, 'update');
+  assert.equal(protoPlan.changes[0].installedId, 'toString');
+
+  // 2. Removing an overlay with deny + confirm=dialog emits ! escalation lines.
+  const applied = planOverlayApply(baseRaw, {
+    plugin: 'acme',
+    bindings: { gl: { allow: [TIGHTEN_POST], deny: [DENY_DELETE] } },
+  });
+  const removed = planOverlayRemoval(applied.candidate, 'acme', ['gl']);
+  const removeLines = renderOverlayChange(removed.changes[0]);
+  assert.ok(removeLines.some((l) => /^\s*!\s+deny rule removed or changed:/.test(l)), removeLines.join('\n'));
+  assert.ok(removeLines.some((l) => /^\s*!\s+confirmation setting changed or removed:/.test(l)), removeLines.join('\n'));
+
+  // 3. Replacing a stricter overlay with a weaker overlay (dropping deny + confirm=dialog) emits ! escalation lines.
+  const weakened = planOverlayApply(applied.candidate, {
+    plugin: 'acme',
+    bindings: { gl: { allow: [WIDEN_GET] } },
+  });
+  const weakenLines = renderOverlayChange(weakened.changes[0]);
+  assert.ok(weakenLines.some((l) => /^\s*!\s+deny rule removed or changed:/.test(l)), weakenLines.join('\n'));
+  assert.ok(weakenLines.some((l) => /^\s*!\s+confirmation setting changed or removed:/.test(l)), weakenLines.join('\n'));
 });

@@ -396,7 +396,7 @@ export function planPluginRemoval(baseRaw, pluginId) {
   return { pluginId, candidate, changes };
 }
 
-function canonicalize(v) {
+export function canonicalize(v) {
   if (Array.isArray(v)) return v.map(canonicalize);
   if (isPlainObject(v)) {
     const out = {};

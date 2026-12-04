@@ -1673,3 +1673,127 @@ test('12. Seatbelt binary denylist follows symlink-resolved targets (install-tim
     assert.throws(() => generateSeatbeltProfile({ ...base, resolvedDeniedBinaries: [bad] }));
   }
 });
+
+test('13. Hardened installer regression guards: --seatbelt-out parent perms, darwinUserTempDir under sudo, FIFO/oversized config, and overlay flags', async () => {
+  const {
+    installHardened,
+    resolveHardenedCliConfig,
+    resolveTargetDarwinTempDir,
+  } = await loadInstallModule();
+  const { ensureOutputParentDir, readSourceConfigNoFollow } = await import('../src/cli/hardened-fs.mjs');
+
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync('/tmp'), 's-'));
+  try {
+    const uid = process.getuid?.() ?? 1000;
+    const gid = process.getgid?.() ?? 1000;
+
+    // 1. ensureOutputParentDir never chmods/chowns an existing parent directory, only newly created ones.
+    const existingParent = path.join(tmp, 'user-private');
+    fs.mkdirSync(existingParent, { mode: 0o700 });
+    fs.chmodSync(existingParent, 0o700);
+    ensureOutputParentDir(existingParent, { expectedRootUid: uid, applyChown: false });
+    assert.equal(fs.lstatSync(existingParent).mode & 0o777, 0o700, 'existing parent dir mode must be preserved');
+
+    const nestedNew = path.join(existingParent, 'sub', 'out');
+    ensureOutputParentDir(nestedNew, { expectedRootUid: uid, applyChown: false });
+    assert.equal(fs.lstatSync(existingParent).mode & 0o777, 0o700, 'existing ancestor mode must be preserved');
+    assert.equal(fs.lstatSync(nestedNew).mode & 0o777, 0o755, 'newly created dir gets 0755');
+
+    // End-to-end installHardened with --seatbelt-out inside a 0700 directory must preserve 0700 on that parent.
+    const prefix = path.join(tmp, 'prefix');
+    const plistDir = path.join(tmp, 'plists');
+    const userHome = path.join(tmp, 'h');
+    fs.mkdirSync(userHome, { recursive: true, mode: 0o700 });
+    const cfgPath = path.join(tmp, 'hosts.json');
+    fs.writeFileSync(cfgPath, JSON.stringify(sampleHostsConfig()), { mode: 0o600 });
+    const fakeBin = path.join(tmp, 'fake-bin');
+    fs.mkdirSync(fakeBin, { mode: 0o755 });
+    fs.symlinkSync(process.execPath, path.join(fakeBin, 'node'));
+    const seatbeltOut = path.join(existingParent, 'agent.sb');
+    const fakeTemp = '/private/var/folders/ab/cdefghijklmnop0000gn/T';
+    const res = await installHardened({
+      prefix,
+      plistDir,
+      configSourcePath: cfgPath,
+      seatbeltOut,
+      targetUserInfo: { username: 'alice', uid: uid + 1, gid, homedir: userHome },
+      sourceEntryPath: path.join(ROOT, 'bin/sap'),
+      isBundledSource: false,
+      expectedRootUid: uid,
+      currentUidImpl: () => uid,
+      platform: 'darwin',
+      nodeBinDirs: [fakeBin],
+      providers: {
+        '1password': {
+          ...PROVIDERS['1password'],
+          doctorCheck: () => ({ ok: true }),
+        },
+      },
+      launchctlImpl: () => ({ status: 1, stdout: '', stderr: 'no gui' }),
+      resolveDarwinTempDirImpl: () => fakeTemp,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(fs.lstatSync(existingParent).mode & 0o777, 0o700, '--seatbelt-out must not chmod existing parent dir');
+    assert.ok(fs.existsSync(seatbeltOut));
+    assert.match(fs.readFileSync(seatbeltOut, 'utf8'), new RegExp(`\\(allow file-write\\* \\(subpath "${fakeTemp}"\\)\\)`));
+
+    // 2. resolveTargetDarwinTempDir runs getconf as target uid/gid when curUid === expectedRootUid (real sudo).
+    let seenCall = null;
+    const resolvedTmp = resolveTargetDarwinTempDir(
+      { uid: 501, gid: 20 },
+      {
+        curUid: 0,
+        expectedRootUid: 0,
+        resolveBinaryImpl: () => '/usr/bin/getconf',
+        execFileSyncImpl: (bin, args, opts) => {
+          seenCall = { bin, args, opts };
+          return '/var/folders/ab/cdefghijklmnop0000gn/T/\n';
+        },
+        realpathImpl: () => fakeTemp,
+        lstatImpl: () => ({ isDirectory: () => true, uid: 501, mode: 0o40700 }),
+      },
+    );
+    assert.equal(resolvedTmp, fakeTemp);
+    assert.equal(seenCall.bin, '/usr/bin/getconf');
+    assert.deepEqual(seenCall.args, ['DARWIN_USER_TEMP_DIR']);
+    assert.equal(seenCall.opts.uid, 501);
+    assert.equal(seenCall.opts.gid, 20);
+    assert.deepEqual(seenCall.opts.env, {});
+
+    // Rejects wrong-owner or wrong-mode temp dir from getconf.
+    const wrongOwner = resolveTargetDarwinTempDir(
+      { uid: 501, gid: 20 },
+      {
+        curUid: 0,
+        expectedRootUid: 0,
+        resolveBinaryImpl: () => '/usr/bin/getconf',
+        execFileSyncImpl: () => '/var/folders/ab/cdefghijklmnop0000gn/T/\n',
+        realpathImpl: () => fakeTemp,
+        lstatImpl: () => ({ isDirectory: () => true, uid: 0, mode: 0o40700 }),
+      },
+    );
+    assert.equal(wrongOwner, null);
+
+    // 3. readSourceConfigNoFollow enforces size limit and does not hang on FIFOs (O_NONBLOCK).
+    const bigFile = path.join(tmp, 'big.json');
+    fs.writeFileSync(bigFile, 'x'.repeat(256), { mode: 0o600 });
+    assert.throws(() => readSourceConfigNoFollow(bigFile, { maxBytes: 128 }), { code: 'invalid_config' });
+    const fifoPath = path.join(tmp, 'cfg.fifo');
+    const mkfifoRes = spawnSync('/usr/bin/mkfifo', [fifoPath], { encoding: 'utf8' });
+    if (mkfifoRes.status === 0) {
+      assert.throws(() => readSourceConfigNoFollow(fifoPath), { code: 'invalid_config' });
+    }
+
+    // 4. VALUE_TAKING_FLAGS includes --overlay and --remove-overlay so "--overlay --socket" is not a false positive.
+    const meta = { hardened: true, prefix: '/usr/local', configPath: '/usr/local/etc/skill-auth-proxy/hosts.json', socketPath: '/Users/a/.skill-auth-proxy/proxy.sock', targetUid: 501 };
+    const defaults = { socketPath: meta.socketPath, configPath: '/Users/a/.config/hosts.json', auditLogPath: '/Users/a/.skill-auth-proxy/audit.jsonl' };
+    assert.doesNotThrow(() => resolveHardenedCliConfig({ hardenedMeta: meta, argv: ['setup', '--overlay', '--socket'], defaults }));
+    assert.doesNotThrow(() => resolveHardenedCliConfig({ hardenedMeta: meta, argv: ['setup', '--remove-overlay', '--socket'], defaults }));
+    assert.throws(
+      () => resolveHardenedCliConfig({ hardenedMeta: meta, argv: ['setup', '--overlay', 'ov.json', '--socket', '/tmp/x.sock'], defaults }),
+      { code: 'hardened_socket_override_forbidden' },
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

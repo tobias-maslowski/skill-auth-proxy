@@ -527,15 +527,60 @@ test('SAP_BIN subprocess sendWithAutoStart upgrades legacy v0.1.2 daemon and sap
         assert.equal(parsed.version, SAP_VERSION);
       } else {
         // Legacy daemon must have been stopped by the upward upgrade attempt (not silently reused!)
-        assert.equal(after, null);
-        assert.equal(r.stdout, '');
-        assert.notEqual(r.status, 0);
-      }
+    assert.equal(after, null);
+    assert.equal(r.stdout, '');
+    assert.notEqual(r.status, 0);
+  }
     } finally {
       try { legacyChild.kill('SIGTERM'); } catch {}
     }
   } finally {
     await runAsync(process.execPath, [SAP_BIN, '--socket', fx.socketPath, 'stop']).catch(() => {});
+    fx.cleanup();
+  }
+});
+
+test('ensureProxy stops an older running daemon even when hosts.json is absent (config_missing)', async () => {
+  const fx = setupFixture();
+  const missingConfig = path.join(fx.base, 'does-not-exist-hosts.json');
+  const legacyChild = spawn(
+    process.execPath,
+    [
+      '-e',
+      `import http from 'node:http';
+       import fs from 'node:fs';
+       const s = http.createServer((req, res) => {
+         if (req.url === '/__health') {
+           const body = JSON.stringify({ ok: true, pid: process.pid, uptimeMs: 1, bindings: [] });
+           res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
+           return res.end(body);
+         }
+         res.writeHead(404); res.end();
+       });
+       process.on('SIGTERM', () => {
+         s.close(() => { try { fs.unlinkSync(${JSON.stringify(fx.socketPath)}); } catch {} process.exit(0); });
+         s.closeAllConnections?.();
+       });
+       s.listen(${JSON.stringify(fx.socketPath)});`,
+    ],
+    { stdio: 'ignore' },
+  );
+  try {
+    const deadline = Date.now() + 3000;
+    let h = null;
+    while (Date.now() < deadline && !h?.ok) {
+      h = await probeHealth(fx.socketPath, 300);
+      if (!h?.ok) await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(h?.ok, true);
+
+    await assert.rejects(
+      ensureProxy({ socketPath: fx.socketPath, configPath: missingConfig, auditLogPath: fx.auditLogPath }),
+      { code: 'config_missing' },
+    );
+    assert.equal(await probeHealth(fx.socketPath, 300), null, 'legacy daemon must be stopped before throwing config_missing');
+  } finally {
+    try { legacyChild.kill('SIGTERM'); } catch {}
     fx.cleanup();
   }
 });
