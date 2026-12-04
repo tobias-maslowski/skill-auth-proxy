@@ -10,15 +10,18 @@ Skills stay plain `SKILL.md` files with real URLs. `sap` sends the request over 
 
 ## Quickstart
 
-Requires a system Node.js `>= 22.14` in `/opt/homebrew/bin`, `/usr/local/bin`, or `/usr/bin` (version-manager shims are ignored).
+Requires system Node.js `>= 22.14` and 1Password CLI (`op`) in `/opt/homebrew/bin`, `/usr/local/bin`, or `/usr/bin` (version-manager shims are ignored).
 
 ```bash
 mkdir -p -m 0700 ~/.config/skill-auth-proxy
 install -m 0600 hosts.example.json ~/.config/skill-auth-proxy/hosts.json   # then edit bindings + secrets
 # On each 1Password item add the custom field: sap_allowed_origin = https://api.github.com
-./bin/sap doctor
+./bin/sap doctor                           # check binaries, permissions, and hosts.json schema
+./bin/sap doctor --vault github-personal   # verify 1Password lookup + sap_allowed_origin
 ./bin/sap get 'https://api.github.com/user' | jq -e .login
 ```
+
+Supports `bearer`, `basic`, `header`, `oauth` (`sap login [--device | --no-browser] <binding>`), and `cookie` sessions (including multi-step login and TOTP); see [`hosts.example.json`](hosts.example.json).
 
 ## Pre-flight, Writes & CSRF
 
@@ -30,7 +33,7 @@ sap [-b <binding>] ready 'https://api.github.com'   # {"ready":true,...,"state":
 
 ## Onboard a Plugin
 
-Plugins bundle `sap` as a single file (`dist/sap.mjs`), so users don't install anything extra. To migrate a plugin, ask your agent:
+Plugins bundle `sap` as a single file (`dist/sap.mjs`) and ship a binding fragment installed via `sap setup` (with `--overlay` for user policy tweaks and `--dialog` for native macOS approval), so users don't install `sap` separately. To migrate a plugin, ask your agent:
 
 > Follow https://github.com/tobias-maslowski/skill-auth-proxy/blob/main/docs/EMBEDDING.md to onboard this plugin to sap.
 
@@ -44,7 +47,7 @@ Plugins bundle `sap` as a single file (`dist/sap.mjs`), so users don't install a
 ## Development
 
 ```bash
-npm test             # adversarial test suite
-npm run build        # dist/sap.mjs + dist/sap.mjs.sha256
+npm test             # adversarial test suite (zero deps)
+npm run build        # dist/sap.mjs + dist/sap.mjs.sha256 (run npm install first for esbuild)
 npm run test:bundle  # suite against the bundle
 ```
