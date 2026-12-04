@@ -570,3 +570,15 @@ test('authKey: null allows concurrent fetches across distinct items, deduplicate
     },
   );
 });
+
+test('verifyVaultItemOrigin does not echo raw malformed sap_allowed_origin values', () => {
+  for (const leaked of ['sk-live-secret-key-987654321', 'https://user:superSecretPass@api.example.com']) {
+    const res = verifyVaultItemOrigin(
+      { explicitOriginValues: [leaked], fallbackUrls: [] },
+      'https://api.example.com',
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.reason.includes(leaked), false, 'raw malformed token must not be echoed in reason');
+    assert.equal(res.reason.includes('superSecretPass'), false, 'userinfo password must not be echoed in reason');
+  }
+});

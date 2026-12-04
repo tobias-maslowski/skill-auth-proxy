@@ -44,7 +44,7 @@ export function verifyVaultItemOrigin(vaultItem, expectedOrigin) {
     const canonical = [];
     for (const tok of tokens) {
       const parsed = parseCanonicalHttpsOrigin(tok, { allowPath: false });
-      if (!parsed) return { ok: false, reason: `sap_allowed_origin contains invalid or non-https origin: ${tok}` };
+      if (!parsed) return { ok: false, reason: 'sap_allowed_origin contains invalid or non-https origin' };
       canonical.push(parsed);
     }
     if (!canonical.includes(expectedOrigin)) {

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -215,4 +216,19 @@ test('forwardUpstream classifies timeout as 504 upstream_timeout and surfaces sc
       return true;
     },
   );
+});
+
+test('appendAuditLog rejects non-regular files (FIFO) without blocking', () => {
+  const base = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'sap-audit-fifo-'));
+  try {
+    fs.chmodSync(base, 0o700);
+    const fifoPath = path.join(base, 'audit.jsonl');
+    execFileSync('/usr/bin/mkfifo', ['-m', '600', fifoPath]);
+    const t0 = Date.now();
+    assert.doesNotThrow(() => appendAuditLog(fifoPath, { bindingId: 'b', status: 200, decision: 'allow' }));
+    assert.ok(Date.now() - t0 < 2000, 'O_NONBLOCK must prevent hanging on a FIFO with no reader');
+    assert.equal(fs.lstatSync(fifoPath).isFIFO(), true);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
 });

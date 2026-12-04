@@ -48,6 +48,7 @@ export function createVaultResolver({
   const last401Evict = new Map();
   const lastOAuth401Retry = new Map();
   const lastCookie401Retry = new Map();
+  const rejectedOAuthTokens = new Map();
   // ADR-0010: bindingId -> last auth_required VaultError; in-memory only, never persisted.
   const loginRequired = new Map();
   let pendingLocks = 0;
@@ -138,6 +139,7 @@ export function createVaultResolver({
       evictPositiveCache(id, ttlSeconds);
       negativeCache.delete(id);
       loginRequired.delete(id);
+      rejectedOAuthTokens.delete(id);
     }
   }
 
@@ -254,6 +256,7 @@ export function createVaultResolver({
     unpersistedRotatedTokens,
     lastOAuth401Retry,
     lastCookie401Retry,
+    rejectedOAuthTokens,
     retireSecrets,
     evictPositiveCache,
     getValidatedLockKeys,
@@ -269,6 +272,7 @@ export function createVaultResolver({
     verifyOAuthBinding,
     storeOAuthTokens,
     claimOAuth401Retry,
+    markOAuthAccessTokenRejected,
   } = createOAuthCredentialFlow(ctx);
   const {
     resolveCookieCredentials,
@@ -383,6 +387,16 @@ export function createVaultResolver({
     for (const [s, expiresAt] of retiredSecrets.entries()) if (t >= expiresAt) retiredSecrets.delete(s);
   }
 
+  function isCurrentCredential(binding, cred) {
+    if (!binding || !cred) return false;
+    if (cred.type === 'cookie') {
+      const meta = cookieJar.getPartitionMeta(binding.id, binding.origin);
+      return meta !== null && (cred.generation === undefined || meta.generation === cred.generation);
+    }
+    const entry = positiveCache.get(binding.id);
+    return Boolean(entry && now() < entry.expiresAt && entry.value === cred);
+  }
+
   return {
     resolveCredentials,
     preflightOAuthBinding,
@@ -395,7 +409,9 @@ export function createVaultResolver({
     hasReplacementCookieSession,
     evictOn401,
     claimOAuth401Retry,
+    markOAuthAccessTokenRejected,
     claimCookie401Retry,
+    isCurrentCredential,
     getAllActiveSecrets,
     evictExpired,
     peekReadiness,

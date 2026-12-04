@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { validateHostsConfig } from '../src/proxy/router.mjs';
+import { createCookieJar } from '../src/proxy/cookies.mjs';
+import { forwardUpstream } from '../src/proxy/forward.mjs';
 import { createVaultResolver, VaultError } from '../src/proxy/vault.mjs';
 import { parseTotpSeed, totpCode } from '../src/proxy/totp.mjs';
 
@@ -267,4 +269,164 @@ test('vault: callers queued behind a failed login do not resubmit credentials', 
   ]);
   assert.ok(results.every((r) => r.status === 'rejected'));
   assert.equal(n, 1, 'only one login attempt reaches the upstream');
+});
+
+test('cookies: pending 2FA partition is hidden from reads, mutations, and eviction while still scrubbed', () => {
+  const jar = createCookieJar();
+  jar.initSession('portal', ORIGIN, { pending: true });
+  // External callers cannot mutate a pending partition.
+  const extIngest = jar.ingestSetCookies('portal', ORIGIN, ['SID=externalMutate1234; Path=/; Secure']);
+  assert.equal(extIngest.accepted, 0);
+  // Handshake-internal callers with includePending can populate and read it.
+  const intIngest = jar.ingestSetCookies('portal', ORIGIN, ['SID=pre2faSession1234; Path=/; Secure'], {
+    includePending: true,
+  });
+  assert.equal(intIngest.accepted, 1);
+
+  assert.equal(jar.hasValidSession('portal', ORIGIN, ['SID']), false);
+  assert.equal(jar.getCookieHeader('portal', ORIGIN, '/rest/x'), null);
+  assert.equal(jar.getCookieValue('portal', ORIGIN, 'SID', '/rest/x'), null);
+  assert.equal(jar.getPartitionMeta('portal', ORIGIN), null);
+  assert.equal(jar.evictPartition('portal', ORIGIN), false, 'external eviction must not delete pending partition');
+  // Secrets from a pending partition are still scrubbed.
+  assert.ok(jar.getAllActiveSecrets().includes('pre2faSession1234'));
+  // Internal read still sees the untouched pending cookie.
+  assert.equal(jar.getCookieHeader('portal', ORIGIN, '/twofactor/pin', { includePending: true }), 'SID=pre2faSession1234');
+
+  jar.setSessionPending('portal', ORIGIN, false);
+  assert.equal(jar.hasValidSession('portal', ORIGIN, ['SID']), true);
+  assert.equal(jar.getCookieHeader('portal', ORIGIN, '/rest/x'), 'SID=pre2faSession1234');
+});
+
+test('vault: concurrent request holding old cred cannot send, mutate, or evict a pending 2FA re-login', async () => {
+  const binding = validateHostsConfig(makeConfig()).bindings.portal;
+  let releaseThen;
+  const thenGate = new Promise((r) => { releaseThen = r; });
+  let inThen;
+  const reachedThen = new Promise((r) => { inThen = r; });
+  let loginRound = 0;
+  let stepCount = 0;
+
+  const vault = createVaultResolver({
+    now: () => 59_000,
+    executors: { '1password': async () => structuredClone(makeItem()) },
+    fetchImpl: async () => {
+      stepCount++;
+      if (stepCount === 1) {
+        loginRound = 1;
+        return setCookie('{}', 200, 'SID=gen1PreCookie1234; Path=/; Secure; HttpOnly');
+      }
+      if (stepCount === 2) return setCookie('', 200);
+      if (stepCount === 3) return setCookie('', 302, 'SID=gen1AuthedCookie1; Path=/; Secure; HttpOnly');
+      if (stepCount === 4) {
+        loginRound = 2;
+        return setCookie('{}', 200, 'SID=gen2Pre2faCookie2; Path=/; Secure; HttpOnly');
+      }
+      if (stepCount === 5) {
+        inThen();
+        await thenGate;
+        return setCookie('', 200);
+      }
+      return setCookie('', 302, 'SID=gen2AuthedCookie2; Path=/; Secure; HttpOnly');
+    },
+  });
+
+  // 1. Complete generation 1 login and hold cred1.
+  const cred1 = await vault.resolveCredentials(binding);
+  assert.equal(loginRound, 1);
+  assert.equal(cred1.generation, 1);
+
+  // 2. Start forced re-login to generation 2; pause mid-2FA (pending = true).
+  const reloginPromise = vault.resolveCredentials(binding, { force: true });
+  await reachedThen;
+
+  // 3. Concurrent request using cred1 must not send gen2's pre-2FA cookie, must not mutate gen2 via Set-Cookie,
+  //    and its 401 eviction must not delete gen2's pending partition.
+  let observedCookieHeader = null;
+  const res = await forwardUpstream({
+    routed: {
+      method: 'GET',
+      upstreamUrl: `${ORIGIN}/rest/items`,
+      pathname: '/rest/items',
+      queryKeys: [],
+      forwardHeaders: {},
+      binding,
+    },
+    cred: cred1,
+    fetchImpl: async (_url, init) => {
+      observedCookieHeader = init.headers.cookie ?? null;
+      return setCookie('{"err":"unauth"}', 401, 'SID=hijackCookie9999; Path=/; Secure');
+    },
+  });
+  assert.equal(observedCookieHeader, null, 'pre-2FA cookie must never be sent on concurrent request');
+  assert.equal(res.cookieGeneration, 1, 'cookieGeneration falls back to cred1 generation, not pending gen2');
+  assert.equal(
+    vault.evictCookiePartition('portal', ORIGIN, { expectedGeneration: res.cookieGeneration }),
+    false,
+    'eviction with old generation must not delete pending gen2',
+  );
+
+  // 4. Release 2FA handshake; gen2 completes cleanly with its own cookies intact.
+  releaseThen();
+  const cred2 = await reloginPromise;
+  assert.equal(cred2.cookieJar.getCookieHeader('portal', ORIGIN, '/rest/items'), 'SID=gen2AuthedCookie2');
+});
+
+test('vault: otpauth URI with lowercase/padded secret scrubs raw URI, raw bare param, and canonical base32', async () => {
+  const bareSecret = `${SEED.toLowerCase()}====`;
+  const rawUri = `otpauth://totp/x?secret=${bareSecret}&issuer=acme`;
+  const binding = validateHostsConfig(makeConfig()).bindings.portal;
+  let n = 0;
+  const vault = createVaultResolver({
+    now: () => 59_000,
+    executors: { '1password': async () => structuredClone(makeItem({ seed: rawUri })) },
+    fetchImpl: async () => {
+      n++;
+      if (n === 1) return setCookie('{}', 200, 'SID=preSessionCookie1234; Path=/; Secure; HttpOnly');
+      if (n === 2) return setCookie('', 200);
+      return setCookie('', 302, 'SID=authedSessionCookie5678; Path=/; Secure; HttpOnly');
+    },
+  });
+  const cred = await vault.resolveCredentials(binding);
+  assert.ok(cred.secrets.includes(rawUri), 'full otpauth URI is scrubbed');
+  assert.ok(cred.secrets.includes(bareSecret), 'raw lowercase/padded bare secret param is scrubbed');
+  assert.ok(cred.secrets.includes(SEED), 'canonical uppercase unpadded base32 is scrubbed');
+});
+
+test('vault: login.then with format: "json" sends JSON body with extraParams, fields, and totp', async () => {
+  const cfg = makeConfig({
+    then: [
+      {
+        url: `${ORIGIN}/api/2fa/verify`,
+        method: 'POST',
+        format: 'json',
+        extraParams: { remember: true, flow: 'totp' },
+        fields: { user: 'username' },
+        totp: { code: 'otp-seed' },
+        successStatuses: [200],
+      },
+    ],
+  });
+  const binding = validateHostsConfig(cfg).bindings.portal;
+  const calls = [];
+  const vault = createVaultResolver({
+    now: () => 59_000,
+    executors: { '1password': async () => structuredClone(makeItem()) },
+    fetchImpl: async (url, init) => {
+      calls.push({ url, method: init.method, headers: init.headers, body: init.body });
+      if (calls.length === 1) return setCookie('{}', 200, 'SID=preJsonSession1234; Path=/; Secure; HttpOnly');
+      return setCookie('{"ok":true}', 200, 'SID=authedJsonSession56; Path=/; Secure; HttpOnly');
+    },
+  });
+  const cred = await vault.resolveCredentials(binding);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].headers['content-type'], 'application/json; charset=utf-8');
+  assert.equal(calls[1].headers.cookie, 'SID=preJsonSession1234');
+  assert.deepEqual(JSON.parse(calls[1].body), {
+    remember: true,
+    flow: 'totp',
+    user: 'service-user',
+    code: '287082',
+  });
+  assert.equal(cred.cookieJar.getCookieHeader('portal', ORIGIN, '/rest/x'), 'SID=authedJsonSession56');
 });

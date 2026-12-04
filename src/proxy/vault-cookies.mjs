@@ -39,6 +39,7 @@ export function createCookieCredentialFlow(ctx) {
       headerName: null,
       headerValue: null,
       cookieJar,
+      generation: meta?.generation ?? null,
       secrets: cookieJar.getPartitionSecrets(binding.id, binding.origin),
       originSource: meta?.originSource ?? null,
       cookieCount: meta?.cookieCount ?? 0,
@@ -85,10 +86,11 @@ export function createCookieCredentialFlow(ctx) {
         throw new VaultError('totp_seed_invalid', `Field "${vaultField}" is not a valid TOTP seed: ${err.message}`, 502);
       }
       vaultSecrets.push(raw);
-      // Also scrub the bare base32 secret, which differs from an otpauth URI or spaced input.
+      // Also scrub the bare base32 secret (both raw param and canonical form), which differ from an otpauth URI or spaced input.
       const bare = /^otpauth:\/\//i.test(raw.trim()) ? new URL(raw.trim()).searchParams.get('secret') : raw;
+      if (bare && bare !== raw) vaultSecrets.push(bare);
       const canonical = bare.replace(/[\s-]/g, '').replace(/=+$/, '').toUpperCase();
-      if (canonical !== raw) vaultSecrets.push(canonical);
+      if (canonical !== raw && canonical !== bare) vaultSecrets.push(canonical);
     }
     return { fields, seeds };
   }
@@ -232,7 +234,7 @@ export function createCookieCredentialFlow(ctx) {
         if (force && hasReplacementSession(binding, failedGeneration)) {
           return buildCookieCred(binding);
         } else if (force) {
-          cookieJar.evictPartition(binding.id, binding.origin);
+          cookieJar.evictPartition(binding.id, binding.origin, { includePending: true });
         } else if (cookieJar.hasValidSession(binding.id, binding.origin, login.requiredCookies)) {
           return buildCookieCred(binding);
         }
@@ -272,11 +274,12 @@ export function createCookieCredentialFlow(ctx) {
           sessionExpiresAt,
           originSource,
           vaultSecrets,
+          pending: true,
         });
         cookieJar.ingestSetCookies(binding.id, binding.origin, first.rawSetCookies, {
           reqPathname: new URL(login.url).pathname,
+          includePending: true,
         });
-        if (login.then?.length) cookieJar.setSessionPending(binding.id, binding.origin, true);
 
         // Follow-up steps (e.g. a second-factor PIN) run on the same session; any failure drops the whole session.
         for (const [i, step] of (login.then ?? []).entries()) {
@@ -284,16 +287,19 @@ export function createCookieCredentialFlow(ctx) {
             const stepFields = { ...stepInputs[i].fields };
             for (const [k, seed] of Object.entries(stepInputs[i].seeds)) stepFields[k] = totpCode(seed, now());
             const stepPath = new URL(step.url).pathname;
-            const cookieHeader = cookieJar.getCookieHeader(binding.id, binding.origin, stepPath);
+            const cookieHeader = cookieJar.getCookieHeader(binding.id, binding.origin, stepPath, { includePending: true });
             const out = await performLoginRequest(step, stepFields, vaultSecrets, cookieHeader, binding.secretTtlSeconds, ` (then[${i}])`);
-            cookieJar.ingestSetCookies(binding.id, binding.origin, out.rawSetCookies, { reqPathname: stepPath });
+            cookieJar.ingestSetCookies(binding.id, binding.origin, out.rawSetCookies, {
+              reqPathname: stepPath,
+              includePending: true,
+            });
             rawSetCookieSecrets = rawSetCookieSecrets.concat(
               out.rawSetCookieSecrets.slice(0, MAX_RETIRED_RAW_SET_COOKIES_PER_LOGIN),
             );
             responseBodies.push(out.bodyBuf);
             registerResponseTokens(out.bodyBuf);
           } catch (err) {
-            cookieJar.evictPartition(binding.id, binding.origin);
+            cookieJar.evictPartition(binding.id, binding.origin, { includePending: true });
             retireSecrets(
               [...vaultSecrets, ...rawSetCookieSecrets.slice(0, MAX_RETIRED_RAW_SET_COOKIES_PER_LOGIN)],
               binding.secretTtlSeconds,
@@ -313,9 +319,9 @@ export function createCookieCredentialFlow(ctx) {
         }
 
         const cappedRawSetCookieSecrets = rawSetCookieSecrets.slice(0, MAX_RETIRED_RAW_SET_COOKIES_PER_LOGIN);
-        const meta = cookieJar.getPartitionMeta(binding.id, binding.origin);
+        const meta = cookieJar.getPartitionMeta(binding.id, binding.origin, { includePending: true });
         if (!meta || meta.cookieCount === 0) {
-          cookieJar.evictPartition(binding.id, binding.origin);
+          cookieJar.evictPartition(binding.id, binding.origin, { includePending: true });
           retireSecrets([...vaultSecrets, ...cappedRawSetCookieSecrets], binding.secretTtlSeconds);
           throw new VaultError(
             'cookie_login_no_cookies',
@@ -327,7 +333,7 @@ export function createCookieCredentialFlow(ctx) {
 
         for (const reqCookie of login.requiredCookies) {
           if (!meta.hasNonEmptyCookie(reqCookie)) {
-            cookieJar.evictPartition(binding.id, binding.origin);
+            cookieJar.evictPartition(binding.id, binding.origin, { includePending: true });
             retireSecrets([...vaultSecrets, ...cappedRawSetCookieSecrets], binding.secretTtlSeconds);
             throw new VaultError(
               'cookie_login_missing_cookie',
@@ -339,7 +345,7 @@ export function createCookieCredentialFlow(ctx) {
         }
 
         if (!meta.hasStrongCookie()) {
-          cookieJar.evictPartition(binding.id, binding.origin);
+          cookieJar.evictPartition(binding.id, binding.origin, { includePending: true });
           retireSecrets([...vaultSecrets, ...cappedRawSetCookieSecrets], binding.secretTtlSeconds);
           throw new VaultError(
             'cookie_login_weak_cookie',

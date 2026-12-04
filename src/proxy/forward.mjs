@@ -294,6 +294,8 @@ export async function forwardUpstream({
       if (cred?.type === 'cookie') {
         const cookieHdr = cred.cookieJar.getCookieHeader(routed.binding.id, routed.binding.origin, wirePathname);
         if (cookieHdr !== null) reqHeaders.cookie = cookieHdr;
+        // Include current jar secrets (e.g. cookies minted/rotated during a CSRF fetch or pre-replay attempt).
+        dynamicSecrets.push(...cred.cookieJar.getPartitionSecrets(routed.binding.id, routed.binding.origin));
       } else {
         reqHeaders[cred.headerName] = cred.headerValue;
       }
@@ -329,6 +331,7 @@ export async function forwardUpstream({
         // Only the session that sent this hop may absorb its Set-Cookie (re-checked after the fetch await).
         const sameSession =
           cred?.type === 'cookie' &&
+          sentGeneration !== null &&
           (cred.cookieJar.getPartitionMeta(routed.binding.id, routed.binding.origin)?.generation ?? null) === sentGeneration;
         if (sameSession) {
           cred.cookieJar.ingestSetCookies(routed.binding.id, routed.binding.origin, rawSetCookies, {
@@ -492,8 +495,8 @@ export async function forwardUpstream({
         // The status above was produced by this hop and method (S2: only the original method may trigger a replay).
         finalMethod: currentMethod,
         finalHop: hops,
-        // Partition generation that sent the final hop, so a 401 evicts only that session.
-        cookieGeneration: sentGeneration,
+        // Partition generation that sent the final hop (falling back to cred.generation if the session was pending/evicted).
+        cookieGeneration: sentGeneration ?? (cred?.type === 'cookie' ? (cred.generation ?? null) : null),
         // Value of the injected anti-CSRF token on the final hop (null if none was sent).
         sentCsrfToken: finalCsrfToken,
         finalWirePathname: wirePathname,
@@ -537,10 +540,15 @@ export function appendAuditLog(auditPath, entry) {
   let fd;
   try {
     verifyPrivateDir(path.dirname(auditPath));
-    const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW;
+    const flags =
+      fs.constants.O_WRONLY |
+      fs.constants.O_CREAT |
+      fs.constants.O_APPEND |
+      fs.constants.O_NOFOLLOW |
+      (fs.constants.O_NONBLOCK ?? 0);
     fd = fs.openSync(auditPath, flags, 0o600);
     const st = fs.fstatSync(fd);
-    if (st.uid !== currentUid()) throw new Error('Audit log not owned by current user');
+    if (!st.isFile() || st.uid !== currentUid()) throw new Error('Audit log must be a regular file owned by current user');
     if ((st.mode & 0o777) !== 0o600) fs.fchmodSync(fd, 0o600);
     if (entry.type === 'setup') {
       // ADR-0015 §10.5: one record per setup dialog decision, without policy content.

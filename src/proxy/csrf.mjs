@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { CONTROL_RE } from '../shared/runtime.mjs';
-import { COOKIE_NAME_RE } from './cookies.mjs';
+import { COOKIE_NAME_RE, extractRawSetCookieSecrets } from './cookies.mjs';
 import { asciiLower, BASELINE_SAFE_HEADERS, encodePcharSegment, isForbiddenHeader } from './url-guards.mjs';
 
 // ADR-0011: binding-level anti-CSRF token injection. The token is fetched, cached, injected, and scrubbed
@@ -384,6 +384,7 @@ export function createCsrfManager({
   maxFetchBytes = CSRF_MAX_FETCH_BYTES,
   refreshCooldownMs = REFRESH_COOLDOWN_MS,
   onAuthRejected = null,
+  isCurrentCredential = null,
 } = {}) {
   const slots = new Map();
   const locks = new Map();
@@ -531,13 +532,15 @@ export function createCsrfManager({
       status = res.status;
 
       if (cred?.type === 'cookie') {
+        const rawSetCookies = typeof res.headers?.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
+        // Always scrub raw Set-Cookie candidates from CSRF fetches, even if rejected or from a stale session.
+        for (const s of extractRawSetCookieSecrets(rawSetCookies)) retire(s);
         // Response-side jar mutations (Set-Cookie, 401 eviction) only apply to the session that sent the fetch;
-        // a replacement session created meanwhile must not be overwritten or evicted by a stale response.
-        if (partitionGeneration(binding, cred) !== startGeneration) {
+        // a replacement session created meanwhile (or a pending 2FA session) must not be overwritten or evicted.
+        if (startGeneration === null || partitionGeneration(binding, cred) !== startGeneration) {
           await res.body?.cancel?.().catch(() => {});
           throw staleSessionError(binding);
         }
-        const rawSetCookies = typeof res.headers?.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
         if (rawSetCookies.length > 0) {
           cred.cookieJar.ingestSetCookies(binding.id, binding.origin, rawSetCookies, { reqPathname: src.encodedPath });
         }
@@ -547,7 +550,9 @@ export function createCsrfManager({
         await res.body?.cancel?.().catch(() => {});
         if (status === 401 && cred?.type === 'cookie') {
           // Re-check right at the mutation: the session may have been replaced while the body was cancelled.
-          if (partitionGeneration(binding, cred) !== startGeneration) throw staleSessionError(binding);
+          if (startGeneration === null || partitionGeneration(binding, cred) !== startGeneration) {
+            throw staleSessionError(binding);
+          }
           cred.cookieJar.evictPartition(binding.id, binding.origin);
         } else if (status === 401 && typeof onAuthRejected === 'function') {
           // OAuth / static credentials: evict the cached credential like the daemon's ordinary 401 path.
@@ -632,8 +637,11 @@ export function createCsrfManager({
       try {
         return await getTokenOnce(binding, cred, opts);
       } catch (err) {
-        // A token from a session that changed during the fetch is discarded; refetch once for the current session.
-        if (!err?.staleSession || attempt >= 1) throw err;
+        // A token from a session that changed during the fetch is discarded; refetch once for the current session
+        // (for non-cookie auth, only if the caller's credential is still the active one).
+        const credStillCurrent =
+          cred?.type === 'cookie' || typeof isCurrentCredential !== 'function' || isCurrentCredential(binding, cred);
+        if (!err?.staleSession || attempt >= 1 || !credStillCurrent) throw err;
         if (opts.signal?.aborted) throw clientDisconnectedError();
       }
     }
@@ -666,11 +674,18 @@ export function createCsrfManager({
           retire(token);
           throw fail(binding, 'csrf_fetch_failed', `Anti-CSRF token fetch for "${binding.id}" was cancelled (no client is waiting)`);
         }
-        if ((epochs.get(binding.id) ?? 0) !== startEpoch || !sameSession({ session }, binding, cred)) {
+        const credStillCurrent =
+          typeof isCurrentCredential !== 'function' || isCurrentCredential(binding, cred);
+        if (
+          (epochs.get(binding.id) ?? 0) !== startEpoch ||
+          !sameSession({ session }, binding, cred) ||
+          !credStillCurrent
+        ) {
           retire(token);
           throw staleSessionError(binding);
         }
-        if (force) dropSlot(binding.id);
+        // Always retire any displaced slot token so overlapping fetches never drop an active token from scrubbing.
+        dropSlot(binding.id);
         let expiresAt = now() + Math.min(cfg.ttlSeconds, binding.secretTtlSeconds ?? Infinity) * 1000;
         if (Number.isFinite(session.expiresAt)) expiresAt = Math.min(expiresAt, session.expiresAt);
         slots.set(binding.id, { token, expiresAt, fingerprint: cfg.fingerprint, session });
@@ -740,11 +755,13 @@ export function createCsrfManager({
     const captureResponseHeaders = csrfResponseHeadersFor(binding);
     const send = async (csrfInjection) => {
       if (signal?.aborted) throw clientDisconnectedError();
+      const baseSecrets =
+        typeof opts.getActiveSecrets === 'function' ? opts.getActiveSecrets() : (opts.activeSecrets ?? []);
       const upstream = await forwardImpl({
         ...opts,
         csrfInjection,
         captureResponseHeaders,
-        activeSecrets: [...(opts.activeSecrets ?? []), ...getSecrets()],
+        activeSecrets: [...baseSecrets, ...getSecrets()],
       });
       for (const v of upstream?.capturedSecrets ?? []) retire(v);
       return upstream;
@@ -762,7 +779,8 @@ export function createCsrfManager({
     let upstream = await send(injectionFor(token));
     if (
       upstream.status !== 401 &&
-      // S2: only a rejection of the hop that carried the write itself (no POST->GET downgrade) may replay it.
+      // S2: only a rejection on hop 0 (no redirect hop, including 307/308, and no POST->GET downgrade) may replay the write.
+      (upstream.finalHop ?? 0) === 0 &&
       (upstream.finalMethod ?? routed.method) === routed.method &&
       cfg.refreshOnStatus.includes(upstream.status) &&
       budget.remaining > 0 &&

@@ -34,6 +34,7 @@ export function createOAuthCredentialFlow(ctx) {
     loginRequired,
     unpersistedRotatedTokens,
     lastOAuth401Retry,
+    rejectedOAuthTokens,
     retireSecrets,
     evictPositiveCache,
     getValidatedLockKeys,
@@ -136,9 +137,14 @@ export function createOAuthCredentialFlow(ctx) {
         const bundle = parseStoredOAuthBundle(rawTokenJson, binding.id, originSource);
         assertOAuthBundleMatchesConfig(bundle, binding, originSource);
         const curNow = now();
+        const rejectedToken = rejectedOAuthTokens.get(cacheKey) ?? null;
+        if (rejectedToken !== null && bundle.access_token !== rejectedToken) {
+          rejectedOAuthTokens.delete(cacheKey);
+        }
+        const effectiveForceRefresh = forceRefreshAccessToken ?? rejectedToken;
         const needsRefresh =
           isTokenDueForRefresh(bundle, curNow) ||
-          (forceRefreshAccessToken !== null && bundle.access_token === forceRefreshAccessToken);
+          (effectiveForceRefresh !== null && bundle.access_token === effectiveForceRefresh);
 
         if (!needsRefresh) {
           const cred = buildOAuthCred(binding, bundle, clientSecret, originSource);
@@ -392,11 +398,17 @@ export function createOAuthCredentialFlow(ctx) {
     return true;
   }
 
+  function markOAuthAccessTokenRejected(bindingId, accessToken) {
+    if (typeof bindingId !== 'string' || typeof accessToken !== 'string' || !accessToken) return;
+    rejectedOAuthTokens.set(bindingId, accessToken);
+  }
+
   return {
     resolveOAuthCredentials,
     preflightOAuthBinding,
     verifyOAuthBinding,
     storeOAuthTokens,
     claimOAuth401Retry,
+    markOAuthAccessTokenRejected,
   };
 }

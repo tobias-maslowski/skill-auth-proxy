@@ -154,17 +154,21 @@ export function createCookieJar({ now = () => Date.now(), onRetireSecret = null 
     if (expiredSecrets.length > 0) retire(expiredSecrets);
   }
 
-  function evictPartition(bindingId, origin) {
+  function evictPartition(bindingId, origin, { includePending = false } = {}) {
     const key = partKey(bindingId, origin);
     const existing = partitions.get(key);
-    if (!existing) return false;
+    if (!existing || (!includePending && existing.pending)) return false;
     retire(collectPartitionSecrets(existing));
     partitions.delete(key);
     return true;
   }
 
-  function initSession(bindingId, origin, { sessionExpiresAt, originSource = null, vaultSecrets = [], loginTokens = [] } = {}) {
-    evictPartition(bindingId, origin);
+  function initSession(
+    bindingId,
+    origin,
+    { sessionExpiresAt, originSource = null, vaultSecrets = [], loginTokens = [], pending = false } = {},
+  ) {
+    evictPartition(bindingId, origin, { includePending: true });
     const key = partKey(bindingId, origin);
     const partition = {
       bindingId,
@@ -176,7 +180,7 @@ export function createCookieJar({ now = () => Date.now(), onRetireSecret = null 
       vaultSecrets: new Set(vaultSecrets.filter((s) => typeof s === 'string' && Buffer.byteLength(s, 'utf8') >= 8)),
       nextSeq: 1,
       generation: nextGeneration++,
-      pending: false,
+      pending: Boolean(pending),
     };
     partitions.set(key, partition);
     return partition;
@@ -198,7 +202,12 @@ export function createCookieJar({ now = () => Date.now(), onRetireSecret = null 
     }
   }
 
-  function ingestSetCookies(bindingId, origin, setCookieHeaders, { reqPathname = '/', sessionExpiresAt } = {}) {
+  function ingestSetCookies(
+    bindingId,
+    origin,
+    setCookieHeaders,
+    { reqPathname = '/', sessionExpiresAt, includePending = false } = {},
+  ) {
     if (!Array.isArray(setCookieHeaders) || setCookieHeaders.length === 0) {
       return { accepted: 0, rejected: 0, deleted: 0 };
     }
@@ -209,6 +218,8 @@ export function createCookieJar({ now = () => Date.now(), onRetireSecret = null 
         return { accepted: 0, rejected: setCookieHeaders.length, deleted: 0 };
       }
       partition = initSession(bindingId, origin, { sessionExpiresAt });
+    } else if (partition.pending && !includePending) {
+      return { accepted: 0, rejected: setCookieHeaders.length, deleted: 0 };
     }
 
     let originHostname;
@@ -433,13 +444,13 @@ export function createCookieJar({ now = () => Date.now(), onRetireSecret = null 
     return true;
   }
 
-  function getCookieHeader(bindingId, origin, reqPathname) {
+  function getCookieHeader(bindingId, origin, reqPathname, { includePending = false } = {}) {
     const key = partKey(bindingId, origin);
     const partition = partitions.get(key);
-    if (!partition) return null;
+    if (!partition || (!includePending && partition.pending)) return null;
     const t = now();
     if (t >= partition.sessionExpiresAt) {
-      evictPartition(bindingId, origin);
+      evictPartition(bindingId, origin, { includePending: true });
       return null;
     }
     purgeExpiredInPartition(partition, t);
@@ -464,7 +475,7 @@ export function createCookieJar({ now = () => Date.now(), onRetireSecret = null 
     if (!partition) return [];
     const t = now();
     if (t >= partition.sessionExpiresAt) {
-      evictPartition(bindingId, origin);
+      evictPartition(bindingId, origin, { includePending: true });
       return [];
     }
     purgeExpiredInPartition(partition, t);
@@ -486,12 +497,12 @@ export function createCookieJar({ now = () => Date.now(), onRetireSecret = null 
     return Array.from(out);
   }
 
-  function getPartitionMeta(bindingId, origin) {
+  function getPartitionMeta(bindingId, origin, { includePending = false } = {}) {
     const partition = partitions.get(partKey(bindingId, origin));
-    if (!partition) return null;
+    if (!partition || (!includePending && partition.pending)) return null;
     const t = now();
     if (t >= partition.sessionExpiresAt) {
-      evictPartition(bindingId, origin);
+      evictPartition(bindingId, origin, { includePending: true });
       return null;
     }
     purgeExpiredInPartition(partition, t);
@@ -516,12 +527,12 @@ export function createCookieJar({ now = () => Date.now(), onRetireSecret = null 
   }
 
   // With reqPathname, returns the value of the first `name` cookie that getCookieHeader() would send for that path.
-  function getCookieValue(bindingId, origin, name, reqPathname = null) {
+  function getCookieValue(bindingId, origin, name, reqPathname = null, { includePending = false } = {}) {
     const partition = partitions.get(partKey(bindingId, origin));
-    if (!partition) return null;
+    if (!partition || (!includePending && partition.pending)) return null;
     const t = now();
     if (t >= partition.sessionExpiresAt) {
-      evictPartition(bindingId, origin);
+      evictPartition(bindingId, origin, { includePending: true });
       return null;
     }
     purgeExpiredInPartition(partition, t);

@@ -96,9 +96,15 @@ export function createProxyServer({
   const csrf = createCsrfManager({
     fetchImpl,
     audit,
+    isCurrentCredential: typeof vaultResolver.isCurrentCredential === 'function'
+      ? (binding, cred) => vaultResolver.isCurrentCredential(binding, cred)
+      : null,
     onAuthRejected: (binding, cred) => {
       if (binding.auth.type === 'oauth') {
         vaultResolver.evictPositiveCache?.(binding.id, { expectedAccessToken: cred?.accessToken });
+        if (cred?.accessToken && vaultResolver.claimOAuth401Retry?.(binding.id)) {
+          vaultResolver.markOAuthAccessTokenRejected?.(binding.id, cred.accessToken);
+        }
       } else if (binding.auth.type !== 'cookie') {
         vaultResolver.evictOn401(binding.id, { expectedCredential: cred });
       }
@@ -317,6 +323,7 @@ export function createProxyServer({
         reviewApproved,
         signal: reqAbort.signal,
         replayBudget,
+        getActiveSecrets: () => vaultResolver.getAllActiveSecrets(),
       };
 
       let upstream;
@@ -330,9 +337,13 @@ export function createProxyServer({
         return sendProxyError(res, status, code, err.message, err.remediation || 'Retry or check upstream availability.');
       }
 
-      // S2: a 401 on a later redirect hop (e.g. POST -> 303 -> GET) evicts credentials but never replays the write.
+      // S2: a 401 on a later redirect hop (e.g. POST -> 303 -> GET, or POST -> 307/308 -> POST) evicts credentials
+      // but never replays a non-GET/HEAD write from hop 0.
       const mayReplay401 = () =>
-        replayBudget.remaining > 0 && (upstream.finalMethod ?? method) === method && !reqAbort.signal.aborted;
+        replayBudget.remaining > 0 &&
+        ((upstream.finalHop ?? 0) === 0 || method === 'GET' || method === 'HEAD') &&
+        (upstream.finalMethod ?? method) === method &&
+        !reqAbort.signal.aborted;
       if (upstream.status === 401) {
         if (routed.binding.auth.type === 'oauth') {
           vaultResolver.evictPositiveCache?.(routed.binding.id, { expectedAccessToken: cred.accessToken });
