@@ -33,7 +33,7 @@ The goal is: **plugins ship and update their bindings without the user hand-edit
 ## Decision Outcome
 
 ### 1. `hosts.json` Schema (Clean Break)
-The daemon keeps reading exactly **one** file (`~/.config/skill-auth-proxy/hosts.json` in Standard Profile; root-owned `/usr/local/etc/skill-auth-proxy/hosts.json` in Hardened Profile). Allowed top-level keys become `providers`, `notifications`, `bindings`, `secrets`, `plugins`; unknown keys still fail closed.
+The daemon keeps reading exactly **one** file (`~/.config/skill-auth-proxy/hosts.json` in Standard Profile; root-owned `/usr/local/etc/skill-auth-proxy/hosts.json` in Hardened Profile). Allowed top-level keys become `providers`, `notifications`, `bindings`, `secrets`, `plugins` (plus `tls`, added in `v0.8.0`); unknown keys still fail closed.
 
 ```json
 {

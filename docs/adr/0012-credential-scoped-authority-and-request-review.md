@@ -1,6 +1,6 @@
 # ADR 0012: Credential-Scoped Authority & Full Request Review in Write Confirmation
 
-- **Status:** Proposed (Target `v0.7.0`)
+- **Status:** Accepted (`v0.7.0`)
 - **Date:** 2026-11-30
 - **Builds On:** `ADR-0002` (Host-Direct Routing & Policy), `ADR-0005` (Write Confirmation), `ADR-0008` (Hardened Profile & Seatbelt), `ADR-0009` (Binding Fragments & `sap setup`)
 

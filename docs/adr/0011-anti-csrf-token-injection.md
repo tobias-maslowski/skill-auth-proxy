@@ -1,6 +1,6 @@
 # ADR 0011: Anti-CSRF Token Injection (`binding.csrf`)
 
-- **Status:** Proposed (Target `v0.7.0`)
+- **Status:** Accepted (`v0.7.0`)
 - **Date:** 2026-11-30
 - **Builds On:** `ADR-0001` (Byte Scrubbing), `ADR-0002` (Host-Direct Routing & Forbidden Headers), `ADR-0003` (Pluggable Secret Providers), `ADR-0005` (Write Confirmation), `ADR-0008` (Cookie Sessions & Same-Origin Redirects), `ADR-0009` (Binding Fragments & `sap setup`)
 
