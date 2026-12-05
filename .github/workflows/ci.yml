@@ -8,10 +8,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     name: Test (${{ matrix.os }}, Node 22)
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -20,11 +25,30 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
           node-version: '22'
+
+      - name: Install trusted system node binary (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo mkdir -p /usr/local/bin
+          sudo chown root:0 /usr/local /usr/local/bin
+          sudo chmod 0755 /usr/local /usr/local/bin
+          sudo install -o root -g 0 -m 0755 "$(command -v node)" /usr/local/bin/node
+          chmod -R go-w .
+
+      - name: Install trusted system node binary (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          sudo mkdir -p /usr/local/bin
+          sudo chown root:wheel /usr/local /usr/local/bin
+          sudo chmod 0755 /usr/local /usr/local/bin
+          sudo install -o root -g wheel -m 0755 "$(command -v node)" /usr/local/bin/node
 
       - name: Run test suite (source, zero deps)
         run: node --test --test-concurrency=4 test/*.test.mjs

@@ -1156,6 +1156,7 @@ test('TC-10 E2E PKCE login (runLogin), client_secret_basic encoding, negativeCac
       configPath: fx.configPath,
       auditLogPath: fx.auditLogPath,
       isInteractive: true,
+      headless: false,
       env: {},
       ensureDaemon,
       writeErr: (s) => stderrChunks.push(s),
@@ -1209,6 +1210,7 @@ test('TC-10 E2E PKCE login (runLogin), client_secret_basic encoding, negativeCac
       configPath: fx.configPath,
       auditLogPath: fx.auditLogPath,
       isInteractive: true,
+      headless: false,
       env: {},
       ensureDaemon,
       writeErr: () => {},
@@ -1279,6 +1281,7 @@ test('TC-10 E2E PKCE login (runLogin), client_secret_basic encoding, negativeCac
     const resPost = await runLogin('linear-oauth', {
       socketPath: fxPost.socketPath,
       isInteractive: true,
+      headless: false,
       env: {},
       ensureDaemon: async () => JSON.parse((await udsRequest({ socketPath: fxPost.socketPath, method: 'GET', reqPath: '/__health' })).body.toString('utf8')),
       writeErr: () => {},
@@ -1332,6 +1335,7 @@ test('TC-11 loopback 127.0.0.1 listener: DNS-rebinding, framing, security header
     const loginRes = await runLogin('linear-oauth', {
       socketPath: fx.socketPath,
       isInteractive: true,
+      headless: false,
       env: {},
       ensureDaemon,
       writeErr: () => {},
@@ -1427,6 +1431,7 @@ test('TC-11 loopback 127.0.0.1 listener: DNS-rebinding, framing, security header
     const floodRes = await runLogin('linear-oauth', {
       socketPath: fx.socketPath,
       isInteractive: true,
+      headless: false,
       env: {},
       ensureDaemon,
       writeErr: () => {},
@@ -1576,6 +1581,7 @@ test('TC-12 single-use state replay, duplicate params, RFC 9207 iss mix-up, time
     const timeoutRes = await runLogin('linear-oauth', {
       socketPath: fx.socketPath,
       isInteractive: true,
+      headless: false,
       env: {},
       ensureDaemon,
       writeErr: () => {},
@@ -1598,6 +1604,7 @@ test('TC-12 single-use state replay, duplicate params, RFC 9207 iss mix-up, time
     const cancelRes = await runLogin('linear-oauth', {
       socketPath: fx.socketPath,
       isInteractive: true,
+      headless: false,
       env: {},
       ensureDaemon,
       writeErr: () => {},
@@ -1749,6 +1756,7 @@ test('TC-13 hardened browser launcher (/usr/bin/open -u & headless/fallback)', a
     const res = await runLogin('linear-oauth', {
       socketPath: fx.socketPath,
       isInteractive: true,
+      headless: false,
       env: {},
       ensureDaemon: async () => JSON.parse((await udsRequest({ socketPath: fx.socketPath, method: 'GET', reqPath: '/__health' })).body.toString('utf8')),
       writeErr: (s) => stderrOut.push(s),

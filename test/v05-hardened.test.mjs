@@ -933,6 +933,7 @@ test('8. Hardened daemon startup order, --target-uid multi-user guard, __CF_USER
   fs.chmodSync(badCfg, 0o644);
 
   const daemonModPath = path.join(ROOT, 'src/proxy/daemon.mjs');
+  const mockNodePath = makeMockNodeWrapper(path.join(fx.base, 'sysbin'));
   let child = null;
   try {
     // 1. --target-uid mismatch exits 0 immediately WITHOUT creating runtimeDir
@@ -943,6 +944,7 @@ test('8. Hardened daemon startup order, --target-uid multi-user guard, __CF_USER
         '--input-type=module',
         '-e',
         `import { runProxyDaemon } from ${JSON.stringify(daemonModPath)};
+         process.execPath = ${JSON.stringify(mockNodePath)};
          await runProxyDaemon(process.argv.slice(1), { expectedRootUid: ${myUid}, scriptPath: ${JSON.stringify(daemonModPath)} });`,
         '--',
         '--hardened',
@@ -969,6 +971,7 @@ test('8. Hardened daemon startup order, --target-uid multi-user guard, __CF_USER
           '--input-type=module',
           '-e',
           `import { runProxyDaemon } from ${JSON.stringify(daemonModPath)};
+           process.execPath = ${JSON.stringify(mockNodePath)};
            await runProxyDaemon(process.argv.slice(1), { expectedRootUid: ${myUid}, scriptPath: ${JSON.stringify(daemonModPath)} });`,
           '--',
           '--hardened',
@@ -1021,6 +1024,7 @@ test('8. Hardened daemon startup order, --target-uid multi-user guard, __CF_USER
         '--input-type=module',
         '-e',
         `import { runProxyDaemon } from ${JSON.stringify(daemonModPath)};
+         process.execPath = ${JSON.stringify(mockNodePath)};
          await runProxyDaemon(process.argv.slice(1), { expectedRootUid: ${myUid}, scriptPath: ${JSON.stringify(daemonModPath)} });`,
         '--',
         '--hardened',
@@ -1102,11 +1106,14 @@ test('9. ensureProxy hardened reuse guard, hardened_daemon_not_running, sap stop
     assert.match(stopJson.remediation, /sudo sap uninstall --hardened/);
     assert.equal((await probeHealth(fx.socketPath))?.ok, true, 'Hardened daemon must still be running after sap stop');
 
-    // 2b. sap restart against non-launchd hardened test daemon fails closed with hardened_daemon_managed (0 stdout bytes, exit 1)
+    // 2b. sap restart against non-launchd hardened test daemon fails closed (0 stdout bytes, exit 1)
     const restartCliRes = await runAsync(process.execPath, [SAP_BIN, '--socket', fx.socketPath, 'restart']);
     assert.equal(restartCliRes.status, 1);
     assert.equal(restartCliRes.stdout, '');
-    assert.equal(JSON.parse(restartCliRes.stderr).error, 'hardened_daemon_managed');
+    assert.equal(
+      JSON.parse(restartCliRes.stderr).error,
+      process.platform === 'darwin' ? 'hardened_daemon_managed' : 'unsupported_platform',
+    );
 
     // 3. restartHardenedDaemon unit check: invokes launchctl kickstart -k and polls health
     const kickCalls = [];
@@ -1707,8 +1714,7 @@ test('13. Hardened installer regression guards: --seatbelt-out parent perms, dar
     const cfgPath = path.join(tmp, 'hosts.json');
     fs.writeFileSync(cfgPath, JSON.stringify(sampleHostsConfig()), { mode: 0o600 });
     const fakeBin = path.join(tmp, 'fake-bin');
-    fs.mkdirSync(fakeBin, { mode: 0o755 });
-    fs.symlinkSync(process.execPath, path.join(fakeBin, 'node'));
+    makeMockNodeWrapper(fakeBin);
     const seatbeltOut = path.join(existingParent, 'agent.sb');
     const fakeTemp = '/private/var/folders/ab/cdefghijklmnop0000gn/T';
     const res = await installHardened({

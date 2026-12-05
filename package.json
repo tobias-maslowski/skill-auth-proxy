@@ -1,7 +1,15 @@
 {
   "name": "skill-auth-proxy",
   "version": "0.11.0",
+  "private": true,
   "description": "Zero-dependency Node.js Unix-socket authentication reverse proxy and embeddable CLI client",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/tobias-maslowski/skill-auth-proxy.git"
+  },
+  "bugs": {
+    "url": "https://github.com/tobias-maslowski/skill-auth-proxy/issues"
+  },
   "type": "module",
   "bin": {
     "sap": "./bin/sap"

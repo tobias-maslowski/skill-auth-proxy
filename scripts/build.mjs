@@ -60,7 +60,8 @@ if (/\bcreateRequire\b/.test(code)) {
 }
 
 const distDir = path.join(ROOT, 'dist');
-fs.mkdirSync(distDir, { recursive: true });
+fs.mkdirSync(distDir, { recursive: true, mode: 0o755 });
+fs.chmodSync(distDir, 0o755);
 
 const outPath = path.join(distDir, 'sap.mjs');
 fs.writeFileSync(outPath, code, { encoding: 'utf8', mode: 0o755 });
