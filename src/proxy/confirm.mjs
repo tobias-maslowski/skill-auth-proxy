@@ -239,7 +239,6 @@ export function runOsascriptWithAbort(osascriptBin, args, { timeoutMs, signal, e
       timedOut = true;
       terminateChild();
     }, timeoutMs);
-    timeoutTimer.unref?.();
 
     try {
       child = execFileImpl(
@@ -510,7 +509,6 @@ export function createConfirmationManager({
         resolve(why);
       };
       const timer = setTimeout(() => finish('deadline'), Math.max(0, remaining));
-      timer.unref?.();
       const onAbort = () => finish('aborted');
       if (signal.aborted) return finish('aborted');
       signal.addEventListener('abort', onAbort, { once: true });
@@ -552,7 +550,6 @@ export function createConfirmationManager({
       deadlineHit = true;
       dialogAbort.abort('deadline');
     }, Math.max(0, item.deadline - monoNow()));
-    deadlineTimer.unref?.();
     const expired = () => deadlineHit || item.deadline - monoNow() <= 0;
 
     const session = { viewer: null, viewFile: null, msgFile: null, reviewOpened: false };
@@ -766,7 +763,6 @@ export function createConfirmationManager({
         if (idx !== -1) queue.splice(idx, 1);
         resolve(timeoutResult(req, `Timed out waiting in confirmation queue for ${req.method} ${req.pathname}`));
       }, decisionTimeoutMs);
-      item.waitTimer.unref?.();
       signal?.addEventListener('abort', item.onAbort, { once: true });
       queue.push(item);
       drainQueue();

@@ -197,7 +197,9 @@ function normalizeDarwinOsPrefix(p, platform) {
   if (platform !== 'darwin') return p;
   for (const sym of DARWIN_OS_ROOT_SYMLINKS) {
     if (p === sym || p.startsWith(sym + '/')) {
-      return '/private' + p;
+      try {
+        if (fs.lstatSync(sym).isSymbolicLink()) return '/private' + p;
+      } catch {}
     }
   }
   return p;

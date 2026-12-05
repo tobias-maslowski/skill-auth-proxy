@@ -51,7 +51,7 @@ jobs:
           sudo install -o root -g wheel -m 0755 "$(command -v node)" /usr/local/bin/node
 
       - name: Run test suite (source, zero deps)
-        run: node --test --test-concurrency=4 test/*.test.mjs
+        run: node --test --test-concurrency=4 --test-timeout=60000 test/*.test.mjs
 
       - name: Build bundle and run test suite (dist/sap.mjs)
-        run: npm ci && npm run build && SAP_BIN=dist/sap.mjs node --test --test-concurrency=4 test/*.test.mjs
+        run: npm ci && npm run build && SAP_BIN=dist/sap.mjs node --test --test-concurrency=4 --test-timeout=60000 test/*.test.mjs

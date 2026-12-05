@@ -511,7 +511,6 @@ export function createCsrfManager({
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), fetchTimeoutMs);
-    timer.unref?.();
     const onAbort = () => controller.abort();
     if (abortSignal?.aborted) controller.abort();
     else abortSignal?.addEventListener('abort', onAbort, { once: true });

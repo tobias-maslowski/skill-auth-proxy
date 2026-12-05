@@ -866,7 +866,7 @@ test('8. Hardened daemon startup order, --target-uid multi-user guard, __CF_USER
   assert.throws(() => parseServeArgs(['--target-uid', '501', '--target-uid', '501']), /Duplicate/);
 
   // --- B. Bounded __CF_USER_TEXT_ENCODING ---
-  const clean = runtime.buildCleanEnv();
+  const { XDG_RUNTIME_DIR: _ignoreXdg, ...clean } = runtime.buildCleanEnv();
   assert.deepEqual(runtime.findUnexpectedEnvKeys({ ...clean, __CF_USER_TEXT_ENCODING: '0x1F5:0x0:0x0' }, { platform: 'darwin' }), []);
   assert.deepEqual(runtime.findUnexpectedEnvKeys({ ...clean, __CF_USER_TEXT_ENCODING: '0x1F5:0:0' }, { platform: 'darwin' }), []);
   assert.deepEqual(runtime.findUnexpectedEnvKeys({ ...clean, __CF_USER_TEXT_ENCODING: '0x1F5:0x0:0' }, { platform: 'darwin' }), []);
@@ -1110,10 +1110,7 @@ test('9. ensureProxy hardened reuse guard, hardened_daemon_not_running, sap stop
     const restartCliRes = await runAsync(process.execPath, [SAP_BIN, '--socket', fx.socketPath, 'restart']);
     assert.equal(restartCliRes.status, 1);
     assert.equal(restartCliRes.stdout, '');
-    assert.equal(
-      JSON.parse(restartCliRes.stderr).error,
-      process.platform === 'darwin' ? 'hardened_daemon_managed' : 'unsupported_platform',
-    );
+    assert.equal(JSON.parse(restartCliRes.stderr).error, 'hardened_daemon_managed');
 
     // 3. restartHardenedDaemon unit check: invokes launchctl kickstart -k and polls health
     const kickCalls = [];

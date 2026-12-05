@@ -153,7 +153,6 @@ export async function fetchOAuthJsonEndpoint(
     timedOut = true;
     controller.abort();
   }, timeoutMs);
-  timer.unref?.();
 
   let res;
   try {

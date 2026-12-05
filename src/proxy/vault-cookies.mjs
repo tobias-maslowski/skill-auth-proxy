@@ -133,7 +133,6 @@ export function createCookieCredentialFlow(ctx) {
       timedOut = true;
       controller.abort();
     }, cookieLoginTimeoutMs);
-    timer.unref?.();
 
     let rawSetCookieSecrets = [];
     try {

@@ -159,7 +159,6 @@ export function createSetupDialogApprover({
       if (signal?.aborted) return { outcome: 'cancel', reviewOpened: false };
       signal?.addEventListener('abort', onExternalAbort, { once: true });
       const deadlineTimer = setTimeout(() => triggerAbort('deadline'), timeoutMs);
-      deadlineTimer.unref?.();
       const expired = () => abort.signal.aborted || deadline - monoNow() <= 0;
       const abortOutcome = () => (abortReason === 'signal' ? 'cancel' : 'timeout');
       const session = { msgFile: null, viewFile: null, viewer: null, reviewOpened: false };

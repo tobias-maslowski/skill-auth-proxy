@@ -174,7 +174,6 @@ export function createVaultResolver({
             controller.abort();
             reject(new VaultError('vault_timeout', `Secret provider "${providerId}" timed out after ${timeoutMs}ms`, 502));
           }, timeoutMs);
-          timer.unref?.();
         });
         if (notify && provider.mayPromptUser && typeof onBeforeInteractiveFetch === 'function') {
           Promise.resolve()

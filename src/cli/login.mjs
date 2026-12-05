@@ -412,7 +412,6 @@ async function runPkceFlow({
           failResult('oauth_login_timeout', 'OAuth login timed out waiting for browser callback'),
         );
       }, timeoutMs);
-      timeoutHandle.unref?.();
 
       const shouldOpenBrowser = !noBrowser && isInteractive && !headless;
       if (shouldOpenBrowser) {
