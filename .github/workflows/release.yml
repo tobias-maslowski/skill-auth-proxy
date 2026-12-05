@@ -1,0 +1,54 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install trusted system node binary (Linux)
+        run: |
+          sudo mkdir -p /usr/local/bin
+          sudo chown root:0 /usr/local /usr/local/bin
+          sudo chmod 0755 /usr/local /usr/local/bin
+          sudo install -o root -g 0 -m 0755 "$(command -v node)" /usr/local/bin/node
+          chmod -R go-w .
+
+      - name: Verify tag matches package.json version
+        run: |
+          expected="v$(node -p "require('./package.json').version")"
+          if [ "${GITHUB_REF_NAME}" != "${expected}" ]; then
+            echo "Tag mismatch: GITHUB_REF_NAME=${GITHUB_REF_NAME} != expected=${expected}" >&2
+            exit 1
+          fi
+
+      - name: Build and verify bundle
+        run: |
+          npm ci
+          npm run build
+          SAP_BIN=dist/sap.mjs node --test --test-timeout=60000 test/distribution.test.mjs
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/sap.mjs dist/sap.mjs.sha256 --title "$GITHUB_REF_NAME" --generate-notes
