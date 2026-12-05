@@ -13,7 +13,7 @@ import { createVaultResolver, VaultError } from '../src/proxy/vault.mjs';
 import { forwardUpstream } from '../src/proxy/forward.mjs';
 import { createProxyServer } from '../src/proxy/daemon.mjs';
 import { runDoctorChecks } from '../src/cli/doctor.mjs';
-import { formUrlEncodeComponent, udsRequest } from '../src/shared/runtime.mjs';
+import { formUrlEncodeComponent, resolveSystemBinary, udsRequest } from '../src/shared/runtime.mjs';
 import { SAP_VERSION } from '../src/shared/version.mjs';
 import { ROOT, SAP_BIN, hasJq, makeTempFixture as sharedMakeTempFixture, mockProvidersWithOp as sharedMockProvidersWithOp, runCli } from './helpers/common.mjs';
 
@@ -1235,6 +1235,9 @@ test('TC-09 daemon.mjs & doctor.mjs: 401 single re-login & POST replay without r
       configPath: fx.configPath,
       providers: mockProvidersWithOp(),
       vault: true,
+      // Fixture configures confirm: "dialog", which doctor only allows on darwin with osascript present.
+      platform: 'darwin',
+      resolveBinaryImpl: (name, opts) => (name === 'osascript' ? '/usr/bin/osascript' : resolveSystemBinary(name, opts)),
     });
     assert.equal(docRes.ok, true);
     const vaultLint = docRes.checks.find((c) => c.name === 'vault_lint');

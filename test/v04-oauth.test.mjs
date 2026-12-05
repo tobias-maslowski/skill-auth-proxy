@@ -1038,8 +1038,12 @@ test('TC-09 per-daemon 0600 login.token UDS gate & lifecycle', async () => {
   const proxy2 = createProxyServer({ state, idleTimeoutMs: 0 });
   await proxy2.listen(fx.socketPath);
   try {
-    fs.unlinkSync(fx.loginTokenPath);
-    fs.writeFileSync(fx.loginTokenPath, 'replacement-token-file\n', { mode: 0o600 });
+    const originalIno = fs.lstatSync(fx.loginTokenPath).ino;
+    // Create the replacement before replacing login.token so ext4/tmpfs cannot recycle the freed inode.
+    const tmpTokenPath = `${fx.loginTokenPath}.replacement`;
+    fs.writeFileSync(tmpTokenPath, 'replacement-token-file\n', { mode: 0o600 });
+    fs.renameSync(tmpTokenPath, fx.loginTokenPath);
+    assert.notEqual(fs.lstatSync(fx.loginTokenPath).ino, originalIno);
     await proxy2.close();
     assert.equal(fs.existsSync(fx.loginTokenPath), true);
   } finally {
